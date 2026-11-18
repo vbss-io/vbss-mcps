@@ -1,6 +1,7 @@
 import dotenv from "dotenv";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
+import { parseAllowlist } from "./allowlist.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: resolve(__dirname, "..", ".env"), quiet: true });
@@ -27,10 +28,11 @@ export function loadOrganizations() {
     const url = process.env[`${prefix}URL`];
     const label = process.env[`${prefix}LABEL`] || key;
     const tlsAllowInvalidCertificates = process.env[`${prefix}TLS_VERIFY`] === "false";
+    const allowlist = parseAllowlist(process.env[`${prefix}ALLOW`], `${prefix}ALLOW`);
     if (url) {
       const parsed = new URL(url);
       const database = parsed.pathname.replace(/^\//, "") || "test";
-      organizations.set(key, { key, label, url, database, tlsAllowInvalidCertificates });
+      organizations.set(key, { key, label, url, database, tlsAllowInvalidCertificates, allowlist });
       continue;
     }
     const host = process.env[`${prefix}HOST`];
@@ -51,7 +53,7 @@ export function loadOrganizations() {
     const params = [tlsParam, authParam].filter(Boolean).join("&");
     const query = params ? `?${params}` : "";
     const builtUrl = `mongodb://${userPart}${host}:${port}/${database}${query}`;
-    organizations.set(key, { key, label, url: builtUrl, database, tlsAllowInvalidCertificates });
+    organizations.set(key, { key, label, url: builtUrl, database, tlsAllowInvalidCertificates, allowlist });
   }
   return organizations;
 }

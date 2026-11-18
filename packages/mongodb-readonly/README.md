@@ -67,6 +67,30 @@ Use um usuário de banco só leitura. A validação de queries do servidor é um
 
 O certificado TLS é verificado por padrão. Se o servidor usa uma CA própria, aponte o certificado dela com `NODE_EXTRA_CA_CERTS` no `env`. Só em último caso desligue a verificação com `MONGO_<ORG>_TLS_VERIFY=false`.
 
+## Restringir databases e collections (allowlist)
+
+Por padrão o servidor enxerga tudo que o usuário do banco enxerga. Para dar a um agente acesso só a partes específicas, defina `MONGO_<ORG>_ALLOW` (opcional, por organização) com uma lista separada por vírgula. Cada entrada pode ser:
+
+- `db` ou `db.*`: o database inteiro.
+- `db.collection`: uma collection. O primeiro ponto separa o database; o resto é o nome da collection (`db.a.b` = collection `a.b` no database `db`).
+
+Espaços ao redor são ignorados e entradas vazias são descartadas. Entrada inválida (database vazio, `*` fora do formato `db.*`) ou variável definida sem nenhuma entrada derruba o servidor na inicialização com um erro que cita a variável. Sem a variável, nada muda.
+
+```env
+MONGO_ORGS=acme
+MONGO_ACME_URL=mongodb://readonly:senha@db.acme.com:27017/vendas?authSource=admin
+MONGO_ACME_ALLOW=vendas.pedidos,vendas.clientes,relatorios
+```
+
+Com isso, em todas as tools:
+
+- Acesso a database ou collection fora da lista retorna erro `not allowed by MONGO_ACME_ALLOW`, sem consultar o servidor para aquele recurso.
+- `list_databases` e `list_collections` devolvem só o que está na lista (também no fallback quando `listDatabases` não é autorizado); `get_collection_stats` só mede collections permitidas.
+- `aggregate` inspeciona o pipeline inteiro, incluindo sub-pipelines de `$facet`, `$lookup`, `$unionWith` e os campos `from`/`coll`/`db` de `$lookup`, `$graphLookup` e `$unionWith`; qualquer referência fora da lista rejeita o pipeline. `$out` e `$merge` continuam bloqueados.
+- `list_organizations` mostra `allowlist_active: true` nas orgs com allowlist, sem expor URLs.
+
+A allowlist é uma camada do servidor MCP. Continue usando um usuário de banco só leitura e, quando possível, com permissão restrita às mesmas collections.
+
 ## Alternativa: usar a partir do clone
 
 Para rodar sem o npm, por exemplo para testar uma mudança no código, clone o repositório e instale as dependências:

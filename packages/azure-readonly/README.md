@@ -61,6 +61,19 @@ O App Registration precisa dos seguintes roles na subscription:
 - **Cost Management Reader** — consulta de custos
 - **Monitoring Reader** — métricas de performance
 
+### Login via Azure CLI (sem service principal)
+
+Por org, `AZURE_<ORG>_AUTH_MODE=cli` usa a sessão do `az login` (`AzureCliCredential`) em vez de service principal. Nesse modo só `AZURE_<ORG>_SUBSCRIPTION_ID` é obrigatório; `AZURE_<ORG>_TENANT_ID` é opcional. Sem `AUTH_MODE` (ou com `AUTH_MODE=sp`) vale o comportamento de service principal descrito acima. O `az` respeita o `AZURE_CONFIG_DIR` do ambiente do processo.
+
+```env
+AZURE_ORGS=acme
+AZURE_ACME_AUTH_MODE=cli
+AZURE_ACME_SUBSCRIPTION_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+AZURE_ACME_SUBSCRIPTION_IDS=yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy,zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz
+```
+
+`AZURE_<ORG>_SUBSCRIPTION_IDS` (opcional, separado por vírgula) declara subscriptions extras da org. Só as tools `get_cost_breakdown`, `source_health` e `source_snapshot` as usam; as demais tools seguem na `SUBSCRIPTION_ID`.
+
 ## Alternativa: usar a partir do clone
 
 Para rodar sem o npm, por exemplo para testar uma mudança no código, clone o repositório e instale as dependências:
@@ -131,6 +144,16 @@ node packages/azure-readonly/src/index.js
 | `get_cost_by_resource_group` | Top N resource groups mais custosos |
 | `get_cost_by_service` | Top N serviços mais custosos |
 | `get_daily_costs` | Breakdown diário de custos |
+
+### Breakdown de custos e contrato de fonte v1
+
+| Tool | Descrição |
+| ---- | ----------- |
+| `get_cost_breakdown` | Custo detalhado: `organization`, `subscriptionId` (opcional, declarada na org), `from`, `to`, `granularity` (`Daily`/`Monthly`/`None`), `groupBy` (lista de dimensões, ex.: `ServiceName`, `MeterCategory`, `Meter`, `ResourceId`, `ResourceGroupName`, `ChargeType`, `PricingModel`), `costType` (`ActualCost` padrão, `AmortizedCost`, `Usage`) |
+| `source_health` | Documento de saúde (contrato v1): por org e subscription, autenticação, nome, estado, `quotaId` (tipo de oferta/sponsorship) e se uma query mínima de custo do mês atual funcionou |
+| `source_snapshot` | Snapshot (contrato v1) de `{ from, to }`: custo mensal por subscription e serviço (ActualCost); mês `partial` enquanto o mês de calendário não terminou ou termina nos últimos 3 dias (o dado de custo atrasa até 72h), `complete` depois; dado ausente `null` com `unknown`, nunca 0 |
+
+`get_cost_breakdown` pede `PreTaxCost`, `CostUSD`, `Cost` e `CostInBillingCurrency`. Só se a primeira chamada responder 400 citando uma coluna rica pedida (`CostUSD`, `CostInBillingCurrency` ou `Cost` entre aspas ou junto de "column"/"aggregation"), repete só com `PreTaxCost`; qualquer outro 400 (dimensão, timeframe, agrupamento, texto genérico com "Cost" ou "aggregation") e qualquer erro de páginas seguintes aparecem direto, sem segunda chamada. Segue `nextLink` até acabar, com teto de 20 páginas e as mesmas tentativas de 429 da primeira página (respeitando `Retry-After`); só segue link `https` de host de management cujo caminho termine em `/providers/Microsoft.CostManagement/query` e cujo escopo seja o da consulta. A saída traz `truncated: true` com `truncationReason`: `page-cap` (teto estourou, nota sugere reduzir o período) ou `unfollowable-link` (link fora das regras, nota sem sugerir reduzir período); o `source_snapshot` registra a nota correspondente. A saída traz as linhas como objetos, `currency`, a `query` enviada, `returnedColumns` e `notAvailable`. Falha de custo no `source_health` vai para `problems`; `ok` só depende de todas as subscriptions autenticarem.
 
 ### Métricas de Performance
 

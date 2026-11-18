@@ -1,9 +1,21 @@
 import { MongoClient } from "mongodb";
 
+export async function createClient(config, ClientClass = MongoClient) {
+  const client = new ClientClass(config.url, {
+    maxPoolSize: 3,
+    serverSelectionTimeoutMS: 10000,
+    connectTimeoutMS: 10000,
+    ...(config.tlsAllowInvalidCertificates && { tlsAllowInvalidCertificates: true }),
+  });
+  await client.connect();
+  return client;
+}
+
 export class ClientManager {
-  constructor() {
+  constructor({ clientFactory = createClient } = {}) {
     this.configs = new Map();
     this.clients = new Map();
+    this.clientFactory = clientFactory;
   }
 
   initialize(organizations) {
@@ -27,13 +39,7 @@ export class ClientManager {
       return this.clients.get(orgKey);
     }
     const config = this.getOrgConfig(orgKey);
-    const client = new MongoClient(config.url, {
-      maxPoolSize: 3,
-      serverSelectionTimeoutMS: 10000,
-      connectTimeoutMS: 10000,
-      ...(config.tlsAllowInvalidCertificates && { tlsAllowInvalidCertificates: true }),
-    });
-    await client.connect();
+    const client = await this.clientFactory(config);
     this.clients.set(orgKey, client);
     return client;
   }
@@ -46,11 +52,16 @@ export class ClientManager {
     });
   }
 
+  resolveDatabase(orgKey, database) {
+    return database || this.getOrgConfig(orgKey).database;
+  }
+
   getOrganizations() {
     return [...this.configs.entries()].map(([key, config]) => ({
       key,
       label: config.label,
       default_database: config.database,
+      ...(config.allowlist && { allowlist_active: true }),
     }));
   }
 

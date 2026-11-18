@@ -8,7 +8,8 @@
   ],
   "scripts": {
     "install:all": "npm install",
-    "list": "npm ls --workspaces --depth=0"
+    "list": "npm ls --workspaces --depth=0",
+    "test": "npm test --workspaces --if-present"
   },
   "engines": {
     "node": ">=22"

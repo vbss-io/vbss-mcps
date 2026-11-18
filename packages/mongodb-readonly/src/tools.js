@@ -14,6 +14,27 @@ function errorResult(message) {
   };
 }
 
+function guardCollection(clientManager, org, database, collection) {
+  const allowlist = clientManager.getOrgConfig(org).allowlist;
+  if (allowlist) {
+    allowlist.assertCollection(clientManager.resolveDatabase(org, database), collection);
+  }
+}
+
+function guardDatabase(clientManager, org, database) {
+  const allowlist = clientManager.getOrgConfig(org).allowlist;
+  if (allowlist) {
+    allowlist.assertDatabase(clientManager.resolveDatabase(org, database));
+  }
+}
+
+function filterCollections(clientManager, org, database, collections) {
+  const allowlist = clientManager.getOrgConfig(org).allowlist;
+  if (!allowlist) return collections;
+  const name = clientManager.resolveDatabase(org, database);
+  return collections.filter((col) => allowlist.isCollectionAllowed(name, col.name));
+}
+
 export function registerTools(server, clientManager, maxDocs) {
   const orgKeySchema = z
     .string()
@@ -48,7 +69,11 @@ export function registerTools(server, clientManager, maxDocs) {
         const client = await clientManager.getClient(org);
         const adminDb = client.db().admin();
         const result = await adminDb.listDatabases();
-        const databases = result.databases.map((db) => ({
+        const allowlist = clientManager.getOrgConfig(org).allowlist;
+        const visible = allowlist
+          ? result.databases.filter((db) => allowlist.isDatabaseVisible(db.name))
+          : result.databases;
+        const databases = visible.map((db) => ({
           name: db.name,
           sizeOnDisk: db.sizeOnDisk,
           empty: db.empty,
@@ -58,6 +83,9 @@ export function registerTools(server, clientManager, maxDocs) {
         if (error.codeName === "Unauthorized" || error.code === 13) {
           try {
             const config = clientManager.getOrgConfig(org);
+            if (config.allowlist && !config.allowlist.isDatabaseVisible(config.database)) {
+              return textResult([]);
+            }
             return textResult([
               { name: config.database, sizeOnDisk: null, empty: null, note: "listDatabases not authorized, showing configured default only" },
             ]);
@@ -76,8 +104,9 @@ export function registerTools(server, clientManager, maxDocs) {
     { org: orgKeySchema, database: databaseSchema },
     async ({ org, database }) => {
       try {
+        guardDatabase(clientManager, org, database);
         const db = await clientManager.getDatabase(org, database);
-        const collections = await db.listCollections().toArray();
+        const collections = filterCollections(clientManager, org, database, await db.listCollections().toArray());
         const result = collections.map((col) => ({
           name: col.name,
           type: col.type,
@@ -101,6 +130,7 @@ export function registerTools(server, clientManager, maxDocs) {
     },
     async ({ org, database, collection, sample_size }) => {
       try {
+        guardCollection(clientManager, org, database, collection);
         const db = await clientManager.getDatabase(org, database);
         const col = db.collection(collection);
         const docs = await col.find({}).limit(sample_size).toArray();
@@ -138,6 +168,7 @@ export function registerTools(server, clientManager, maxDocs) {
     },
     async ({ org, database, collection }) => {
       try {
+        guardCollection(clientManager, org, database, collection);
         const db = await clientManager.getDatabase(org, database);
         const indexes = await db.collection(collection).indexes();
         return textResult(indexes);
@@ -153,8 +184,9 @@ export function registerTools(server, clientManager, maxDocs) {
     { org: orgKeySchema, database: databaseSchema },
     async ({ org, database }) => {
       try {
+        guardDatabase(clientManager, org, database);
         const db = await clientManager.getDatabase(org, database);
-        const collections = await db.listCollections().toArray();
+        const collections = filterCollections(clientManager, org, database, await db.listCollections().toArray());
         const stats = await Promise.all(
           collections.map(async (col) => {
             try {
@@ -194,6 +226,7 @@ export function registerTools(server, clientManager, maxDocs) {
     },
     async ({ org, database, collection, limit }) => {
       try {
+        guardCollection(clientManager, org, database, collection);
         const db = await clientManager.getDatabase(org, database);
         const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 100);
         const docs = await db.collection(collection).find({}).limit(safeLimit).toArray();
@@ -222,6 +255,7 @@ export function registerTools(server, clientManager, maxDocs) {
     },
     async ({ org, database, collection, filter, projection, sort, limit }) => {
       try {
+        guardCollection(clientManager, org, database, collection);
         const parsedFilter = parseJsonSafe(filter, "filter");
         if (parsedFilter.error) return errorResult(parsedFilter.error);
         const options = {};
@@ -261,10 +295,15 @@ export function registerTools(server, clientManager, maxDocs) {
     },
     async ({ org, database, collection, pipeline }) => {
       try {
+        guardCollection(clientManager, org, database, collection);
         const parsedPipeline = parseJsonSafe(pipeline, "pipeline");
         if (parsedPipeline.error) return errorResult(parsedPipeline.error);
         const validation = validateAggregationPipeline(parsedPipeline.value);
         if (!validation.valid) return errorResult(validation.reason);
+        const allowlist = clientManager.getOrgConfig(org).allowlist;
+        if (allowlist) {
+          allowlist.assertPipeline(parsedPipeline.value, clientManager.resolveDatabase(org, database));
+        }
         const hasLimit = parsedPipeline.value.some((stage) => "$limit" in stage);
         const safePipeline = hasLimit
           ? parsedPipeline.value
@@ -293,6 +332,7 @@ export function registerTools(server, clientManager, maxDocs) {
     },
     async ({ org, database, collection, filter }) => {
       try {
+        guardCollection(clientManager, org, database, collection);
         const parsedFilter = parseJsonSafe(filter, "filter");
         if (parsedFilter.error) return errorResult(parsedFilter.error);
         const db = await clientManager.getDatabase(org, database);
@@ -316,6 +356,7 @@ export function registerTools(server, clientManager, maxDocs) {
     },
     async ({ org, database, collection, field, filter }) => {
       try {
+        guardCollection(clientManager, org, database, collection);
         const parsedFilter = parseJsonSafe(filter, "filter");
         if (parsedFilter.error) return errorResult(parsedFilter.error);
         const db = await clientManager.getDatabase(org, database);
