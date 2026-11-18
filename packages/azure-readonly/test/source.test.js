@@ -312,7 +312,7 @@ test("source_snapshot marks a month partial while the calendar month is open or 
 });
 
 test("source_snapshot follows nextLink and notes truncation at the page cap", async () => {
-  const NEXT = "https://management.azure.com/subscriptions/x/providers/Microsoft.CostManagement/query?$skiptoken=t";
+  const NEXT = `https://management.azure.com/subscriptions/${SUB_A}/providers/Microsoft.CostManagement/query?$skiptoken=t`;
   const build = (pages) =>
     makeManager([cliOrg("acme", [SUB_A])], {
       usage: async () => ({
@@ -341,4 +341,22 @@ test("source_snapshot follows nextLink and notes truncation at the page cap", as
   const capped = await collectSourceSnapshot(endless.manager, { from: "2026-10-01", to: "2026-10-31" }, NOW);
   assert.equal(endless.calls.next.length, 19);
   assert.ok(capped.notes.some((n) => n.includes(`acme/${SUB_A}: cost results truncated after 20 pages`)));
+});
+
+test("source_snapshot notes an unfollowable nextLink without suggesting a narrower period", async () => {
+  const { manager, calls } = makeManager([cliOrg("acme", [SUB_A])], {
+    usage: async () => ({
+      columns: COLUMNS.map((name) => ({ name })),
+      rows: [row(1, "2026-10", "Storage")],
+      nextLink: `https://management.azure.com/subscriptions/${SUB_A}/providers/Microsoft.Compute/virtualMachines/vm/powerOff`,
+    }),
+    next: async () => {
+      throw new Error("must not be called");
+    },
+  });
+  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  assert.equal(calls.next.length, 0);
+  const note = snapshot.notes.find((n) => n.startsWith(`acme/${SUB_A}: cost results incomplete`));
+  assert.ok(note);
+  assert.doesNotMatch(note, /truncated after|narrow/i);
 });

@@ -218,7 +218,11 @@ export async function collectSourceSnapshot(clientManager, { from, to }, now = n
         toDate,
       });
       if (result.truncated) {
-        notes.push(`${label}: cost results truncated after ${result.pages} pages, totals may be incomplete`);
+        notes.push(
+          result.truncationReason === "unfollowable-link"
+            ? `${label}: cost results incomplete, the continuation link was not followed because it did not point to the expected Cost Management query endpoint, totals may be incomplete`
+            : `${label}: cost results truncated after ${result.pages} pages, totals may be incomplete`
+        );
       }
       if (result.fellBack) {
         notes.push(`${label}: richer cost aggregation rejected, used PreTaxCost only`);

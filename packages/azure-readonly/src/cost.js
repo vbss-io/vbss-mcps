@@ -40,7 +40,8 @@ export function buildBreakdownQuery({ costType, granularity, groupBy, fromDate, 
   };
 }
 
-const COST_COLUMN_NAMES = /\b(PreTaxCost|CostUSD|CostInBillingCurrency)\b|\bCost\b(?!\s+Management)/;
+const RICH_COLUMN_ERROR = /\b(CostUSD|CostInBillingCurrency)\b|['"`]Cost['"`]|\bCost\b\s+(?:[Cc]olumn|[Aa]ggregation)\b|(?:[Cc]olumn|[Aa]ggregation)\s+['"`]?Cost\b(?!\s*Management)/;
+const QUERY_PATH_SUFFIX = "/providers/microsoft.costmanagement/query";
 const MANAGEMENT_HOST = /(^|\.)management\.(azure\.com|chinacloudapi\.cn|usgovcloudapi\.net|microsoftazure\.de)$/;
 
 export const MAX_PAGES = 20;
@@ -49,7 +50,7 @@ export function isUnsupportedColumnError(error) {
   const status = error?.statusCode ?? error?.status;
   if (status !== 400) return false;
   const text = `${error.code || ""} ${error.message || ""}`;
-  return COST_COLUMN_NAMES.test(text) || /aggregat/i.test(text);
+  return RICH_COLUMN_ERROR.test(text);
 }
 
 export function pickCurrency(row) {
@@ -69,50 +70,77 @@ function currencyOf(rows) {
   return null;
 }
 
-function followableLink(nextLink) {
+function followableLink(nextLink, scope) {
   try {
     const url = new URL(nextLink);
-    return url.protocol === "https:" && MANAGEMENT_HOST.test(url.hostname);
+    if (url.protocol !== "https:" || !MANAGEMENT_HOST.test(url.hostname)) return false;
+    const path = url.pathname.toLowerCase();
+    if (!path.endsWith(QUERY_PATH_SUFFIX)) return false;
+    return path.slice(0, -QUERY_PATH_SUFFIX.length) === `/${scope}`.toLowerCase();
   } catch {
     return false;
   }
 }
 
-async function fetchNextPage(costManagement, nextLink, query) {
+function retryAfterMs(headers) {
+  const raw = typeof headers?.get === "function" ? headers.get("retry-after") : headers?.["retry-after"];
+  const seconds = Number(raw);
+  if (raw === undefined || raw === null || raw === "" || !Number.isFinite(seconds) || seconds < 0) return undefined;
+  return Math.min(seconds, 60) * 1000;
+}
+
+async function fetchNextPage(costManagement, nextLink, query, scope) {
   const client = costManagement?._client;
-  if (!followableLink(nextLink) || typeof client?.pathUnchecked !== "function") return null;
-  const response = await withRetry(() =>
-    client.pathUnchecked(nextLink).post({
+  if (!followableLink(nextLink, scope) || typeof client?.pathUnchecked !== "function") return null;
+  return withRetry(async () => {
+    const response = await client.pathUnchecked(nextLink).post({
       contentType: "application/json",
       headers: { accept: "application/json" },
       body: query,
-    })
-  );
-  if (String(response.status) !== "200") {
-    const error = new Error(response.body?.error?.message || `Cost Management next page failed with status ${response.status}`);
-    error.statusCode = Number(response.status);
-    error.code = response.body?.error?.code;
-    throw error;
-  }
-  return response.body?.properties ?? response.body ?? {};
+    });
+    if (String(response.status) !== "200") {
+      const error = new Error(response.body?.error?.message || `Cost Management next page failed with status ${response.status}`);
+      error.statusCode = Number(response.status);
+      error.code = response.body?.error?.code;
+      error.retryAfterMs = retryAfterMs(response.headers);
+      throw error;
+    }
+    return response.body?.properties ?? response.body ?? {};
+  });
 }
 
-async function collectPages(costManagement, first, query, maxPages) {
+async function collectPages(costManagement, first, query, scope, maxPages) {
   const parsedFirst = parseCostResult(first);
   const columns = parsedFirst.columns;
   const rows = [...parsedFirst.rows];
   const wire = JSON.parse(JSON.stringify(query));
   let nextLink = first?.nextLink ?? null;
   let pages = 1;
-  while (nextLink && pages < maxPages) {
-    const page = await fetchNextPage(costManagement, nextLink, wire);
-    if (page === null) break;
+  let truncationReason = null;
+  while (nextLink) {
+    if (pages >= maxPages) {
+      truncationReason = "page-cap";
+      break;
+    }
+    const page = await fetchNextPage(costManagement, nextLink, wire, scope);
+    if (page === null) {
+      truncationReason = "unfollowable-link";
+      break;
+    }
     const parsed = parseCostResult({ columns: page.columns ?? first.columns, rows: page.rows });
     rows.push(...parsed.rows);
     nextLink = page.nextLink ?? null;
     pages += 1;
   }
-  return { columns, rows, pages, truncated: Boolean(nextLink) };
+  return { columns, rows, pages, truncated: truncationReason !== null, truncationReason };
+}
+
+export function truncationNote(result) {
+  if (!result.truncated) return null;
+  if (result.truncationReason === "unfollowable-link") {
+    return "Results are incomplete: the continuation link returned by Azure was not followed because it did not point to the expected Cost Management query endpoint.";
+  }
+  return `Results truncated after ${result.pages} pages; narrow the period or grouping to see the rest.`;
 }
 
 export async function queryWithFallback(costManagement, scope, params, { maxPages = MAX_PAGES } = {}) {
@@ -120,24 +148,27 @@ export async function queryWithFallback(costManagement, scope, params, { maxPage
   for (let i = 0; i < attempts.length; i++) {
     const columns = attempts[i];
     const query = buildBreakdownQuery({ ...params, columns });
+    let first;
     try {
-      const first = await withRetry(() => costManagement.query.usage(scope, query));
-      const parsed = await collectPages(costManagement, first, query, maxPages);
-      const returnedColumns = RICH_COLUMNS.filter((c) => parsed.columns.includes(c));
-      return {
-        query: JSON.parse(JSON.stringify(query)),
-        columns: parsed.columns,
-        rows: parsed.rows,
-        currency: currencyOf(parsed.rows),
-        requestedColumns: columns,
-        returnedColumns,
-        notAvailable: RICH_COLUMNS.filter((c) => !returnedColumns.includes(c)),
-        fellBack: i > 0,
-        pages: parsed.pages,
-        truncated: parsed.truncated,
-      };
+      first = await withRetry(() => costManagement.query.usage(scope, query));
     } catch (error) {
       if (i === attempts.length - 1 || !isUnsupportedColumnError(error)) throw error;
+      continue;
     }
+    const parsed = await collectPages(costManagement, first, query, scope, maxPages);
+    const returnedColumns = RICH_COLUMNS.filter((c) => parsed.columns.includes(c));
+    return {
+      query: JSON.parse(JSON.stringify(query)),
+      columns: parsed.columns,
+      rows: parsed.rows,
+      currency: currencyOf(parsed.rows),
+      requestedColumns: columns,
+      returnedColumns,
+      notAvailable: RICH_COLUMNS.filter((c) => !returnedColumns.includes(c)),
+      fellBack: i > 0,
+      pages: parsed.pages,
+      truncated: parsed.truncated,
+      truncationReason: parsed.truncationReason,
+    };
   }
 }

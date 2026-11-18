@@ -142,6 +142,21 @@ test("isUnsupportedColumnError only matches 400 column-style errors", () => {
   assert.equal(isUnsupportedColumnError(undefined), false);
 });
 
+test("get_cost_breakdown does not fall back on cost-worded messages that name no requested column", async () => {
+  for (const message of [
+    "Cost data is not available for the requested timeframe",
+    "Grouping count cannot exceed 2. Cost queries support at most two grouping columns.",
+    "Dataset aggregation is required when grouping",
+  ]) {
+    const { server, calls } = setup(async () => {
+      throw badRequest(message);
+    });
+    const result = await server.call("get_cost_breakdown", ARGS);
+    assert.equal(result.isError, true, message);
+    assert.equal(calls.usage.length, 1, message);
+  }
+});
+
 test("get_cost_breakdown surfaces dimension, timeframe and grouping errors without a second query", async () => {
   for (const message of [
     "Invalid dimension name: Foo",
@@ -161,11 +176,12 @@ test("get_cost_breakdown surfaces dimension, timeframe and grouping errors witho
 
 test("isUnsupportedColumnError matches requested cost columns and aggregation errors only", () => {
   for (const message of [
-    "column 'PreTaxCost' is not supported",
     "Invalid column CostUSD",
     "aggregation Cost not valid",
     "CostInBillingCurrency is unknown",
-    "Invalid aggregation function",
+    "The column 'Cost' is not supported for this offer",
+    "Cost column is not valid",
+    "Cost aggregation is not supported",
   ]) {
     assert.equal(isUnsupportedColumnError(badRequest(message)), true, message);
   }
@@ -175,6 +191,11 @@ test("isUnsupportedColumnError matches requested cost columns and aggregation er
     "grouping count exceeds 2",
     "ActualCost type is not supported",
     "Cost Management is not available",
+    "Invalid aggregation function",
+    "column 'PreTaxCost' is not supported",
+    "Cost data is not available for the requested timeframe",
+    "Grouping count cannot exceed 2. Cost queries support at most two grouping columns.",
+    "Dataset aggregation is required when grouping",
   ]) {
     assert.equal(isUnsupportedColumnError(badRequest(message)), false, message);
   }
@@ -194,7 +215,7 @@ test("get_cost_breakdown reports a non-empty currency when the first row has an 
   assert.equal(out.currency, "BRL");
 });
 
-const NEXT = "https://management.azure.com/subscriptions/x/providers/Microsoft.CostManagement/query?api-version=2025-03-01&$skiptoken=abc";
+const NEXT = `https://management.azure.com/subscriptions/${SUB_A}/providers/Microsoft.CostManagement/query?api-version=2025-03-01&$skiptoken=abc`;
 
 function pagedSetup(totalPages, extra = {}) {
   const { manager, calls } = makeManager([cliOrg("acme", [SUB_A])], {
@@ -243,6 +264,128 @@ test("get_cost_breakdown stops at the page cap and flags truncated", async () =>
   assert.equal(out.rowCount, 20);
   assert.equal(out.truncated, true);
   assert.match(out.notes[0], /truncated after 20 pages/);
+});
+
+test("get_cost_breakdown retries a throttled next page and succeeds", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let attempts = 0;
+  const { server, calls } = pagedSetup(2, {
+    next: async () => {
+      attempts += 1;
+      if (attempts < 3) return { status: "429", body: { error: { code: "429", message: "Too many requests" } } };
+      return { status: "200", body: { properties: { columns: [{ name: "PreTaxCost" }, { name: "ServiceName" }], rows: [[1, "P2"]] } } };
+    },
+  });
+  const pending = server.call("get_cost_breakdown", ARGS);
+  for (let i = 0; i < 2; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(10000);
+  }
+  const out = parseText(await pending);
+  assert.equal(calls.next.length, 3);
+  assert.equal(out.pages, 2);
+  assert.equal(out.truncated, false);
+  assert.deepEqual(out.rows.map((r) => r.ServiceName), ["P1", "P2"]);
+});
+
+test("get_cost_breakdown honours Retry-After on a throttled next page", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let attempts = 0;
+  const { server, calls } = pagedSetup(2, {
+    next: async () => {
+      attempts += 1;
+      if (attempts === 1) return { status: "429", headers: { "retry-after": "2" }, body: {} };
+      return { status: "200", body: { properties: { columns: [{ name: "PreTaxCost" }, { name: "ServiceName" }], rows: [[1, "P2"]] } } };
+    },
+  });
+  const pending = server.call("get_cost_breakdown", ARGS);
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(1999);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.next.length, 1);
+  t.mock.timers.tick(1);
+  const out = parseText(await pending);
+  assert.equal(calls.next.length, 2);
+  assert.equal(out.rowCount, 2);
+});
+
+test("get_cost_breakdown fails a persistently throttled next page after the retry budget", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { server, calls } = pagedSetup(2, {
+    next: async () => ({ status: "429", body: { error: { code: "429", message: "Too many requests" } } }),
+  });
+  const pending = server.call("get_cost_breakdown", ARGS);
+  for (let i = 0; i < 2; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(10000);
+  }
+  const result = await pending;
+  assert.equal(calls.next.length, 3);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /Too many requests/);
+});
+
+test("get_cost_breakdown never falls back when a later page returns a column-style 400", async () => {
+  const { server, calls } = pagedSetup(3, {
+    next: async () => ({ status: "400", body: { error: { code: "BadRequest", message: "Invalid column CostUSD" } } }),
+  });
+  const result = await server.call("get_cost_breakdown", ARGS);
+  assert.equal(result.isError, true);
+  assert.equal(calls.usage.length, 1);
+  assert.equal(calls.next.length, 1);
+});
+
+test("get_cost_breakdown only follows query links under the original scope", async () => {
+  const links = [
+    `https://management.azure.com/subscriptions/${SUB_A}/providers/Microsoft.Compute/virtualMachines/vm/powerOff?api-version=1`,
+    `https://management.azure.com/subscriptions/${SUB_B}/providers/Microsoft.CostManagement/query?x=1`,
+    `https://management.azure.com/subscriptions/${SUB_A}/resourceGroups/rg/providers/Microsoft.CostManagement/query?x=1`,
+    `http://management.azure.com/subscriptions/${SUB_A}/providers/Microsoft.CostManagement/query?x=1`,
+  ];
+  for (const link of links) {
+    const { manager, calls } = makeManager([cliOrg("acme", [SUB_A, SUB_B])], {
+      usage: async () => ({ columns: [{ name: "PreTaxCost" }], rows: [[1]], nextLink: link }),
+      next: async () => {
+        throw new Error("must not be called");
+      },
+    });
+    const server = makeFakeServer();
+    registerSourceTools(server, manager);
+    const out = parseText(await server.call("get_cost_breakdown", ARGS));
+    assert.equal(calls.next.length, 0, link);
+    assert.equal(out.truncated, true, link);
+    assert.equal(out.truncationReason, "unfollowable-link", link);
+  }
+  const upper = `https://MANAGEMENT.azure.com/SUBSCRIPTIONS/${SUB_A}/PROVIDERS/MICROSOFT.COSTMANAGEMENT/QUERY?x=1`;
+  const { manager, calls } = makeManager([cliOrg("acme", [SUB_A])], {
+    usage: async () => ({ columns: [{ name: "PreTaxCost" }], rows: [[1]], nextLink: upper }),
+    next: async () => ({ status: "200", body: { properties: { columns: [{ name: "PreTaxCost" }], rows: [[2]] } } }),
+  });
+  const server = makeFakeServer();
+  registerSourceTools(server, manager);
+  const out = parseText(await server.call("get_cost_breakdown", ARGS));
+  assert.equal(calls.next.length, 1);
+  assert.equal(out.rowCount, 2);
+  assert.equal(out.truncated, false);
+});
+
+test("get_cost_breakdown distinguishes the page cap from an unfollowable link", async () => {
+  const capped = parseText(await pagedSetup(1000).server.call("get_cost_breakdown", ARGS));
+  assert.equal(capped.truncationReason, "page-cap");
+  assert.match(capped.notes[0], /narrow the period/);
+  const { manager } = makeManager([cliOrg("acme", [SUB_A])], {
+    usage: async () => ({ columns: [{ name: "PreTaxCost" }], rows: [[1]], nextLink: "https://evil.example.com/next" }),
+    next: async () => ({}),
+  });
+  const server = makeFakeServer();
+  registerSourceTools(server, manager);
+  const blocked = parseText(await server.call("get_cost_breakdown", ARGS));
+  assert.equal(blocked.truncated, true);
+  assert.equal(blocked.truncationReason, "unfollowable-link");
+  assert.doesNotMatch(blocked.notes[0], /narrow/i);
+  assert.match(blocked.notes[0], /continuation link/);
+  const complete = parseText(await pagedSetup(2).server.call("get_cost_breakdown", ARGS));
+  assert.equal(complete.truncationReason, undefined);
 });
 
 test("get_cost_breakdown flags truncated when the nextLink cannot be followed", async () => {

@@ -31,7 +31,7 @@ export async function withRetry(fn, retries = 2) {
     } catch (error) {
       const isTooMany = error.statusCode === 429 || (error.message && error.message.includes("Too many requests"));
       if (!isTooMany || attempt === retries) throw error;
-      const delay = (attempt + 1) * 5000;
+      const delay = error.retryAfterMs ?? (attempt + 1) * 5000;
       await new Promise((r) => setTimeout(r, delay));
     }
   }

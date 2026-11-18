@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { queryWithFallback, parseRange } from "./cost.js";
+import { queryWithFallback, parseRange, truncationNote } from "./cost.js";
 import { collectSourceHealth, collectSourceSnapshot } from "./source.js";
 import { textResult, errorResult, truncatedResult } from "./util.js";
 
@@ -62,7 +62,7 @@ export function registerSourceTools(server, clientManager, { now = () => new Dat
           pages: result.pages,
           truncated: result.truncated,
           ...(result.truncated
-            ? { notes: [`Results truncated after ${result.pages} pages; narrow the period or grouping to see the rest.`] }
+            ? { truncationReason: result.truncationReason, notes: [truncationNote(result)] }
             : {}),
           rows: result.rows,
         });
