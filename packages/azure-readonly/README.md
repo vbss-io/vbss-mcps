@@ -63,11 +63,11 @@ O App Registration precisa dos seguintes roles na subscription:
 
 ### Login via Azure CLI (sem service principal)
 
-Por org, `AZURE_<ORG>_AUTH=cli` usa a sessão do `az login` (`AzureCliCredential`) em vez de service principal. Nesse modo só `AZURE_<ORG>_SUBSCRIPTION_ID` é obrigatório; `AZURE_<ORG>_TENANT_ID` é opcional. Sem `AUTH` (ou com `AUTH=sp`) vale o comportamento de service principal descrito acima. O `az` respeita o `AZURE_CONFIG_DIR` do ambiente do processo.
+Por org, `AZURE_<ORG>_AUTH_MODE=cli` usa a sessão do `az login` (`AzureCliCredential`) em vez de service principal. Nesse modo só `AZURE_<ORG>_SUBSCRIPTION_ID` é obrigatório; `AZURE_<ORG>_TENANT_ID` é opcional. Sem `AUTH_MODE` (ou com `AUTH_MODE=sp`) vale o comportamento de service principal descrito acima. O `az` respeita o `AZURE_CONFIG_DIR` do ambiente do processo.
 
 ```env
 AZURE_ORGS=acme
-AZURE_ACME_AUTH=cli
+AZURE_ACME_AUTH_MODE=cli
 AZURE_ACME_SUBSCRIPTION_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 AZURE_ACME_SUBSCRIPTION_IDS=yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy,zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz
 ```

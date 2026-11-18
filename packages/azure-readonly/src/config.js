@@ -34,10 +34,10 @@ export function loadOrganizations() {
   const organizations = new Map();
   for (const key of orgKeys) {
     const prefix = `AZURE_${key.toUpperCase()}_`;
-    const authMode = (process.env[`${prefix}AUTH`] || "sp").trim().toLowerCase();
+    const authMode = (process.env[`${prefix}AUTH_MODE`] || "sp").trim().toLowerCase();
     if (!AUTH_MODES.includes(authMode)) {
       throw new Error(
-        `Organization "${key}" has invalid ${prefix}AUTH "${process.env[`${prefix}AUTH`]}". Use "sp" or "cli"`
+        `Organization "${key}" has invalid ${prefix}AUTH_MODE "${process.env[`${prefix}AUTH_MODE`]}". Use "sp" or "cli"`
       );
     }
     const tenantId = process.env[`${prefix}TENANT_ID`];
@@ -48,7 +48,7 @@ export function loadOrganizations() {
     if (authMode === "cli") {
       if (!subscriptionId) {
         throw new Error(
-          `Organization "${key}" with ${prefix}AUTH=cli requires ${prefix}SUBSCRIPTION_ID`
+          `Organization "${key}" with ${prefix}AUTH_MODE=cli requires ${prefix}SUBSCRIPTION_ID`
         );
       }
     } else if (!tenantId || !clientId || !clientSecret || !subscriptionId) {
