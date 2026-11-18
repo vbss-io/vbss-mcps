@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
-import { queryWithFallback, parseRange } from "./cost.js";
+import { queryWithFallback, parseRange, pickCurrency } from "./cost.js";
 import { withRetry } from "./util.js";
 
 export const CONTRACT_VERSION = 1;
 
 const EXPIRED_PATTERN = /expired|AADSTS700082|AADSTS70043|AADSTS50173|AADSTS7000222|az login|Please run/i;
+const CLI_MISSING_PATTERN = /Azure CLI could not be found|Azure CLI not found|az(\.cmd|\.exe)?'? is not recognized|az: (command )?not found|spawn az(\.cmd)? ENOENT/i;
+const LAG_DAYS = 3;
 
 function messageOf(error) {
   return error?.message ? String(error.message) : String(error);
@@ -79,7 +81,12 @@ export async function collectSourceHealth(clientManager, now = new Date()) {
     problems.push(...result.problems);
     if (result.authError !== null) {
       allAuthenticated = false;
-      if (EXPIRED_PATTERN.test(messageOf(result.authError))) expired = true;
+      const message = messageOf(result.authError);
+      if (CLI_MISSING_PATTERN.test(message)) {
+        problems.push(`${target.org}/${target.subscriptionId}: Azure CLI not found on PATH`);
+      } else if (EXPIRED_PATTERN.test(message)) {
+        expired = true;
+      }
     }
   }
   details.subscriptionCount = targets.length;
@@ -106,12 +113,14 @@ function monthWindows(fromDate, toDate) {
     const monthStart = new Date(Date.UTC(year, month, 1));
     if (monthStart > toDate) break;
     const monthEnd = new Date(Date.UTC(year, month + 1, 0, 23, 59, 59));
+    const calendarEnd = monthEnd.toISOString().slice(0, 10);
     const start = monthStart < fromDate ? fromDate : monthStart;
     const end = monthEnd > toDate ? toDate : monthEnd;
     windows.push({
       key: `${year}-${String(month + 1).padStart(2, "0")}`,
       from: start.toISOString().slice(0, 10),
       to: end.toISOString().slice(0, 10),
+      calendarEnd,
     });
     month += 1;
     if (month > 11) {
@@ -137,11 +146,18 @@ function monthKeyOf(row) {
 function valueOf(row) {
   for (const column of ["PreTaxCost", "Cost", "CostInBillingCurrency"]) {
     if (typeof row[column] === "number") {
-      return { value: row[column], unit: row.Currency ?? row.BillingCurrency ?? row.BillingCurrencyCode ?? "unknown" };
+      return { value: row[column], unit: pickCurrency(row) ?? "unknown" };
     }
   }
   if (typeof row.CostUSD === "number") return { value: row.CostUSD, unit: "USD" };
   return null;
+}
+
+function isPartial(window, today) {
+  if (window.calendarEnd >= today) return true;
+  const threshold = new Date(`${today}T00:00:00Z`);
+  threshold.setUTCDate(threshold.getUTCDate() - LAG_DAYS);
+  return window.to >= threshold.toISOString().slice(0, 10);
 }
 
 function pointsFor(windows, byMonth, today) {
@@ -154,7 +170,7 @@ function pointsFor(windows, byMonth, today) {
       from: window.from,
       to: window.to,
       value,
-      completeness: window.to >= today ? "partial" : "complete",
+      completeness: isPartial(window, today) ? "partial" : "complete",
     };
   });
 }
@@ -201,6 +217,9 @@ export async function collectSourceSnapshot(clientManager, { from, to }, now = n
         fromDate,
         toDate,
       });
+      if (result.truncated) {
+        notes.push(`${label}: cost results truncated after ${result.pages} pages, totals may be incomplete`);
+      }
       if (result.fellBack) {
         notes.push(`${label}: richer cost aggregation rejected, used PreTaxCost only`);
       }

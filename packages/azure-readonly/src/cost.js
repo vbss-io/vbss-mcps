@@ -40,26 +40,89 @@ export function buildBreakdownQuery({ costType, granularity, groupBy, fromDate, 
   };
 }
 
+const COST_COLUMN_NAMES = /\b(PreTaxCost|CostUSD|CostInBillingCurrency)\b|\bCost\b(?!\s+Management)/;
+const MANAGEMENT_HOST = /(^|\.)management\.(azure\.com|chinacloudapi\.cn|usgovcloudapi\.net|microsoftazure\.de)$/;
+
+export const MAX_PAGES = 20;
+
 export function isUnsupportedColumnError(error) {
   const status = error?.statusCode ?? error?.status;
   if (status !== 400) return false;
-  return /column|aggregat|support|invalid|unknown|not valid/i.test(`${error.code || ""} ${error.message || ""}`);
+  const text = `${error.code || ""} ${error.message || ""}`;
+  return COST_COLUMN_NAMES.test(text) || /aggregat/i.test(text);
+}
+
+export function pickCurrency(row) {
+  if (!row) return null;
+  for (const key of ["Currency", "BillingCurrency", "BillingCurrencyCode"]) {
+    const value = row[key];
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return null;
 }
 
 function currencyOf(rows) {
-  const row = rows[0];
-  if (!row) return null;
-  return row.Currency ?? row.BillingCurrency ?? row.BillingCurrencyCode ?? null;
+  for (const row of rows) {
+    const currency = pickCurrency(row);
+    if (currency !== null) return currency;
+  }
+  return null;
 }
 
-export async function queryWithFallback(costManagement, scope, params) {
+function followableLink(nextLink) {
+  try {
+    const url = new URL(nextLink);
+    return url.protocol === "https:" && MANAGEMENT_HOST.test(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+async function fetchNextPage(costManagement, nextLink, query) {
+  const client = costManagement?._client;
+  if (!followableLink(nextLink) || typeof client?.pathUnchecked !== "function") return null;
+  const response = await withRetry(() =>
+    client.pathUnchecked(nextLink).post({
+      contentType: "application/json",
+      headers: { accept: "application/json" },
+      body: query,
+    })
+  );
+  if (String(response.status) !== "200") {
+    const error = new Error(response.body?.error?.message || `Cost Management next page failed with status ${response.status}`);
+    error.statusCode = Number(response.status);
+    error.code = response.body?.error?.code;
+    throw error;
+  }
+  return response.body?.properties ?? response.body ?? {};
+}
+
+async function collectPages(costManagement, first, query, maxPages) {
+  const parsedFirst = parseCostResult(first);
+  const columns = parsedFirst.columns;
+  const rows = [...parsedFirst.rows];
+  const wire = JSON.parse(JSON.stringify(query));
+  let nextLink = first?.nextLink ?? null;
+  let pages = 1;
+  while (nextLink && pages < maxPages) {
+    const page = await fetchNextPage(costManagement, nextLink, wire);
+    if (page === null) break;
+    const parsed = parseCostResult({ columns: page.columns ?? first.columns, rows: page.rows });
+    rows.push(...parsed.rows);
+    nextLink = page.nextLink ?? null;
+    pages += 1;
+  }
+  return { columns, rows, pages, truncated: Boolean(nextLink) };
+}
+
+export async function queryWithFallback(costManagement, scope, params, { maxPages = MAX_PAGES } = {}) {
   const attempts = [RICH_COLUMNS, BASE_COLUMNS];
   for (let i = 0; i < attempts.length; i++) {
     const columns = attempts[i];
     const query = buildBreakdownQuery({ ...params, columns });
     try {
-      const result = await withRetry(() => costManagement.query.usage(scope, query));
-      const parsed = parseCostResult(result);
+      const first = await withRetry(() => costManagement.query.usage(scope, query));
+      const parsed = await collectPages(costManagement, first, query, maxPages);
       const returnedColumns = RICH_COLUMNS.filter((c) => parsed.columns.includes(c));
       return {
         query: JSON.parse(JSON.stringify(query)),
@@ -70,6 +133,8 @@ export async function queryWithFallback(costManagement, scope, params) {
         returnedColumns,
         notAvailable: RICH_COLUMNS.filter((c) => !returnedColumns.includes(c)),
         fellBack: i > 0,
+        pages: parsed.pages,
+        truncated: parsed.truncated,
       };
     } catch (error) {
       if (i === attempts.length - 1 || !isUnsupportedColumnError(error)) throw error;

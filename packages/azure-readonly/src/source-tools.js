@@ -59,6 +59,11 @@ export function registerSourceTools(server, clientManager, { now = () => new Dat
           notAvailable: result.notAvailable,
           columns: result.columns,
           rowCount: result.rows.length,
+          pages: result.pages,
+          truncated: result.truncated,
+          ...(result.truncated
+            ? { notes: [`Results truncated after ${result.pages} pages; narrow the period or grouping to see the rest.`] }
+            : {}),
           rows: result.rows,
         });
       } catch (error) {

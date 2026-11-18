@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerSourceTools } from "../src/source-tools.js";
-import { isUnsupportedColumnError, parseRange } from "../src/cost.js";
+import { isUnsupportedColumnError, parseRange, pickCurrency, MAX_PAGES } from "../src/cost.js";
 import { badRequest, cliOrg, costResult, makeFakeServer, makeManager, parseText, SUB_A, SUB_B } from "./helpers.js";
 
 const RICH = ["PreTaxCost", "CostUSD", "Cost", "CostInBillingCurrency"];
@@ -84,7 +84,7 @@ test("get_cost_breakdown does not fall back on unrelated errors", async () => {
 
 test("get_cost_breakdown reports the error when the PreTaxCost-only retry also fails", async () => {
   const { server, calls } = setup(async () => {
-    throw badRequest("Invalid column in query");
+    throw badRequest("Invalid aggregation column CostUSD in query");
   });
   const result = await server.call("get_cost_breakdown", ARGS);
   assert.equal(result.isError, true);
@@ -140,4 +140,145 @@ test("isUnsupportedColumnError only matches 400 column-style errors", () => {
   assert.equal(isUnsupportedColumnError(badRequest("Something else entirely")), false);
   assert.equal(isUnsupportedColumnError(Object.assign(new Error("column"), { statusCode: 500 })), false);
   assert.equal(isUnsupportedColumnError(undefined), false);
+});
+
+test("get_cost_breakdown surfaces dimension, timeframe and grouping errors without a second query", async () => {
+  for (const message of [
+    "Invalid dimension name: Foo",
+    "The timeframe 'Custom' is not supported for this scope",
+    "grouping count exceeds 2",
+    "Invalid query definition",
+  ]) {
+    const { server, calls } = setup(async () => {
+      throw badRequest(message);
+    });
+    const result = await server.call("get_cost_breakdown", ARGS);
+    assert.equal(result.isError, true, message);
+    assert.equal(calls.usage.length, 1, message);
+    assert.ok(result.content[0].text.includes(message), message);
+  }
+});
+
+test("isUnsupportedColumnError matches requested cost columns and aggregation errors only", () => {
+  for (const message of [
+    "column 'PreTaxCost' is not supported",
+    "Invalid column CostUSD",
+    "aggregation Cost not valid",
+    "CostInBillingCurrency is unknown",
+    "Invalid aggregation function",
+  ]) {
+    assert.equal(isUnsupportedColumnError(badRequest(message)), true, message);
+  }
+  for (const message of [
+    "Invalid dimension name: Foo",
+    "timeframe is not supported",
+    "grouping count exceeds 2",
+    "ActualCost type is not supported",
+    "Cost Management is not available",
+  ]) {
+    assert.equal(isUnsupportedColumnError(badRequest(message)), false, message);
+  }
+});
+
+test("pickCurrency skips empty and whitespace values and walks the fallback chain", () => {
+  assert.equal(pickCurrency({ Currency: "", BillingCurrency: "BRL" }), "BRL");
+  assert.equal(pickCurrency({ Currency: "  ", BillingCurrencyCode: " EUR " }), "EUR");
+  assert.equal(pickCurrency({ Currency: "USD" }), "USD");
+  assert.equal(pickCurrency({ Currency: "", BillingCurrency: null }), null);
+  assert.equal(pickCurrency(undefined), null);
+});
+
+test("get_cost_breakdown reports a non-empty currency when the first row has an empty one", async () => {
+  const { server } = setup(async () => costResult(["PreTaxCost", "Currency"], [[1, ""], [2, "BRL"]]));
+  const out = parseText(await server.call("get_cost_breakdown", ARGS));
+  assert.equal(out.currency, "BRL");
+});
+
+const NEXT = "https://management.azure.com/subscriptions/x/providers/Microsoft.CostManagement/query?api-version=2025-03-01&$skiptoken=abc";
+
+function pagedSetup(totalPages, extra = {}) {
+  const { manager, calls } = makeManager([cliOrg("acme", [SUB_A])], {
+    usage: async () => ({
+      columns: [{ name: "PreTaxCost" }, { name: "ServiceName" }],
+      rows: [[1, "P1"]],
+      nextLink: totalPages > 1 ? NEXT : undefined,
+    }),
+    next: async (_url, _options, n) => ({
+      status: "200",
+      body: {
+        properties: {
+          columns: [{ name: "PreTaxCost" }, { name: "ServiceName" }],
+          rows: [[1, `P${n + 1}`]],
+          nextLink: n + 1 < totalPages ? `${NEXT}${n}` : undefined,
+        },
+      },
+    }),
+    ...extra,
+  });
+  const server = makeFakeServer();
+  registerSourceTools(server, manager);
+  return { server, calls };
+}
+
+test("get_cost_breakdown follows nextLink until exhausted and merges the rows", async () => {
+  const { server, calls } = pagedSetup(3);
+  const out = parseText(await server.call("get_cost_breakdown", ARGS));
+  assert.equal(calls.usage.length, 1);
+  assert.equal(calls.next.length, 2);
+  assert.equal(calls.next[0].url, NEXT);
+  assert.equal(calls.next[0].options.body.type, "ActualCost");
+  assert.equal(out.rowCount, 3);
+  assert.deepEqual(out.rows.map((r) => r.ServiceName), ["P1", "P2", "P3"]);
+  assert.equal(out.pages, 3);
+  assert.equal(out.truncated, false);
+  assert.equal(out.notes, undefined);
+});
+
+test("get_cost_breakdown stops at the page cap and flags truncated", async () => {
+  const { server, calls } = pagedSetup(1000);
+  const out = parseText(await server.call("get_cost_breakdown", ARGS));
+  assert.equal(MAX_PAGES, 20);
+  assert.equal(out.pages, 20);
+  assert.equal(calls.next.length, 19);
+  assert.equal(out.rowCount, 20);
+  assert.equal(out.truncated, true);
+  assert.match(out.notes[0], /truncated after 20 pages/);
+});
+
+test("get_cost_breakdown flags truncated when the nextLink cannot be followed", async () => {
+  const foreign = makeManager([cliOrg("acme", [SUB_A])], {
+    usage: async () => ({ columns: [{ name: "PreTaxCost" }], rows: [[1]], nextLink: "https://evil.example.com/next" }),
+    next: async () => {
+      throw new Error("must not be called");
+    },
+  });
+  const server = makeFakeServer();
+  registerSourceTools(server, foreign.manager);
+  const out = parseText(await server.call("get_cost_breakdown", ARGS));
+  assert.equal(foreign.calls.next.length, 0);
+  assert.equal(out.truncated, true);
+  assert.equal(out.pages, 1);
+});
+
+test("get_cost_breakdown surfaces a failing next page as a tool error", async () => {
+  const { server } = pagedSetup(3, {
+    next: async () => ({ status: "500", body: { error: { code: "Boom", message: "page failed" } } }),
+  });
+  const result = await server.call("get_cost_breakdown", ARGS);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /page failed/);
+});
+
+test("get_cost_breakdown reports a single page as not truncated", async () => {
+  const { server, calls } = setup(async () => costResult(["PreTaxCost"], [[1]]));
+  const out = parseText(await server.call("get_cost_breakdown", ARGS));
+  assert.equal(out.pages, 1);
+  assert.equal(out.truncated, false);
+  assert.equal(calls.usage.length, 1);
+});
+
+test("get_cost_breakdown flags truncated when the nextLink is not a valid url", async () => {
+  const { server } = setup(async () => ({ columns: [{ name: "PreTaxCost" }], rows: [[1]], nextLink: "not a url" }));
+  const out = parseText(await server.call("get_cost_breakdown", ARGS));
+  assert.equal(out.truncated, true);
 });

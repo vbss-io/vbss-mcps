@@ -151,9 +151,9 @@ node packages/azure-readonly/src/index.js
 | ---- | ----------- |
 | `get_cost_breakdown` | Custo detalhado: `organization`, `subscriptionId` (opcional, declarada na org), `from`, `to`, `granularity` (`Daily`/`Monthly`/`None`), `groupBy` (lista de dimensões, ex.: `ServiceName`, `MeterCategory`, `Meter`, `ResourceId`, `ResourceGroupName`, `ChargeType`, `PricingModel`), `costType` (`ActualCost` padrão, `AmortizedCost`, `Usage`) |
 | `source_health` | Documento de saúde (contrato v1): por org e subscription, autenticação, nome, estado, `quotaId` (tipo de oferta/sponsorship) e se uma query mínima de custo do mês atual funcionou |
-| `source_snapshot` | Snapshot (contrato v1) de `{ from, to }`: custo mensal por subscription e serviço (ActualCost); mês corrente `partial`, dado ausente `null` com `unknown`, nunca 0 |
+| `source_snapshot` | Snapshot (contrato v1) de `{ from, to }`: custo mensal por subscription e serviço (ActualCost); mês `partial` enquanto o mês de calendário não terminou ou termina nos últimos 3 dias (o dado de custo atrasa até 72h), `complete` depois; dado ausente `null` com `unknown`, nunca 0 |
 
-`get_cost_breakdown` pede `PreTaxCost`, `CostUSD`, `Cost` e `CostInBillingCurrency`. Se a API responder 400 por coluna não suportada na oferta, repete só com `PreTaxCost`. A saída traz as linhas como objetos, `currency`, a `query` enviada, `returnedColumns` e `notAvailable`. Falha de custo no `source_health` vai para `problems`; `ok` só depende de todas as subscriptions autenticarem.
+`get_cost_breakdown` pede `PreTaxCost`, `CostUSD`, `Cost` e `CostInBillingCurrency`. Só se a API responder 400 citando uma coluna de custo pedida (`PreTaxCost`, `CostUSD`, `Cost`, `CostInBillingCurrency`) ou a agregação, repete só com `PreTaxCost`; erros de dimensão, timeframe ou agrupamento (máx. 2) aparecem direto, sem segunda chamada. Segue `nextLink` até acabar, com teto de 20 páginas; se o teto estourar (ou o link não for seguível) a saída traz `truncated: true` e uma nota, e o `source_snapshot` registra a nota. A saída traz as linhas como objetos, `currency`, a `query` enviada, `returnedColumns` e `notAvailable`. Falha de custo no `source_health` vai para `problems`; `ok` só depende de todas as subscriptions autenticarem.
 
 ### Métricas de Performance
 

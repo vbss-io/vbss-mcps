@@ -249,3 +249,96 @@ test("source tools surface unexpected failures as tool errors", async () => {
   assert.equal(health.isError, true);
   assert.match(health.content[0].text, /config exploded/);
 });
+
+test("source_health reports a missing Azure CLI as unknown, not expired", async () => {
+  const { manager } = makeManager([cliOrg("acme", [SUB_A])], {
+    get: async () => {
+      throw new Error("Azure CLI could not be found. Please visit https://aka.ms/azure-cli for installation instructions and then, once installed, authenticate to your Azure account using 'az login'.");
+    },
+    usage: async () => costResult([], []),
+  });
+  const health = await collectSourceHealth(manager, NOW);
+  assert.equal(health.ok, false);
+  assert.equal(health.credential.state, "unknown");
+  assert.ok(health.problems.includes(`acme/${SUB_A}: Azure CLI not found on PATH`));
+});
+
+test("source_health keeps expired for AADSTS codes and a real expired login", async () => {
+  for (const message of ["AADSTS70043: The refresh token has expired", "Interactive authentication is needed. Please run: az login"]) {
+    const { manager } = makeManager([cliOrg("acme", [SUB_A])], {
+      get: async () => {
+        throw new Error(message);
+      },
+      usage: async () => costResult([], []),
+    });
+    const health = await collectSourceHealth(manager, NOW);
+    assert.equal(health.credential.state, "expired", message);
+  }
+});
+
+test("source_snapshot falls back through the currency chain and ends in unknown for empty currencies", async () => {
+  const { manager } = makeManager([cliOrg("acme", [SUB_A])], {
+    usage: async () =>
+      costResult(
+        ["PreTaxCost", "BillingMonth", "ServiceName", "Currency", "BillingCurrency"],
+        [
+          [1, "2026-10-01T00:00:00", "Empty", "", ""],
+          [2, "2026-10-01T00:00:00", "Blank", "  ", "BRL"],
+          [3, "2026-10-01T00:00:00", "Missing", null, null],
+        ]
+      ),
+  });
+  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  const unit = (service) => snapshot.series.find((s) => s.dimensions.service === service).unit;
+  assert.equal(unit("Empty"), "unknown");
+  assert.equal(unit("Blank"), "BRL");
+  assert.equal(unit("Missing"), "unknown");
+});
+
+test("source_snapshot marks a month partial while the calendar month is open or data may still lag", async () => {
+  const build = () =>
+    makeManager([cliOrg("acme", [SUB_A])], {
+      usage: async () => costResult(COLUMNS, [row(1, "2026-10", "Storage"), row(2, "2026-11", "Storage")]),
+    }).manager;
+  const completeness = async (range, now) => {
+    const snapshot = await collectSourceSnapshot(build(), range, now);
+    return snapshot.series[0].points.map((p) => p.completeness);
+  };
+  assert.deepEqual(await completeness({ from: "2026-11-01", to: "2026-11-10" }, NOW), ["partial"]);
+  assert.deepEqual(await completeness({ from: "2026-10-01", to: "2026-10-31" }, new Date("2026-11-02T12:00:00Z")), ["partial"]);
+  assert.deepEqual(await completeness({ from: "2026-10-01", to: "2026-10-31" }, new Date("2026-11-03T12:00:00Z")), ["partial"]);
+  assert.deepEqual(await completeness({ from: "2026-10-01", to: "2026-10-31" }, new Date("2026-11-04T12:00:00Z")), ["complete"]);
+  assert.deepEqual(await completeness({ from: "2026-10-01", to: "2026-10-20" }, NOW), ["complete"]);
+});
+
+test("source_snapshot follows nextLink and notes truncation at the page cap", async () => {
+  const NEXT = "https://management.azure.com/subscriptions/x/providers/Microsoft.CostManagement/query?$skiptoken=t";
+  const build = (pages) =>
+    makeManager([cliOrg("acme", [SUB_A])], {
+      usage: async () => ({
+        columns: COLUMNS.map((name) => ({ name })),
+        rows: [row(1, "2026-10", "Storage")],
+        nextLink: NEXT,
+      }),
+      next: async (_url, _options, n) => ({
+        status: "200",
+        body: {
+          properties: {
+            columns: COLUMNS.map((name) => ({ name })),
+            rows: [row(1, "2026-10", `Svc${n}`)],
+            nextLink: n + 1 < pages ? NEXT : undefined,
+          },
+        },
+      }),
+    });
+  const complete = build(3);
+  const snapshot = await collectSourceSnapshot(complete.manager, { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  assert.equal(complete.calls.next.length, 2);
+  assert.deepEqual(snapshot.series.map((s) => s.dimensions.service), ["Storage", "Svc1", "Svc2"]);
+  assert.equal(snapshot.notes.some((n) => n.includes("truncated")), false);
+
+  const endless = build(1000);
+  const capped = await collectSourceSnapshot(endless.manager, { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  assert.equal(endless.calls.next.length, 19);
+  assert.ok(capped.notes.some((n) => n.includes(`acme/${SUB_A}: cost results truncated after 20 pages`)));
+});

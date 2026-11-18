@@ -38,7 +38,7 @@ export function costResult(columns, rows) {
 }
 
 export function makeManager(orgs, behaviours = {}) {
-  const calls = { usage: [], get: [] };
+  const calls = { usage: [], get: [], next: [] };
   const clientFactory = (config) => ({
     credential: {},
     subscriptionId: config.subscriptionId,
@@ -56,6 +56,14 @@ export function makeManager(orgs, behaviours = {}) {
       },
     },
     costManagement: {
+      _client: {
+        pathUnchecked: (url) => ({
+          post: async (options) => {
+            calls.next.push({ url, options });
+            return behaviours.next(url, options, calls.next.length);
+          },
+        }),
+      },
       query: {
         usage: async (scope, definition) => {
           calls.usage.push({ org: config.key, scope, definition });
