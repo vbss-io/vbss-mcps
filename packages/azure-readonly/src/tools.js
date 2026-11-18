@@ -1,30 +1,6 @@
 import { z } from "zod";
-
-function textResult(data) {
-  return {
-    content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
-  };
-}
-
-function errorResult(message) {
-  return {
-    content: [{ type: "text", text: `Error: ${message}` }],
-    isError: true,
-  };
-}
-
-function truncatedResult(data, maxChars = 100000) {
-  const output = JSON.stringify(data, null, 2);
-  if (output.length <= maxChars) {
-    return { content: [{ type: "text", text: output }] };
-  }
-  return {
-    content: [{
-      type: "text",
-      text: output.slice(0, maxChars) + `\n\n... TRUNCATED (${output.length} chars). Narrow your query.`,
-    }],
-  };
-}
+import { textResult, errorResult, truncatedResult, withRetry, parseCostResult } from "./util.js";
+import { registerSourceTools } from "./source-tools.js";
 
 async function collectPages(pageable, maxItems = 5000) {
   const items = [];
@@ -33,19 +9,6 @@ async function collectPages(pageable, maxItems = 5000) {
     if (items.length >= maxItems) break;
   }
   return items;
-}
-
-async function withRetry(fn, retries = 2) {
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      return await fn();
-    } catch (error) {
-      const isTooMany = error.statusCode === 429 || (error.message && error.message.includes("Too many requests"));
-      if (!isTooMany || attempt === retries) throw error;
-      const delay = (attempt + 1) * 5000;
-      await new Promise((r) => setTimeout(r, delay));
-    }
-  }
 }
 
 // The Query API answers 400 "timeframe TheLastMonth is currently not supported", so it is sent as Custom.
@@ -84,16 +47,6 @@ function buildCostQuery({ timeframe, startDate, endDate, granularity, groupBy, f
     queryDef.timePeriod = { from: new Date(startDate), to: new Date(endDate) };
   }
   return queryDef;
-}
-
-function parseCostResult(result = {}) {
-  const columns = (result.columns || []).map((c) => c.name);
-  const rows = (result.rows || []).map((row) => {
-    const obj = {};
-    columns.forEach((col, i) => { obj[col] = row[i]; });
-    return obj;
-  });
-  return { columns, rows };
 }
 
 export function registerTools(server, clientManager) {
@@ -490,4 +443,6 @@ export function registerTools(server, clientManager) {
       }
     }
   );
+
+  registerSourceTools(server, clientManager);
 }

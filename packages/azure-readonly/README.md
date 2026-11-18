@@ -61,6 +61,19 @@ O App Registration precisa dos seguintes roles na subscription:
 - **Cost Management Reader** — consulta de custos
 - **Monitoring Reader** — métricas de performance
 
+### Login via Azure CLI (sem service principal)
+
+Por org, `AZURE_<ORG>_AUTH=cli` usa a sessão do `az login` (`AzureCliCredential`) em vez de service principal. Nesse modo só `AZURE_<ORG>_SUBSCRIPTION_ID` é obrigatório; `AZURE_<ORG>_TENANT_ID` é opcional. Sem `AUTH` (ou com `AUTH=sp`) vale o comportamento de service principal descrito acima. O `az` respeita o `AZURE_CONFIG_DIR` do ambiente do processo.
+
+```env
+AZURE_ORGS=acme
+AZURE_ACME_AUTH=cli
+AZURE_ACME_SUBSCRIPTION_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+AZURE_ACME_SUBSCRIPTION_IDS=yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy,zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz
+```
+
+`AZURE_<ORG>_SUBSCRIPTION_IDS` (opcional, separado por vírgula) declara subscriptions extras da org. Só as tools `get_cost_breakdown`, `source_health` e `source_snapshot` as usam; as demais tools seguem na `SUBSCRIPTION_ID`.
+
 ## Alternativa: usar a partir do clone
 
 Para rodar sem o npm, por exemplo para testar uma mudança no código, clone o repositório e instale as dependências:
@@ -131,6 +144,16 @@ node packages/azure-readonly/src/index.js
 | `get_cost_by_resource_group` | Top N resource groups mais custosos |
 | `get_cost_by_service` | Top N serviços mais custosos |
 | `get_daily_costs` | Breakdown diário de custos |
+
+### Breakdown de custos e contrato de fonte v1
+
+| Tool | Descrição |
+| ---- | ----------- |
+| `get_cost_breakdown` | Custo detalhado: `organization`, `subscriptionId` (opcional, declarada na org), `from`, `to`, `granularity` (`Daily`/`Monthly`/`None`), `groupBy` (lista de dimensões, ex.: `ServiceName`, `MeterCategory`, `Meter`, `ResourceId`, `ResourceGroupName`, `ChargeType`, `PricingModel`), `costType` (`ActualCost` padrão, `AmortizedCost`, `Usage`) |
+| `source_health` | Documento de saúde (contrato v1): por org e subscription, autenticação, nome, estado, `quotaId` (tipo de oferta/sponsorship) e se uma query mínima de custo do mês atual funcionou |
+| `source_snapshot` | Snapshot (contrato v1) de `{ from, to }`: custo mensal por subscription e serviço (ActualCost); mês corrente `partial`, dado ausente `null` com `unknown`, nunca 0 |
+
+`get_cost_breakdown` pede `PreTaxCost`, `CostUSD`, `Cost` e `CostInBillingCurrency`. Se a API responder 400 por coluna não suportada na oferta, repete só com `PreTaxCost`. A saída traz as linhas como objetos, `currency`, a `query` enviada, `returnedColumns` e `notAvailable`. Falha de custo no `source_health` vai para `problems`; `ok` só depende de todas as subscriptions autenticarem.
 
 ### Métricas de Performance
 
