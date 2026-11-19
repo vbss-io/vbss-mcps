@@ -27,7 +27,7 @@ export function registerSourceTools(server, clientManager, { maxDocs, now = () =
     {},
     async () => {
       try {
-        return textResult(await collectSourceHealth(clientManager, now()));
+        return textResult(await collectSourceHealth(clientManager, now(), timezone));
       } catch (error) {
         return errorResult(error.message);
       }

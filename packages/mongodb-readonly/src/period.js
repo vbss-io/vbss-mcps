@@ -1,4 +1,5 @@
 const LAG_DAYS = 3;
+const DAY_MS = 86400000;
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})/;
 
 export function resolveTimezone(raw, envName = "MONGO_TIMEZONE") {
@@ -59,10 +60,22 @@ export function addDays(day, amount) {
   return date.toISOString().slice(0, 10);
 }
 
+function localDay(instantMs, timezone) {
+  return todayIn(new Date(instantMs), timezone);
+}
+
 export function startOfDay(day, timezone) {
   const guess = new Date(`${day}T00:00:00Z`).getTime();
-  const first = guess - offsetMs(guess, timezone);
-  return new Date(guess - offsetMs(first, timezone));
+  const offsets = new Set([
+    offsetMs(guess - DAY_MS, timezone),
+    offsetMs(guess, timezone),
+    offsetMs(guess + DAY_MS, timezone),
+  ]);
+  const candidates = [...offsets]
+    .map((offset) => guess - offset)
+    .filter((instant) => localDay(instant, timezone) === day && localDay(instant - 1000, timezone) < day)
+    .sort((a, b) => a - b);
+  return new Date(candidates.length > 0 ? candidates[0] : guess - offsetMs(guess, timezone));
 }
 
 export function parseRange(from, to) {

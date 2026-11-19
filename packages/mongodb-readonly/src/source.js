@@ -1,10 +1,19 @@
 import { createHash } from "node:crypto";
-import { buildBoundaryPipeline, buildMetricPipeline, guardMetric, metricKey } from "./metrics.js";
-import { buildWindows, isPartial, parseRange, todayIn } from "./period.js";
+import {
+  buildDistinctPipeline,
+  buildLatestPipeline,
+  buildMetricPipeline,
+  guardMetric,
+  metricKey,
+} from "./metrics.js";
+import { addDays, buildWindows, isPartial, parseRange, todayIn } from "./period.js";
 
 export const CONTRACT_VERSION = 1;
 
 const MAX_TIME_MS = 60000;
+const HEALTH_MAX_TIME_MS = 15000;
+const HEALTH_WINDOW_DAYS = 90;
+const DIMENSION_TEXT_LIMIT = 64;
 const AUTH_FAILURE_PATTERN = /authentication failed|AuthenticationFailed/i;
 
 function messageOf(error) {
@@ -18,9 +27,9 @@ function metricOrgs(clientManager) {
     .filter((org) => Array.isArray(org.config.metrics) && org.config.metrics.length > 0);
 }
 
-async function runAggregate(clientManager, org, metric, pipeline) {
+async function runAggregate(clientManager, org, metric, pipeline, maxTimeMS = MAX_TIME_MS) {
   const db = await clientManager.getDatabase(org, metric.database);
-  return db.collection(metric.collection).aggregate(pipeline, { maxTimeMS: MAX_TIME_MS }).toArray();
+  return db.collection(metric.collection).aggregate(pipeline, { maxTimeMS }).toArray();
 }
 
 function toIso(value) {
@@ -38,37 +47,56 @@ function toNumber(value) {
   return Number.isFinite(number) ? number : null;
 }
 
-async function boundary(clientManager, orgKey, config, metric, direction) {
-  const pipeline = buildBoundaryPipeline(metric, direction);
+async function latestDataAt(clientManager, orgKey, config, metric, window, timezone) {
+  const pipeline = buildLatestPipeline(metric, window, timezone);
   guardMetric(config, metric, pipeline);
-  const rows = await runAggregate(clientManager, orgKey, metric, pipeline);
+  const rows = await runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS);
   return rows.length === 0 ? null : toIso(rows[0].value);
 }
 
-async function checkMetric(clientManager, orgKey, config, metric) {
+async function distinctCombinations(clientManager, orgKey, config, metric, window, timezone) {
+  const pipeline = buildDistinctPipeline(metric, window, timezone);
+  guardMetric(config, metric, pipeline);
+  const rows = await runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS);
+  return rows.length === 0 ? 0 : Number(rows[0].distinct);
+}
+
+function granularNote(metric) {
+  return `dimension too granular (more than ${metric.maxDistinct} distinct values of ${metric.dimensions.join(", ")}`;
+}
+
+async function checkMetric(clientManager, orgKey, config, metric, window, timezone) {
   const prefix = `${orgKey}.${metricKey(metric)}`;
   const facts = {};
   const problems = [];
-  let earliest = null;
   let latest = null;
   try {
-    earliest = await boundary(clientManager, orgKey, config, metric, 1);
-    latest = await boundary(clientManager, orgKey, config, metric, -1);
+    latest = await latestDataAt(clientManager, orgKey, config, metric, window, timezone);
+    if (metric.dimensions.length > 0) {
+      const distinct = await distinctCombinations(clientManager, orgKey, config, metric, window, timezone);
+      facts[`${prefix}.dimensionsOk`] = distinct <= metric.maxDistinct;
+      if (distinct > metric.maxDistinct) {
+        problems.push(
+          `${orgKey}/${metricKey(metric)}: ${granularNote(metric)} in the last ${HEALTH_WINDOW_DAYS} days, maxDistinct is ${metric.maxDistinct})`
+        );
+      }
+    }
     facts[`${prefix}.ok`] = true;
-    facts[`${prefix}.earliestDataAt`] = earliest;
+    facts[`${prefix}.earliestDataAt`] = null;
     facts[`${prefix}.latestDataAt`] = latest;
   } catch (error) {
     facts[`${prefix}.ok`] = false;
     facts[`${prefix}.error`] = messageOf(error);
     problems.push(`${orgKey}/${metricKey(metric)}: ${messageOf(error)}`);
   }
-  return { facts, problems, earliest, latest };
+  return { facts, problems, latest };
 }
 
-export async function collectSourceHealth(clientManager, now = new Date()) {
+export async function collectSourceHealth(clientManager, now = new Date(), timezone = "UTC") {
   const details = {};
   const problems = [];
-  let earliest = null;
+  const today = todayIn(now, timezone);
+  const window = { fromDay: addDays(today, -HEALTH_WINDOW_DAYS), toDay: addDays(today, 1) };
   let latest = null;
   let allConnected = true;
   let authFailed = false;
@@ -77,6 +105,8 @@ export async function collectSourceHealth(clientManager, now = new Date()) {
     const status = await clientManager.testConnection(key);
     details[`${key}.connected`] = status.connected;
     details[`${key}.metrics`] = config.metrics.length;
+    details[`${key}.allowlistActive`] = Boolean(config.allowlist);
+    if (!config.allowlist) problems.push(`${key}: no allowlist: metrics may read any database`);
     if (!status.connected) {
       allConnected = false;
       if (AUTH_FAILURE_PATTERN.test(status.error ?? "")) authFailed = true;
@@ -88,10 +118,9 @@ export async function collectSourceHealth(clientManager, now = new Date()) {
       continue;
     }
     for (const metric of config.metrics) {
-      const result = await checkMetric(clientManager, key, config, metric);
+      const result = await checkMetric(clientManager, key, config, metric, window, timezone);
       Object.assign(details, result.facts);
       problems.push(...result.problems);
-      if (result.earliest && (earliest === null || result.earliest < earliest)) earliest = result.earliest;
       if (result.latest && (latest === null || result.latest > latest)) latest = result.latest;
     }
   }
@@ -104,7 +133,7 @@ export async function collectSourceHealth(clientManager, now = new Date()) {
     ok: problems.length === 0,
     checkedAt: now.toISOString(),
     credential: { state, expiresAt: null },
-    coverage: { from: earliest, to: latest },
+    coverage: { from: null, to: latest },
     latestDataAt: latest,
     details,
     problems,
@@ -135,6 +164,18 @@ function dimensionsOf(metric, tuple) {
   return dimensions;
 }
 
+function dimensionText(raw) {
+  if (raw === undefined || raw === null) return "unknown";
+  return String(raw)
+    .slice(0, DIMENSION_TEXT_LIMIT)
+    .replace(/[\ud800-\udbff]$/, "");
+}
+
+function tooGranular(metric, rows) {
+  if (metric.dimensions.length === 0) return false;
+  return new Set(rows.map((row) => JSON.stringify(row.tuple))).size > metric.maxDistinct;
+}
+
 function readRows(metric, documents, windows, maxRows, notes) {
   const label = metricKey(metric);
   const known = new Set(windows.map((window) => window.key));
@@ -152,10 +193,7 @@ function readRows(metric, documents, windows, maxRows, notes) {
       ignored += 1;
       continue;
     }
-    const tuple = metric.dimensions.map((_, index) => {
-      const raw = doc._id[`d${index}`];
-      return raw === undefined || raw === null ? "unknown" : String(raw);
-    });
+    const tuple = metric.dimensions.map((_, index) => dimensionText(doc._id[`d${index}`]));
     rows.push({ period, tuple, value });
   }
   if (ignored > 0) notes.push(`${label}: ${ignored} group(s) ignored because the date or the value could not be read`);
@@ -217,6 +255,7 @@ export async function collectSourceSnapshot(
   const notes = [];
   const evidence = [];
   const failed = [];
+  const granular = [];
   for (const { key, config } of metricOrgs(clientManager)) {
     for (const metric of config.metrics) {
       const label = `${key}/${metricKey(metric)}`;
@@ -226,9 +265,17 @@ export async function collectSourceSnapshot(
         guardMetric(config, metric, pipeline);
         const documents = await runAggregate(clientManager, key, metric, pipeline);
         const rows = readRows(metric, documents, windows, maxRows, notes);
+        if (tooGranular(metric, rows)) {
+          notes.push(
+            `${label}: ${granularNote(metric)} in the window, maxDistinct is ${metric.maxDistinct}); no dimension values emitted`
+          );
+          granular.push(label);
+          series.push(failedSeries(metric, windows, today));
+          continue;
+        }
         series.push(...seriesFor(metric, rows, windows, today, notes));
         for (const row of rows) {
-          evidence.push([metric.name, metric.project ?? null, row.tuple, row.period, row.value]);
+          evidence.push([key, metric.name, metric.project ?? null, metric.unit, row.tuple, row.period, row.value]);
         }
       } catch (error) {
         notes.push(`${label}: ${messageOf(error)}`);
@@ -245,7 +292,14 @@ export async function collectSourceSnapshot(
     return keyA > keyB ? 1 : 0;
   });
   const revision = createHash("sha256")
-    .update(JSON.stringify({ rows: evidence, failed: failed.sort() }))
+    .update(
+      JSON.stringify({
+        period: { from: range.fromDay, to: range.toDay },
+        rows: evidence,
+        failed: failed.sort(),
+        granular: granular.sort(),
+      })
+    )
     .digest("hex");
   return {
     contractVersion: CONTRACT_VERSION,

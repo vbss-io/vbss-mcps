@@ -6,7 +6,48 @@ import { startOfDay, addDays } from "./period.js";
 
 const FIELD_PATH = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/;
 const FORBIDDEN_OPERATORS = new Set(["$where", "$function", "$accumulator"]);
+const VALUE_PATH = /^\$[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/;
 const PERIOD_FORMATS = { month: "%Y-%m", day: "%Y-%m-%d" };
+const RESERVED_DIMENSION = "project";
+const IDENTIFIER_SUFFIX = /(Id|_id|ID)$/;
+const SENSITIVE_WORDS = new Set([
+  "id",
+  "email",
+  "mail",
+  "password",
+  "passwd",
+  "hash",
+  "token",
+  "secret",
+  "salt",
+  "phone",
+  "telefone",
+  "cpf",
+  "cnpj",
+  "document",
+  "address",
+  "endereco",
+  "ip",
+  "name",
+  "nome",
+  "username",
+  "user",
+]);
+const SENSITIVE_FRAGMENTS = [
+  "email",
+  "password",
+  "passwd",
+  "secret",
+  "token",
+  "telefone",
+  "endereco",
+  "username",
+  "address",
+  "phone",
+  "hash",
+  "cpf",
+  "cnpj",
+];
 
 const fieldPath = z.string().regex(FIELD_PATH, "must be a plain field path such as status or customer.plan");
 
@@ -17,9 +58,20 @@ const metricSchema = z
     database: z.string().trim().min(1),
     collection: z.string().trim().min(1),
     dateField: fieldPath,
-    valueExpr: z.union([z.string(), z.number(), z.record(z.any())]).optional(),
+    valueExpr: z
+      .union([z.string(), z.number(), z.record(z.any())])
+      .superRefine((value, ctx) => {
+        if (typeof value === "string" && !VALUE_PATH.test(value)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: 'must be a "$field.path" string or an object expression',
+          });
+        }
+      })
+      .optional(),
     match: z.record(z.any()).optional(),
     dimensions: z.array(fieldPath).max(5).default([]),
+    maxDistinct: z.number().int().min(1).max(200).default(50),
     project: z.string().trim().min(1).max(100).optional(),
     granularity: z.enum(["month", "day"]),
   })
@@ -31,6 +83,34 @@ function formatIssues(issues) {
   return issues
     .map((issue) => `${issue.path.length ? issue.path.join(".") : "(root)"}: ${issue.message}`)
     .join("; ");
+}
+
+function words(segment) {
+  return segment
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((word) => word.toLowerCase());
+}
+
+function sensitiveSegment(segment) {
+  if (IDENTIFIER_SUFFIX.test(segment)) return "identifier field";
+  if (words(segment).some((word) => SENSITIVE_WORDS.has(word))) return "identifier or personal data field";
+  const lower = segment.toLowerCase();
+  if (SENSITIVE_FRAGMENTS.some((fragment) => lower.includes(fragment))) return "identifier or personal data field";
+  return null;
+}
+
+export function dimensionProblem(field) {
+  if (field.toLowerCase() === RESERVED_DIMENSION) {
+    return { reserved: true, reason: `"${RESERVED_DIMENSION}" is a reserved dimension name` };
+  }
+  for (const segment of field.split(".")) {
+    const reason = sensitiveSegment(segment);
+    if (reason) return { reserved: false, reason: `"${segment}" looks like an ${reason}` };
+  }
+  return null;
 }
 
 function findForbiddenOperator(node) {
@@ -77,6 +157,14 @@ export function parseMetricsDefinition(raw, envName) {
     if (new Set(metric.dimensions).size !== metric.dimensions.length) {
       throw new Error(`Invalid metrics definition in ${envName}: metrics.${index}.dimensions: duplicate dimension`);
     }
+    for (const field of metric.dimensions) {
+      const problem = dimensionProblem(field);
+      if (!problem) continue;
+      const detail = problem.reserved
+        ? `field "${field}" in metric "${metric.name}": ${problem.reason}`
+        : `field "${field}" is not allowed as a dimension in metric "${metric.name}": ${problem.reason}`;
+      throw new Error(`Invalid metrics definition in ${envName}: metrics.${index}.dimensions: ${detail}`);
+    }
     for (const part of ["valueExpr", "match"]) {
       const forbidden = findForbiddenOperator(metric[part]);
       if (forbidden) {
@@ -113,19 +201,32 @@ export function assertUniqueAcrossOrganizations(organizations) {
   }
 }
 
-function rangeCondition(field, from, toExclusive) {
+export function buildRangeCondition(field, range, timezone) {
+  const from = startOfDay(range.fromDay, timezone);
+  const nextDay = addDays(range.toDay, 1);
+  const toExclusive = startOfDay(nextDay, timezone);
   return {
     $or: [
       { [field]: { $gte: from, $lt: toExclusive } },
-      { [field]: { $gte: from.toISOString(), $lt: toExclusive.toISOString() } },
+      { [field]: { $gte: range.fromDay, $lt: nextDay } },
     ],
   };
 }
 
+function windowMatch(metric, range, timezone) {
+  const condition = buildRangeCondition(metric.dateField, range, timezone);
+  return metric.match ? { $and: [condition, metric.match] } : condition;
+}
+
+function dimensionId(metric) {
+  const id = {};
+  metric.dimensions.forEach((field, index) => {
+    id[`d${index}`] = `$${field}`;
+  });
+  return id;
+}
+
 export function buildMetricPipeline(metric, range, timezone, maxRows) {
-  const from = startOfDay(range.fromDay, timezone);
-  const toExclusive = startOfDay(addDays(range.toDay, 1), timezone);
-  const condition = rangeCondition(metric.dateField, from, toExclusive);
   const id = {
     period: {
       $dateToString: {
@@ -135,26 +236,35 @@ export function buildMetricPipeline(metric, range, timezone, maxRows) {
         onNull: null,
       },
     },
+    ...dimensionId(metric),
   };
   const sort = { "_id.period": 1 };
   metric.dimensions.forEach((field, index) => {
-    id[`d${index}`] = `$${field}`;
     sort[`_id.d${index}`] = 1;
   });
   return [
-    { $match: metric.match ? { $and: [condition, metric.match] } : condition },
+    { $match: windowMatch(metric, range, timezone) },
     { $group: { _id: id, value: { $sum: metric.valueExpr ?? 1 } } },
     { $sort: sort },
     { $limit: maxRows + 1 },
   ];
 }
 
-export function buildBoundaryPipeline(metric, direction) {
+export function buildLatestPipeline(metric, range, timezone) {
   return [
-    { $match: { [metric.dateField]: { $ne: null } } },
-    { $sort: { [metric.dateField]: direction } },
+    { $match: buildRangeCondition(metric.dateField, range, timezone) },
+    { $sort: { [metric.dateField]: -1 } },
     { $limit: 1 },
     { $project: { _id: 0, value: `$${metric.dateField}` } },
+  ];
+}
+
+export function buildDistinctPipeline(metric, range, timezone) {
+  return [
+    { $match: windowMatch(metric, range, timezone) },
+    { $group: { _id: dimensionId(metric) } },
+    { $limit: metric.maxDistinct + 1 },
+    { $count: "distinct" },
   ];
 }
 

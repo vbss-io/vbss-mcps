@@ -147,3 +147,17 @@ test("getTimezone reads MONGO_TIMEZONE with a UTC default and rejects invalid zo
   withEnv({ MONGO_TIMEZONE: "America/Sao_Paulo" }, () => assert.equal(getTimezone(), "America/Sao_Paulo"));
   withEnv({ MONGO_TIMEZONE: "Nowhere/Land" }, () => assert.throws(() => getTimezone(), /MONGO_TIMEZONE/));
 });
+
+test("an invalid MONGO_TIMEZONE is fatal only when some organization has a metrics file", () => {
+  const withMetrics = new Map([["a", { metrics: [{}] }], ["b", { metrics: null }]]);
+  const withoutMetrics = new Map([["a", { metrics: null }], ["b", {}]]);
+  withEnv({ MONGO_TIMEZONE: "Nowhere/Land" }, () => {
+    assert.throws(() => getTimezone(withMetrics), /MONGO_TIMEZONE "Nowhere\/Land"/);
+    assert.equal(getTimezone(withoutMetrics), "UTC");
+    assert.equal(getTimezone(new Map()), "UTC");
+    assert.throws(() => getTimezone(), /MONGO_TIMEZONE/);
+  });
+  withEnv({ MONGO_TIMEZONE: "America/Sao_Paulo" }, () => {
+    assert.equal(getTimezone(withMetrics), "America/Sao_Paulo");
+  });
+});

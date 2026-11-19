@@ -52,21 +52,21 @@ function isGroup(pipeline) {
 
 function result(options = {}) {
   return (pipeline, db, collection) => {
+    if (pipeline.some((stage) => "$count" in stage)) {
+      return options.distinct ? options.distinct(collection) : [{ distinct: 3 }];
+    }
     if (isGroup(pipeline)) {
       if (options.rows && options.rows[collection]) return options.rows[collection];
       return collection === "orders" ? ORDER_ROWS : USER_ROWS;
     }
-    const direction = pipeline.find((stage) => "$sort" in stage).$sort.createdAt;
-    if (options.boundary) return options.boundary(direction, collection);
-    return direction === 1
-      ? [{ value: new Date("2025-01-05T00:00:00Z") }]
-      : [{ value: "2026-11-17T10:00:00.000Z" }];
+    if (options.boundary) return options.boundary(collection);
+    return [{ value: "2026-11-17T10:00:00.000Z" }];
   };
 }
 
 function setup({ allow = "shop", metrics = METRICS, orgOptions = {}, managerOptions = {}, source = {}, maxDocs = 1000 } = {}) {
   const { manager, calls, pipelines, aggregateOptions } = makeManager(
-    [org("demo", allow, { metrics, ...orgOptions })],
+    [org("demo", allow === false ? undefined : allow, { metrics, ...orgOptions })],
     { aggregateResult: result(managerOptions), ...managerOptions }
   );
   const server = makeFakeServer();
@@ -99,10 +99,7 @@ test("source_snapshot sends one aggregation per metric with the expected pipelin
     $gte: new Date("2026-09-01T00:00:00Z"),
     $lt: new Date("2026-11-19T00:00:00Z"),
   });
-  assert.deepEqual(orders[0].$match.$and[0].$or[1].createdAt, {
-    $gte: "2026-09-01T00:00:00.000Z",
-    $lt: "2026-11-19T00:00:00.000Z",
-  });
+  assert.deepEqual(orders[0].$match.$and[0].$or[1].createdAt, { $gte: "2026-09-01", $lt: "2026-11-19" });
   assert.equal(orders[1].$group._id.period.$dateToString.format, "%Y-%m");
   assert.equal(orders[1].$group._id.period.$dateToString.timezone, "UTC");
   assert.deepEqual(orders[1].$group._id.d0, "$plan");
@@ -292,7 +289,7 @@ test("source_health reports connectivity, coverage and latest data per metric", 
   assert.equal(health.ok, true);
   assert.equal(health.checkedAt, NOW.toISOString());
   assert.deepEqual(health.credential, { state: "valid", expiresAt: null });
-  assert.deepEqual(health.coverage, { from: "2025-01-05T00:00:00.000Z", to: "2026-11-17T10:00:00.000Z" });
+  assert.deepEqual(health.coverage, { from: null, to: "2026-11-17T10:00:00.000Z" });
   assert.equal(health.latestDataAt, "2026-11-17T10:00:00.000Z");
   assert.deepEqual(health.problems, []);
   assert.equal(health.details["demo.connected"], true);
@@ -301,13 +298,14 @@ test("source_health reports connectivity, coverage and latest data per metric", 
   assert.equal(health.details.organizationCount, 1);
   assert.equal(health.details["demo.orders_revenue@storefront.ok"], true);
   assert.equal(health.details["demo.signups.latestDataAt"], "2026-11-17T10:00:00.000Z");
-  assert.equal(pipelines.length, 4);
+  assert.equal(health.details["demo.orders_revenue@storefront.earliestDataAt"], null);
+  assert.equal(pipelines.length, 3);
   assert.equal(pipelines.every((pipeline) => pipeline.some((stage) => "$limit" in stage)), true);
 });
 
 test("source_health handles empty collections and unreadable boundary values", async () => {
   const { server } = setup({
-    managerOptions: { boundary: (direction, collection) => (collection === "orders" ? [] : [{ value: 12 }]) },
+    managerOptions: { boundary: (collection) => (collection === "orders" ? [] : [{ value: 12 }]) },
   });
   const health = parseText(await server.call("source_health"));
   assert.equal(health.ok, true);
@@ -385,4 +383,217 @@ test("source tools default to the system clock", async () => {
   const before = Date.now();
   const health = parseText(await server.call("source_health"));
   assert.equal(Date.parse(health.checkedAt) >= before, true);
+});
+
+const FULL = { from: "2026-09-01", to: "2026-11-18" };
+
+async function snapshotWith({ metrics, rows, orgKey = "demo", range = FULL, maxDocs = 1000 }) {
+  const { manager } = makeManager([org(orgKey, "shop", { metrics })], {
+    aggregateResult: result({ rows }),
+  });
+  return collectSourceSnapshot(manager, range, { now: NOW, maxRows: maxDocs });
+}
+
+function define(overrides = {}) {
+  return parseMetricsDefinition(
+    JSON.stringify({
+      metrics: [
+        {
+          name: "orders",
+          unit: "count",
+          database: "shop",
+          collection: "orders",
+          dateField: "createdAt",
+          dimensions: ["plan"],
+          granularity: "month",
+          ...overrides,
+        },
+      ],
+    }),
+    "MONGO_DEMO_METRICS_FILE"
+  );
+}
+
+function planRows(count, period = "2026-10", value = 1) {
+  return Array.from({ length: count }, (item, index) => ({ _id: { period, d0: `plan-${index}` }, value }));
+}
+
+test("source_snapshot allows exactly maxDistinct dimension combinations and refuses one more", async () => {
+  const metrics = define({ maxDistinct: 3 });
+  const allowed = await snapshotWith({ metrics, rows: { orders: planRows(3) } });
+  assert.equal(allowed.series.length, 3);
+  assert.deepEqual(
+    allowed.series.map((series) => series.dimensions.plan),
+    ["plan-0", "plan-1", "plan-2"]
+  );
+  assert.deepEqual(allowed.notes, []);
+
+  const refused = await snapshotWith({ metrics, rows: { orders: planRows(4) } });
+  assert.equal(refused.series.length, 1);
+  assert.deepEqual(refused.series[0].dimensions, { plan: "*" });
+  assert.equal(
+    refused.series[0].points.every((point) => point.value === null && point.completeness === "unknown"),
+    true
+  );
+  assert.deepEqual(refused.notes, [
+    "demo/orders: dimension too granular (more than 3 distinct values of plan in the window, maxDistinct is 3); no dimension values emitted",
+  ]);
+  const serialized = JSON.stringify(refused);
+  for (let index = 0; index < 4; index += 1) assert.equal(serialized.includes(`plan-${index}`), false);
+});
+
+test("source_snapshot counts combinations across periods and over several dimensions", async () => {
+  const metrics = define({ maxDistinct: 4, dimensions: ["plan", "region"] });
+  const rows = [
+    { _id: { period: "2026-09", d0: "a", d1: "x" }, value: 1 },
+    { _id: { period: "2026-10", d0: "a", d1: "x" }, value: 1 },
+    { _id: { period: "2026-10", d0: "a", d1: "y" }, value: 1 },
+    { _id: { period: "2026-10", d0: "b", d1: "x" }, value: 1 },
+    { _id: { period: "2026-11", d0: "b", d1: "y" }, value: 1 },
+  ];
+  const ok = await snapshotWith({ metrics, rows: { orders: rows } });
+  assert.equal(ok.series.length, 4);
+  const refused = await snapshotWith({
+    metrics,
+    rows: { orders: [...rows, { _id: { period: "2026-11", d0: "c", d1: "z" }, value: 1 }] },
+  });
+  assert.equal(refused.series.length, 1);
+  assert.deepEqual(refused.series[0].dimensions, { plan: "*", region: "*" });
+  assert.match(refused.notes[0], /dimension too granular/);
+});
+
+test("source_snapshot never applies the cap to metrics without dimensions", async () => {
+  const metrics = define({ dimensions: [], maxDistinct: 1 });
+  const rows = [
+    { _id: { period: "2026-09" }, value: 1 },
+    { _id: { period: "2026-10" }, value: 2 },
+  ];
+  const snapshot = await snapshotWith({ metrics, rows: { orders: rows } });
+  assert.deepEqual(snapshot.notes, []);
+  assert.equal(snapshot.series.length, 1);
+});
+
+test("source_snapshot converts dimension values to strings and truncates them to 64 characters", async () => {
+  const long = "x".repeat(200);
+  const rows = [
+    { _id: { period: "2026-10", d0: long }, value: 1 },
+    { _id: { period: "2026-10", d0: 42 }, value: 2 },
+    { _id: { period: "2026-10", d0: true }, value: 3 },
+    { _id: { period: "2026-10", d0: "y".repeat(64) }, value: 4 },
+    { _id: { period: "2026-10", d0: null }, value: 5 },
+  ];
+  const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
+  const values = snapshot.series.map((series) => series.dimensions.plan).sort();
+  assert.deepEqual(values, ["42", "true", "unknown", "x".repeat(64), "y".repeat(64)]);
+  assert.equal(values.every((value) => typeof value === "string" && value.length <= 64), true);
+  assert.equal(JSON.stringify(snapshot).includes("x".repeat(65)), false);
+});
+
+test("source_snapshot merges values that collide after truncation instead of exposing the long text", async () => {
+  const rows = [
+    { _id: { period: "2026-10", d0: `${"z".repeat(64)}A` }, value: 1 },
+    { _id: { period: "2026-10", d0: `${"z".repeat(64)}B` }, value: 2 },
+  ];
+  const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
+  assert.equal(snapshot.series.length, 1);
+  assert.equal(snapshot.series[0].points.find((point) => point.from === "2026-10-01").value, 3);
+});
+
+test("source_snapshot never cuts a surrogate pair in half when truncating", async () => {
+  const rows = [{ _id: { period: "2026-10", d0: `${"a".repeat(63)}\u{1F600}` }, value: 1 }];
+  const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
+  assert.equal(snapshot.series[0].dimensions.plan, "a".repeat(63));
+});
+
+test("source_snapshot revision covers the organization, the unit and the requested period", async () => {
+  const rows = { orders: planRows(1) };
+  const baseline = await snapshotWith({ metrics: define(), rows });
+  const sameAgain = await snapshotWith({ metrics: define(), rows });
+  assert.equal(baseline.revision, sameAgain.revision);
+  const otherUnit = await snapshotWith({ metrics: define({ unit: "BRL" }), rows });
+  assert.notEqual(baseline.revision, otherUnit.revision);
+  const otherOrg = await snapshotWith({ metrics: define(), rows, orgKey: "other" });
+  assert.notEqual(baseline.revision, otherOrg.revision);
+  const otherPeriod = await snapshotWith({ metrics: define(), rows, range: { from: "2026-08-01", to: "2026-11-18" } });
+  assert.notEqual(baseline.revision, otherPeriod.revision);
+});
+
+test("source_snapshot revision changes when a metric becomes too granular", async () => {
+  const metrics = define({ maxDistinct: 3 });
+  const ok = await snapshotWith({ metrics, rows: { orders: planRows(3) } });
+  const refused = await snapshotWith({ metrics, rows: { orders: planRows(4) } });
+  const refusedAgain = await snapshotWith({ metrics, rows: { orders: planRows(5) } });
+  assert.notEqual(ok.revision, refused.revision);
+  assert.equal(refused.revision, refusedAgain.revision);
+});
+
+test("source_health sends only bounded queries: a date window before any sort, a limit and maxTimeMS", async () => {
+  const { server, pipelines, aggregateOptions } = setup();
+  await server.call("source_health");
+  assert.equal(pipelines.length, 3);
+  for (const pipeline of pipelines) {
+    const first = pipeline[0];
+    assert.equal("$match" in first, true);
+    assert.equal(JSON.stringify(first).includes("$ne"), false);
+    const condition = first.$match.$or ?? first.$match.$and[0].$or;
+    assert.deepEqual(condition[1].createdAt, { $gte: "2026-08-20", $lt: "2026-11-20" });
+    const sortIndex = pipeline.findIndex((stage) => "$sort" in stage);
+    assert.equal(sortIndex === -1 || sortIndex > 0, true);
+    assert.equal(pipeline.some((stage) => "$limit" in stage), true);
+  }
+  assert.equal(aggregateOptions.length, 3);
+  assert.equal(aggregateOptions.every((options) => Number.isInteger(options.maxTimeMS) && options.maxTimeMS > 0), true);
+});
+
+test("source_health honours the zone for the date window", async () => {
+  const { server, pipelines } = setup({
+    source: { timezone: "America/Sao_Paulo", now: () => new Date("2026-11-19T01:00:00Z") },
+  });
+  await server.call("source_health");
+  const latest = pipelines.find((pipeline) => pipeline.some((stage) => "$sort" in stage));
+  assert.deepEqual(latest[0].$match.$or[0].createdAt.$gte, new Date("2026-08-20T03:00:00Z"));
+});
+
+test("source_health flags a metric whose dimensions exceed maxDistinct as a problem", async () => {
+  const metrics = define({ maxDistinct: 3 });
+  const { manager, pipelines } = makeManager([org("demo", "shop", { metrics })], {
+    aggregateResult: result({ distinct: () => [{ distinct: 4 }] }),
+  });
+  const health = await collectSourceHealth(manager, NOW);
+  assert.equal(health.ok, false);
+  assert.deepEqual(health.problems, [
+    "demo/orders: dimension too granular (more than 3 distinct values of plan in the last 90 days, maxDistinct is 3)",
+  ]);
+  assert.equal(health.details["demo.orders.dimensionsOk"], false);
+  assert.equal(pipelines.length, 2);
+
+  const exact = makeManager([org("demo", "shop", { metrics })], {
+    aggregateResult: result({ distinct: () => [{ distinct: 3 }] }),
+  });
+  assert.equal((await collectSourceHealth(exact.manager, NOW)).ok, true);
+
+  const empty = makeManager([org("demo", "shop", { metrics })], { aggregateResult: result({ distinct: () => [] }) });
+  const emptyHealth = await collectSourceHealth(empty.manager, NOW);
+  assert.equal(emptyHealth.ok, true);
+  assert.equal(emptyHealth.details["demo.orders.dimensionsOk"], true);
+
+  const without = makeManager([org("demo", "shop", { metrics: define({ dimensions: [] }) })], {
+    aggregateResult: result(),
+  });
+  await collectSourceHealth(without.manager, NOW);
+  assert.equal(without.pipelines.length, 1);
+});
+
+test("source_health flags metrics without an allowlist but still runs them", async () => {
+  const { server, pipelines } = setup({ allow: false });
+  const health = parseText(await server.call("source_health"));
+  assert.equal(health.ok, false);
+  assert.deepEqual(health.problems, ["demo: no allowlist: metrics may read any database"]);
+  assert.equal(health.details["demo.allowlistActive"], false);
+  assert.equal(health.details["demo.signups.ok"], true);
+  assert.equal(pipelines.length, 3);
+
+  const withList = parseText(await setup().server.call("source_health"));
+  assert.equal(withList.details["demo.allowlistActive"], true);
+  assert.deepEqual(withList.problems, []);
 });

@@ -15,7 +15,7 @@ const server = new McpServer({
   version: "1.0.0",
 });
 
-registerTools(server, clientManager, maxDocs, { timezone: getTimezone() });
+registerTools(server, clientManager, maxDocs, { timezone: getTimezone(organizations) });
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

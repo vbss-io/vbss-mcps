@@ -66,6 +66,9 @@ export function getMaxDocs() {
   return parseInt(process.env.MONGO_MAX_DOCS || "1000", 10);
 }
 
-export function getTimezone() {
+export function getTimezone(organizations = null) {
+  if (organizations !== null && ![...organizations.values()].some((config) => config.metrics?.length > 0)) {
+    return "UTC";
+  }
   return resolveTimezone(process.env.MONGO_TIMEZONE);
 }

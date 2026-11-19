@@ -5,7 +5,9 @@ import {
   loadMetricsFile,
   assertUniqueAcrossOrganizations,
   buildMetricPipeline,
-  buildBoundaryPipeline,
+  buildLatestPipeline,
+  buildDistinctPipeline,
+  buildRangeCondition,
   guardMetric,
   metricKey,
 } from "../src/metrics.js";
@@ -44,6 +46,7 @@ test("parseMetricsDefinition applies defaults and keeps optional fields", () => 
     match: { status: "paid" },
     dimensions: ["plan"],
     project: "storefront",
+    maxDistinct: 50,
   });
   assert.deepEqual(parse([base()])[0].dimensions, []);
 });
@@ -143,7 +146,7 @@ test("buildMetricPipeline without match, valueExpr or dimensions counts document
       $match: {
         $or: [
           { createdAt: { $gte: new Date("2026-09-01T00:00:00Z"), $lt: new Date("2026-11-19T00:00:00Z") } },
-          { createdAt: { $gte: "2026-09-01T00:00:00.000Z", $lt: "2026-11-19T00:00:00.000Z" } },
+          { createdAt: { $gte: "2026-09-01", $lt: "2026-11-19" } },
         ],
       },
     },
@@ -191,19 +194,155 @@ test("buildMetricPipeline combines match, valueExpr, dimensions and the zone", (
   assert.equal(pipeline[3].$limit, 6);
 });
 
+test("buildMetricPipeline compares ISO strings by local date prefix in the configured zone", () => {
+  const [metric] = parse([base({ granularity: "day" })]);
+  const pipeline = buildMetricPipeline(metric, { fromDay: "2026-11-01", toDay: "2026-11-02" }, "America/Sao_Paulo", 5);
+  assert.deepEqual(pipeline[0].$match.$or[1], { createdAt: { $gte: "2026-11-01", $lt: "2026-11-03" } });
+  assert.deepEqual(pipeline[0].$match.$or[0].createdAt, {
+    $gte: new Date("2026-11-01T03:00:00Z"),
+    $lt: new Date("2026-11-03T03:00:00Z"),
+  });
+  const condition = buildRangeCondition("createdAt", { fromDay: "2026-12-30", toDay: "2026-12-31" }, "UTC");
+  assert.deepEqual(condition.$or[1], { createdAt: { $gte: "2026-12-30", $lt: "2027-01-01" } });
+  const lower = "2026-11-01";
+  const upper = "2026-11-03";
+  const inRange = (text) => text >= lower && text < upper;
+  assert.equal(inRange("2026-11-01"), true);
+  assert.equal(inRange("2026-11-01T00:00:00.000Z"), true);
+  assert.equal(inRange("2026-11-02T23:59:59.999Z"), true);
+  assert.equal(inRange("2026-11-03T00:00:00.000Z"), false);
+  assert.equal(inRange("2026-10-31T23:59:59.999Z"), false);
+});
+
 test("buildMetricPipeline keeps a literal zero valueExpr", () => {
   const [metric] = parse([base({ valueExpr: 0 })]);
   const pipeline = buildMetricPipeline(metric, { fromDay: "2026-11-01", toDay: "2026-11-02" }, "UTC", 5);
   assert.deepEqual(pipeline[1].$group.value, { $sum: 0 });
 });
 
-test("buildBoundaryPipeline sorts by the date field and projects only the value", () => {
-  assert.deepEqual(buildBoundaryPipeline(parse([base()])[0], -1), [
-    { $match: { createdAt: { $ne: null } } },
+test("buildLatestPipeline matches a bounded date window before sorting and projects only the value", () => {
+  const pipeline = buildLatestPipeline(parse([base()])[0], { fromDay: "2026-08-20", toDay: "2026-11-19" }, "UTC");
+  assert.deepEqual(pipeline, [
+    { $match: buildRangeCondition("createdAt", { fromDay: "2026-08-20", toDay: "2026-11-19" }, "UTC") },
     { $sort: { createdAt: -1 } },
     { $limit: 1 },
     { $project: { _id: 0, value: "$createdAt" } },
   ]);
+  assert.deepEqual(pipeline[0].$match.$or[1], { createdAt: { $gte: "2026-08-20", $lt: "2026-11-20" } });
+});
+
+test("buildDistinctPipeline counts dimension combinations in the window up to the cap", () => {
+  const [metric] = parse([base({ dimensions: ["plan", "buyer.country"], match: { status: "paid" }, maxDistinct: 7 })]);
+  const pipeline = buildDistinctPipeline(metric, { fromDay: "2026-08-20", toDay: "2026-11-19" }, "UTC");
+  assert.deepEqual(pipeline[0].$match.$and[1], { status: "paid" });
+  assert.deepEqual(pipeline.slice(1), [
+    { $group: { _id: { d0: "$plan", d1: "$buyer.country" } } },
+    { $limit: 8 },
+    { $count: "distinct" },
+  ]);
+});
+
+test("dimension fields that look like identifiers or personal data are refused naming metric and field", () => {
+  const refused = [
+    "_id",
+    "id",
+    "userId",
+    "orderID",
+    "customer._id",
+    "customer.Id",
+    "email",
+    "Email",
+    "customerEmail",
+    "mail",
+    "password",
+    "passwd",
+    "passwordHash",
+    "tokenhash",
+    "hash",
+    "apiToken",
+    "secret",
+    "salt",
+    "phone",
+    "telefone",
+    "cpf",
+    "cnpj",
+    "document",
+    "documentNumber",
+    "address",
+    "shipping.address.street",
+    "endereco",
+    "ip",
+    "client.ip",
+    "name",
+    "customer.name",
+    "nome",
+    "username",
+    "userName",
+    "user",
+    "owner.user.plan",
+  ];
+  for (const field of refused) {
+    assert.throws(() => parse([base({ dimensions: [field] })]), (error) => {
+      assert.match(error.message, /Invalid metrics definition in MONGO_DEMO_METRICS_FILE/);
+      assert.match(error.message, /metrics\.0\.dimensions/);
+      assert.ok(error.message.includes(`"${field}"`), error.message);
+      assert.match(error.message, /metric "orders"/);
+      assert.match(error.message, /not allowed as a dimension/);
+      return true;
+    });
+  }
+  const accepted = [
+    "plan",
+    "status",
+    "country",
+    "buyer.country",
+    "shipping.state",
+    "paid",
+    "planType",
+    "payment.method",
+    "description",
+    "shipping",
+    "valid",
+    "tier",
+  ];
+  for (const field of accepted) {
+    assert.deepEqual(parse([base({ dimensions: [field] })])[0].dimensions, [field]);
+  }
+});
+
+test("dimension refusal checks every dimension of the metric", () => {
+  assert.throws(() => parse([base({ dimensions: ["plan", "customer.email"] })]), /"customer\.email"/);
+});
+
+test("project is a reserved dimension name in any case", () => {
+  for (const field of ["project", "Project", "PROJECT"]) {
+    assert.throws(() => parse([base({ dimensions: [field] })]), (error) => {
+      assert.match(error.message, /metrics\.0\.dimensions/);
+      assert.match(error.message, /"project" is a reserved dimension name/);
+      assert.ok(error.message.includes(`"${field}"`));
+      return true;
+    });
+  }
+  assert.equal(parse([base({ dimensions: ["project.stage"] })]).length, 1);
+  assert.equal(parse([base({ dimensions: ["plan"], project: "storefront" })]).length, 1);
+});
+
+test("maxDistinct defaults to 50, accepts 1 to 200 integers and rejects the rest", () => {
+  assert.equal(parse([base()])[0].maxDistinct, 50);
+  assert.equal(parse([base({ maxDistinct: 1 })])[0].maxDistinct, 1);
+  assert.equal(parse([base({ maxDistinct: 200 })])[0].maxDistinct, 200);
+  for (const value of [0, 201, -1, 2.5, "10", null]) {
+    assert.throws(() => parse([base({ maxDistinct: value })]), /metrics\.0\.maxDistinct/);
+  }
+});
+
+test("valueExpr must be a $field.path string, a number or an object expression", () => {
+  assert.equal(parse([base({ valueExpr: "$total" })])[0].valueExpr, "$total");
+  assert.equal(parse([base({ valueExpr: "$order.total" })])[0].valueExpr, "$order.total");
+  assert.deepEqual(parse([base({ valueExpr: { $multiply: ["$a", 2] } })])[0].valueExpr, { $multiply: ["$a", 2] });
+  for (const value of ["total", "", "$", "$$ROOT", "$a b", "$total$", " $total"]) {
+    assert.throws(() => parse([base({ valueExpr: value })]), /metrics\.0\.valueExpr: must be a "\$field\.path" string/);
+  }
 });
 
 test("guardMetric enforces the allowlist on collection and nested references", () => {

@@ -45,6 +45,21 @@ test("startOfDay returns the instant the local day begins", () => {
   assert.equal(startOfDay("2026-01-01", "Asia/Kolkata").toISOString(), "2025-12-31T18:30:00.000Z");
 });
 
+test("startOfDay returns the first instant of the local date when midnight does not exist or repeats", () => {
+  assert.equal(startOfDay("2026-09-06", "America/Santiago").toISOString(), "2026-09-06T04:00:00.000Z");
+  assert.equal(startOfDay("2026-09-05", "America/Santiago").toISOString(), "2026-09-05T04:00:00.000Z");
+  assert.equal(startOfDay("2026-09-07", "America/Santiago").toISOString(), "2026-09-07T03:00:00.000Z");
+  assert.equal(startOfDay("2026-04-05", "America/Santiago").toISOString(), "2026-04-05T04:00:00.000Z");
+  assert.equal(startOfDay("2026-04-04", "America/Santiago").toISOString(), "2026-04-04T03:00:00.000Z");
+  assert.equal(startOfDay("2026-11-01", "America/Havana").toISOString(), "2026-11-01T04:00:00.000Z");
+  assert.equal(startOfDay("2026-03-08", "America/Havana").toISOString(), "2026-03-08T05:00:00.000Z");
+  assert.equal(startOfDay("2026-03-09", "America/Havana").toISOString(), "2026-03-09T04:00:00.000Z");
+});
+
+test("startOfDay falls back to the next existing instant when the whole local date was skipped", () => {
+  assert.equal(startOfDay("2011-12-30", "Pacific/Apia").toISOString(), "2011-12-30T10:00:00.000Z");
+});
+
 test("parseRange validates order", () => {
   assert.deepEqual(parseRange("2026-10-01", "2026-10-31"), { fromDay: "2026-10-01", toDay: "2026-10-31" });
   assert.throws(() => parseRange("2026-10-31", "2026-10-01"), /must not be before from/);
