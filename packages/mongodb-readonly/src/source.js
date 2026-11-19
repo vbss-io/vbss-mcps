@@ -22,9 +22,36 @@ const REAL_OTHER = "(other: value)";
 const WITHHELD_NOTE = "current month withheld until it closes";
 const NO_DATA_NOTE = "no publishable data for this period";
 const AUTH_FAILURE_PATTERN = /authentication failed|AuthenticationFailed/i;
+const TIMEOUT_PATTERN = /timed out|timeout|MaxTimeMSExpired/i;
+const ERROR_CLASSES = [
+  [(error) => error.code === 50 || TIMEOUT_PATTERN.test(`${error.codeName} ${error.name}`), "timeout"],
+  [(error) => error.code === 13 || error.codeName === "Unauthorized", "not authorized"],
+  [(error) => error.code === 18 || error.codeName === "AuthenticationFailed", "authentication failed"],
+  [(error) => error.code === 241 || error.codeName === "ConversionFailure", "conversion failed"],
+  [(error) => /Network|ServerSelection/.test(String(error.name)), "connection failed"],
+];
 
-function messageOf(error) {
-  return error?.message ? String(error.message) : String(error);
+class GuardError extends Error {}
+
+function guard(config, metric, pipeline) {
+  try {
+    guardMetric(config, metric, pipeline);
+  } catch (error) {
+    throw new GuardError(error.message);
+  }
+}
+
+function describeError(error) {
+  if (error instanceof GuardError) return error.message;
+  if (typeof error !== "object" || error === null) return "aggregation failed";
+  const known = ERROR_CLASSES.find(([matches]) => matches(error));
+  if (known) return known[1];
+  return Number.isInteger(error.code) ? `aggregation failed (code ${error.code})` : "aggregation failed";
+}
+
+function connectionClass(message) {
+  if (AUTH_FAILURE_PATTERN.test(message)) return "authentication failed";
+  return TIMEOUT_PATTERN.test(message) ? "timeout" : "network error";
 }
 
 function metricOrgs(clientManager) {
@@ -51,7 +78,7 @@ function toNumber(value) {
 
 async function latestMonth(clientManager, orgKey, config, metric, window, timezone) {
   const pipeline = buildLatestPipeline(metric, window, timezone);
-  guardMetric(config, metric, pipeline);
+  guard(config, metric, pipeline);
   const rows = await runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS);
   const iso = rows.length === 0 ? null : toIso(rows[0].value);
   return iso === null ? null : todayIn(new Date(iso), timezone).slice(0, 7);
@@ -59,14 +86,14 @@ async function latestMonth(clientManager, orgKey, config, metric, window, timezo
 
 async function distinctCombinations(clientManager, orgKey, config, metric, window, timezone) {
   const pipeline = buildDistinctPipeline(metric, window, timezone);
-  guardMetric(config, metric, pipeline);
+  guard(config, metric, pipeline);
   const rows = await runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS);
   return rows.length === 0 ? 0 : Number(rows[0].distinct);
 }
 
 async function nonDateDocuments(clientManager, orgKey, config, metric, window) {
   const pipeline = buildNonDatePipeline(metric, window);
-  guardMetric(config, metric, pipeline);
+  guard(config, metric, pipeline);
   const rows = await runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS);
   return rows.length === 0 ? 0 : (toNumber(rows[0].nonDate) ?? 0);
 }
@@ -104,8 +131,8 @@ async function checkMetric(clientManager, orgKey, config, metric, window, timezo
     facts[`${prefix}.latestDataAt`] = latest;
   } catch (error) {
     facts[`${prefix}.ok`] = false;
-    facts[`${prefix}.error`] = messageOf(error);
-    problems.push(`${orgKey}/${metricKey(metric)}: ${messageOf(error)}`);
+    facts[`${prefix}.error`] = describeError(error);
+    problems.push(`${orgKey}/${metricKey(metric)}: ${describeError(error)}`);
   }
   return { facts, problems, latest };
 }
@@ -131,8 +158,9 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
     if (!config.allowlist) problems.push(`${key}: no allowlist: metrics may read any database`);
     if (!status.connected) {
       allConnected = false;
-      if (AUTH_FAILURE_PATTERN.test(status.error ?? "")) authFailed = true;
-      problems.push(`${key}: connection failed: ${status.error}`);
+      const failure = connectionClass(status.error ?? "");
+      if (failure === "authentication failed") authFailed = true;
+      problems.push(`${key}: connection failed (${failure})`);
       for (const metric of config.metrics) {
         details[`${key}.${metricKey(metric)}.ok`] = false;
         details[`${key}.${metricKey(metric)}.error`] = "skipped: connection failed";
@@ -374,7 +402,7 @@ export async function collectSourceSnapshot(
       try {
         const queryRange = { fromDay: plan.fromDay, toDay: queried[queried.length - 1].to };
         const pipeline = buildMetricPipeline(metric, queryRange, timezone, maxRows);
-        guardMetric(config, metric, pipeline);
+        guard(config, metric, pipeline);
         const documents = await runAggregate(clientManager, key, metric, pipeline);
         const rows = readRows(metric, documents, queried, maxRows, notes);
         if (tooGranular(metric, rows)) {
@@ -392,7 +420,7 @@ export async function collectSourceSnapshot(
           evidence.push([key, metric.name, metric.project ?? null, metric.unit, row.tuple, row.period, row.value]);
         }
       } catch (error) {
-        notes.push(`${label}: ${messageOf(error)}`);
+        notes.push(`${label}: ${describeError(error)}`);
         failed.push(label);
         series.push(failedSeries(metric, view));
       }

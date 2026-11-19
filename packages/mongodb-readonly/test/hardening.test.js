@@ -810,3 +810,62 @@ test("H: notes never carry a count of suppressed groups and stay silent when eve
   assert.deepEqual(many.notes, [NO_DATA]);
   for (const note of many.notes) assert.doesNotMatch(note, /\d|suppress|group/);
 });
+
+function mongoError(message, fields = {}) {
+  return Object.assign(new Error(message), fields);
+}
+
+const LEAKY_ERRORS = [
+  [mongoError("Failed to parse number 'maria@example.com' in $convert with no onError value", { code: 241, codeName: "ConversionFailure" }), "conversion failed"],
+  [mongoError("Failed to parse number 'maria@example.com'", { codeName: "ConversionFailure" }), "conversion failed"],
+  [mongoError("operation exceeded time limit near amount 4999.00", { code: 50, codeName: "MaxTimeMSExpired" }), "timeout"],
+  [mongoError("connection to 10.0.0.5:27017 timed out", { name: "MongoNetworkTimeoutError" }), "timeout"],
+  [mongoError('not authorized on shop to execute command { aggregate: "orders", cpf: "123.456.789-00" }', { code: 13, codeName: "Unauthorized" }), "not authorized"],
+  [mongoError("Authentication failed for maria@example.com", { code: 18, codeName: "AuthenticationFailed" }), "authentication failed"],
+  [mongoError("Server selection failed: 10.0.0.5:27017 maria@example.com", { name: "MongoServerSelectionError" }), "connection failed"],
+  [mongoError("can't $divide by zero for maria@example.com amount 4999", { code: 2, codeName: "BadValue" }), "aggregation failed (code 2)"],
+  [mongoError("unexpected value maria@example.com", { code: "EWHATEVER" }), "aggregation failed"],
+  [new Error("unexpected value maria@example.com 4999"), "aggregation failed"],
+  ["maria@example.com", "aggregation failed"],
+];
+const LEAKED = ["maria", "example.com", "4999", "123.456", "10.0.0.5", "unexpected", "parse number", "$divide"];
+
+test("I: notes and health problems carry only a sanitised error class, never the raw database message", async () => {
+  const metrics = parse([base({ dimensions: ["plan"] })]);
+  for (const [error, label] of LEAKY_ERRORS) {
+    const { manager } = makeManager([org("demo", "shop", { metrics })], { aggregateError: () => error });
+    const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-10-31" }, { now: CLOSED });
+    assert.deepEqual(snapshot.notes, [`demo/orders: ${label}`], label);
+    const health = await collectSourceHealth(manager, CLOSED);
+    assert.deepEqual(health.problems, [`demo/orders: ${label}`], label);
+    assert.equal(health.details["demo.orders.error"], label);
+    const text = JSON.stringify([snapshot, health]);
+    for (const leaked of LEAKED) assert.equal(text.includes(leaked), false, `${label} leaked ${leaked}`);
+  }
+});
+
+test("I: a failed connection is reported by class only", async () => {
+  const metrics = parse([base()]);
+  const cases = [
+    ["connect ECONNREFUSED 10.0.0.5:27017", "demo: connection failed (network error)", "unknown"],
+    ["Server selection timed out after 10000 ms on 10.0.0.5", "demo: connection failed (timeout)", "unknown"],
+    ["Authentication failed for user maria@example.com", "demo: connection failed (authentication failed)", "expired"],
+  ];
+  for (const [message, problem, state] of cases) {
+    const { manager } = makeManager([org("demo", "shop", { metrics })], { pingError: message });
+    const health = await collectSourceHealth(manager, CLOSED);
+    assert.deepEqual(health.problems, [problem]);
+    assert.equal(health.credential.state, state);
+    const text = JSON.stringify(health);
+    for (const leaked of LEAKED) assert.equal(text.includes(leaked), false, `${message} leaked ${leaked}`);
+  }
+});
+
+test("I: allowlist refusals built from the configuration keep their explanation", async () => {
+  const metrics = parse([base()]);
+  const { manager } = makeManager([org("demo", "shop.items", { metrics })], {});
+  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-10-31" }, { now: CLOSED });
+  assert.deepEqual(snapshot.notes, ['demo/orders: Collection "shop.orders" is not allowed by MONGO_DEMO_ALLOW']);
+  const health = await collectSourceHealth(manager, CLOSED);
+  assert.deepEqual(health.problems, ['demo/orders: Collection "shop.orders" is not allowed by MONGO_DEMO_ALLOW']);
+});

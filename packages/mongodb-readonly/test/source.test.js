@@ -290,7 +290,7 @@ test("source_snapshot turns a failing aggregation into a note and an unknown ser
     managerOptions: { aggregateError: (pipeline, db, collection) => (collection === "users" ? new Error("boom") : null) },
   });
   const snapshot = parseText(await server.call("source_snapshot", { from: "2026-09-01", to: "2026-11-18" }));
-  assert.deepEqual(snapshot.notes, [WITHHELD, "orders_revenue@storefront: no publishable data for this period", "demo/signups: boom"]);
+  assert.deepEqual(snapshot.notes, [WITHHELD, "orders_revenue@storefront: no publishable data for this period", "demo/signups: aggregation failed"]);
   assert.equal(snapshot.series.find((series) => series.metric === "signups").points[0].value, null);
 });
 
@@ -354,7 +354,7 @@ test("source_health reports a failing connection as unknown and skips the querie
   const health = parseText(await server.call("source_health"));
   assert.equal(health.ok, false);
   assert.equal(health.credential.state, "unknown");
-  assert.deepEqual(health.problems, ["demo: connection failed: connect ECONNREFUSED"]);
+  assert.deepEqual(health.problems, ["demo: connection failed (network error)"]);
   assert.equal(health.details["demo.connected"], false);
   assert.equal(health.details["demo.signups.error"], "skipped: connection failed");
   assert.equal(calls.some((entry) => entry.startsWith("aggregate:")), false);
@@ -372,8 +372,8 @@ test("source_health reports a failing metric query as a problem", async () => {
   });
   const health = parseText(await server.call("source_health"));
   assert.equal(health.ok, false);
-  assert.deepEqual(health.problems, ["demo/orders_revenue@storefront: no index"]);
-  assert.equal(health.details["demo.orders_revenue@storefront.error"], "no index");
+  assert.deepEqual(health.problems, ["demo/orders_revenue@storefront: aggregation failed"]);
+  assert.equal(health.details["demo.orders_revenue@storefront.error"], "aggregation failed");
   assert.equal(health.details["demo.signups.ok"], true);
 });
 
