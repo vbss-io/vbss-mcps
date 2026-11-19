@@ -1,0 +1,161 @@
+import { formatDay, parseRange } from "./dates.js";
+
+export const ALLOWED_METRICS = [
+  "activeUsers",
+  "newUsers",
+  "sessions",
+  "engagedSessions",
+  "screenPageViews",
+  "keyEvents",
+  "conversions",
+  "totalRevenue",
+  "purchaseRevenue",
+  "transactions",
+];
+
+export const ALLOWED_DIMENSIONS = [
+  "date",
+  "month",
+  "sessionDefaultChannelGroup",
+  "sessionSource",
+  "deviceCategory",
+  "country",
+  "pagePath",
+  "landingPage",
+];
+
+export const MAX_METRICS = 10;
+export const MAX_DIMENSIONS = 4;
+export const DEFAULT_ROW_LIMIT = 1000;
+export const MAX_ROW_LIMIT = 10000;
+export const PAGE_SIZE = 2500;
+export const MAX_PAGES = 4;
+
+const API_BASE = "https://analyticsdata.googleapis.com/v1beta";
+
+export function describeProperties(config) {
+  return config.properties.map((property) => `${property.id} (${property.project})`).join(", ");
+}
+
+export function resolveProperty(config, reference) {
+  const text = String(reference ?? "")
+    .trim()
+    .replace(/^properties\//, "");
+  const found = config.properties.find(
+    (property) => property.id === text || property.project.toLowerCase() === text.toLowerCase()
+  );
+  if (!found) {
+    throw new Error(`Property "${reference}" is not allowed. Allowed properties: ${describeProperties(config)}`);
+  }
+  return found;
+}
+
+export function validateNames(values, allowed, label, { min, max }) {
+  if (!Array.isArray(values)) {
+    throw new Error(`${label}s must be an array`);
+  }
+  if (values.length < min) {
+    throw new Error(`At least ${min} ${label} is required`);
+  }
+  if (values.length > max) {
+    throw new Error(`At most ${max} ${label}s are allowed`);
+  }
+  const names = [];
+  for (const value of values) {
+    const name = String(value).trim();
+    if (!allowed.includes(name)) {
+      throw new Error(`${label} "${name}" is not allowed. Allowed ${label}s: ${allowed.join(", ")}`);
+    }
+    if (names.includes(name)) {
+      throw new Error(`${label} "${name}" is listed more than once`);
+    }
+    names.push(name);
+  }
+  return names;
+}
+
+export function resolveLimit(value) {
+  if (value === undefined || value === null) return DEFAULT_ROW_LIMIT;
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error("limit must be a positive integer");
+  }
+  return Math.min(value, MAX_ROW_LIMIT);
+}
+
+function numberOf(value) {
+  if (value === undefined || value === null || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+export async function fetchReportRows(client, propertyId, { from, to, metrics, dimensions, limit }) {
+  const url = `${API_BASE}/properties/${propertyId}:runReport`;
+  const rows = [];
+  const notes = [];
+  let total = null;
+  let offset = 0;
+  let pages = 0;
+  while (rows.length < limit && pages < MAX_PAGES) {
+    const pageSize = Math.min(PAGE_SIZE, limit - rows.length);
+    const data = await client.request("POST", url, {
+      dateRanges: [{ startDate: from, endDate: to }],
+      metrics: metrics.map((name) => ({ name })),
+      dimensions: dimensions.map((name) => ({ name })),
+      limit: pageSize,
+      offset,
+      keepEmptyRows: false,
+    });
+    pages += 1;
+    const batch = data.rows ?? [];
+    total = numberOf(data.rowCount) ?? total ?? batch.length;
+    if (pages === 1) {
+      if (data.metadata?.dataLossFromOtherRow) {
+        notes.push("Some rows were grouped into an (other) row by Google Analytics due to cardinality limits");
+      }
+      if ((data.metadata?.samplingMetadatas ?? []).length > 0) {
+        notes.push("The report was sampled by Google Analytics, values are estimates");
+      }
+    }
+    for (const row of batch) {
+      rows.push({
+        dimensions: dimensions.map((_, index) => row.dimensionValues?.[index]?.value ?? ""),
+        metrics: metrics.map((_, index) => numberOf(row.metricValues?.[index]?.value)),
+      });
+    }
+    offset += batch.length;
+    if (batch.length < pageSize || rows.length >= total) break;
+  }
+  if (rows.length < (total ?? 0)) {
+    notes.push(`Results truncated at ${rows.length} of ${total} rows, narrow the query or raise limit (max ${MAX_ROW_LIMIT})`);
+  }
+  return { rows, total: total ?? rows.length, pages, truncated: rows.length < (total ?? 0), notes };
+}
+
+export async function runReport(ctx, args) {
+  const property = resolveProperty(ctx.config, args.property);
+  const { fromDate, toDate } = parseRange(args.from, args.to);
+  const metrics = validateNames(args.metrics, ALLOWED_METRICS, "metric", { min: 1, max: MAX_METRICS });
+  const dimensions = validateNames(args.dimensions ?? [], ALLOWED_DIMENSIONS, "dimension", {
+    min: 0,
+    max: MAX_DIMENSIONS,
+  });
+  const limit = resolveLimit(args.limit);
+  const from = formatDay(fromDate);
+  const to = formatDay(toDate);
+  const result = await fetchReportRows(ctx.client, property.id, { from, to, metrics, dimensions, limit });
+  return {
+    property: { id: property.id, project: property.project },
+    from,
+    to,
+    metrics,
+    dimensions,
+    totalRows: result.total,
+    returnedRows: result.rows.length,
+    truncated: result.truncated,
+    notes: result.notes,
+    rows: result.rows.map((row) => ({
+      ...Object.fromEntries(dimensions.map((name, index) => [name, row.dimensions[index]])),
+      ...Object.fromEntries(metrics.map((name, index) => [name, row.metrics[index]])),
+    })),
+  };
+}
