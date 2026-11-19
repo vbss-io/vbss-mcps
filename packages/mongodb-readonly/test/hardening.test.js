@@ -569,7 +569,7 @@ test("E: the denylist refuses cep, rg, dob, login, ssn, pix and remote address f
   for (const field of refused) {
     assert.throws(() => parse([base({ dimensions: [field] })]), /is not allowed as a dimension/, field);
   }
-  const accepted = ["accepted", "concept", "org", "orgUnit", "pixels", "process", "dobra", "category"];
+  const accepted = ["accepted", "concept", "orgUnit", "process", "category"];
   for (const field of accepted) {
     assert.deepEqual(parse([base({ dimensions: [field] })])[0].dimensions, [field]);
   }
@@ -700,4 +700,58 @@ test("F: source_health reports string dates in the 90-day window as a problem wi
   const counter = clean.pipelines.find((pipeline) => pipeline.some((stage) => stage.$count === "nonDate"));
   assert.deepEqual(counter[0].$match, { createdAt: { $type: "string", $gte: "2026-08-20", $lt: "2026-11-20" } });
   assert.equal(counter.some((stage) => "$limit" in stage), true);
+});
+
+test("G: short denylist tokens are refused at the start or end of a segment, not only as whole words", () => {
+  const refused = [
+    "pixkey",
+    "pixchave",
+    "nrpix",
+    "nrcep",
+    "cepcliente",
+    "rgcliente",
+    "nrrg",
+    "customerssn",
+    "ssncliente",
+    "clientip",
+    "ipcliente",
+    "dobcliente",
+    "clientdob",
+    "cpfcliente",
+    "nrcpf",
+    "cnpjempresa",
+    "empresacnpj",
+    "buyer.pixkey",
+    "PixKey",
+    "pixels",
+    "ipsum",
+    "dobra",
+    "org",
+    "membership",
+  ];
+  for (const field of refused) {
+    assert.throws(() => parse([base({ dimensions: [field] })]), /is not allowed as a dimension/, field);
+  }
+  const accepted = [
+    "recipe",
+    "exception",
+    "receipt",
+    "principal",
+    "shipping",
+    "region",
+    "description",
+    "tipo",
+    "concept",
+    "accepted",
+    "process",
+    "orgUnit",
+    "category",
+    "plan",
+    "status",
+  ];
+  for (const field of accepted) {
+    assert.deepEqual(parse([base({ dimensions: [field] })])[0].dimensions, [field], field);
+  }
+  assert.throws(() => parse([base({ dateField: "pixAt" })]), /metrics\.0\.dateField/);
+  assert.throws(() => parse([base({ valueExpr: "$amountssn" })]), /metrics\.0\.valueExpr/);
 });

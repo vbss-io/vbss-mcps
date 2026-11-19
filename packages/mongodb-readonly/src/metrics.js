@@ -38,7 +38,7 @@ const ALLOWED_OPERATORS = new Set([
 ]);
 const COMPARISON_CONDITIONS = new Set(["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$exists", "$type"]);
 const COND_BRANCHES = new Set(["if", "then", "else"]);
-const DENIED_WORDS = new Set(["ip", "cep", "rg", "dob", "ssn", "pix"]);
+const DENIED_TOKENS = ["ip", "cep", "rg", "dob", "ssn", "pix", "cpf", "cnpj"];
 const DENIED_FRAGMENTS = [
   "email",
   "mail",
@@ -118,7 +118,8 @@ function words(segment) {
 function sensitiveSegment(segment) {
   const normalized = segment.toLowerCase().replace(/[^a-z0-9]/g, "");
   if (normalized === "uid" || /ids?$/.test(normalized)) return "identifier field";
-  if (/ipv[46]/.test(normalized) || words(segment).some((word) => DENIED_WORDS.has(word))) {
+  const edgeToken = DENIED_TOKENS.some((token) => normalized.startsWith(token) || normalized.endsWith(token));
+  if (edgeToken || /ipv[46]/.test(normalized) || words(segment).some((word) => DENIED_TOKENS.includes(word))) {
     return "identifier or personal data field";
   }
   if (DENIED_FRAGMENTS.some((fragment) => normalized.includes(fragment))) return "identifier or personal data field";

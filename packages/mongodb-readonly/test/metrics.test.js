@@ -334,7 +334,6 @@ test("dimension fields that look like identifiers or personal data are refused n
     "channel",
     "region",
     "category",
-    "ipsum",
     "tipo",
   ];
   for (const field of accepted) {
@@ -403,7 +402,7 @@ test("the identifier rule refuses segments ending in id or ids and accepts the o
   for (const field of ["paid", "valid", "orderId", "orderIDs", "kids"]) {
     assert.throws(() => parse([base({ dimensions: [field] })]), /not allowed as a dimension/);
   }
-  for (const field of ["identifier", "idle", "idiom", "ship", "shipping", "recipient", "ipsum"]) {
+  for (const field of ["identifier", "idle", "idiom", "shipping", "recipient"]) {
     assert.deepEqual(parse([base({ dimensions: [field] })])[0].dimensions, [field]);
   }
 });
