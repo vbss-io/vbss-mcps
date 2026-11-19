@@ -29,18 +29,32 @@ function retryDelay(headers) {
   return null;
 }
 
+function hasDotSegment(path) {
+  return path.split("/").some((segment) => {
+    try {
+      const decoded = decodeURIComponent(segment);
+      return decoded === "." || decoded === "..";
+    } catch {
+      return true;
+    }
+  });
+}
+
 export function createClient({ token, teamId = null, fetchImpl = globalThis.fetch, baseUrl = BASE_URL, sleep = defaultSleep, timeoutMs = 30000 }) {
   const secrets = [token];
 
-  async function send(method, path, { query } = {}) {
+  async function send(method, path, { query, team = true } = {}) {
     if (method !== "GET") {
       throw new VercelApiError(`Method ${method} ${path} is not allowed: this client is read-only`);
+    }
+    if (hasDotSegment(path)) {
+      throw new VercelApiError(`Path ${path} is not allowed: relative segments are refused`);
     }
     const url = new URL(`${baseUrl}${path}`);
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
     }
-    if (teamId !== null) url.searchParams.set("teamId", teamId);
+    if (teamId !== null && team) url.searchParams.set("teamId", teamId);
     const init = {
       method,
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
@@ -52,12 +66,16 @@ export function createClient({ token, teamId = null, fetchImpl = globalThis.fetc
     } catch (error) {
       throw new VercelApiError(`request failed: ${messageOf(error, secrets)}`);
     }
-    const text = await response.text();
     let payload = null;
     try {
+      const text = await response.text();
       payload = text ? JSON.parse(text) : null;
-    } catch {
-      payload = null;
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        payload = null;
+      } else {
+        throw new VercelApiError(`failed to read response: ${messageOf(error, secrets)}`, { status: response.status });
+      }
     }
     if (!response.ok) {
       const detail = payload?.error?.message ?? (response.statusText || "request failed");
@@ -74,9 +92,9 @@ export function createClient({ token, teamId = null, fetchImpl = globalThis.fetc
     return payload;
   }
 
-  function get(path, query) {
-    return withRetry(() => send("GET", path, { query }), { sleep });
+  function get(path, query, options = {}) {
+    return withRetry(() => send("GET", path, { query, ...options }), { sleep });
   }
 
-  return { get, request: send };
+  return { get, request: send, secrets };
 }

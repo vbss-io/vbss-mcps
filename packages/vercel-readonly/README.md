@@ -58,7 +58,8 @@ Sem `VERCEL_TOKEN` ou `VERCEL_PROJECTS` válidos o servidor encerra na partida c
 `source_health`:
 
 - `ok` é `true` só com o token verificado, todos os projetos alcançáveis e a listagem de deployments respondendo.
-- `credential.state`: `valid` (a verificação passou); `expired` (401/403 com `invalidToken` ou mensagem citando expiração); `unknown` (qualquer outra falha, inclusive sem permissão no time ou erro de rede). `expiresAt` é sempre `null`: a API não informa a expiração do token usado.
+- `credential.state`: `valid` (a verificação passou); `expiring` (expiração em até 14 dias); `expired` (401/403 com `invalidToken` ou mensagem citando expiração, ou `expiresAt` já passado); `unknown` (qualquer outra falha, inclusive sem permissão no time ou erro de rede).
+- `expiresAt` vem de uma consulta best-effort a `GET /v5/user/tokens/current` (campo `expiresAt`, sem `teamId`), feita só depois da verificação do token. Se o endpoint responder 404, 403, outro erro, ou vier sem `expiresAt`, `expiresAt` fica `null`, o estado segue `valid` e `details["token.expiryKnown"]` é `false`. Não é garantido que a API exponha a expiração: sem ela, o aviso de vencimento depende de você rotacionar o token.
 - Falha na verificação do token pula os projetos (`reachable: false`, `skipped`).
 - `latestDataAt` é a data do deployment mais recente entre os projetos.
 - `details` traz, por projeto, `project.<chave>.reachable`, `name`, `framework`, `deploymentsOk`, `latestDeploymentAt` e `latestDeploymentState`, e `webAnalytics: "not available via API"`.

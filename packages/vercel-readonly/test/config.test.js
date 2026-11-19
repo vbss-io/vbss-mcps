@@ -16,6 +16,10 @@ test("parseProjects rejects empty, malformed and duplicate entries", () => {
   assert.throws(() => parseProjects("web-app:"), /expected projectIdOrName:project/);
   assert.throws(() => parseProjects("we b:alpha"), /expected projectIdOrName:project/);
   assert.throws(() => parseProjects("web-app:al/pha"), /expected projectIdOrName:project/);
+  for (const entry of ["..:x", ".:x", "web-app:..", "web-app:.", "a/b:x", "%2e%2e:x"]) {
+    assert.throws(() => parseProjects(entry), /expected projectIdOrName:project/, entry);
+  }
+  assert.deepEqual(parseProjects("a.b:c..d, ..a:x"), [{ key: "a.b", project: "c..d" }, { key: "..a", project: "x" }]);
   assert.throws(() => parseProjects("web-app:alpha,web-app:beta"), /Duplicate project "web-app"/);
 });
 

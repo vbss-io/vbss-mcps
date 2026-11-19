@@ -129,3 +129,31 @@ test("fetchDeployments tolerates a response without a deployments list", async (
   assert.deepEqual(result.deployments, []);
   assert.equal(result.truncated, false);
 });
+
+test("fetchProject refuses dot segments and keeps lookalikes encoded", async () => {
+  const ctx = makeContext(() => json(projectBody("a")));
+  for (const key of ["..", ".", ""]) {
+    await assert.rejects(fetchProject(ctx.client, key), /Invalid path segment/);
+  }
+  await fetchProject(ctx.client, "a/../b");
+  assert.equal(ctx.calls.length, 1);
+  assert.equal(ctx.calls[0].path, "/v9/projects/a%2F..%2Fb");
+});
+
+test("fetchDeployments de-duplicates by uid when a stuck cursor repeats the same page", async () => {
+  const same = deployment("2026-11-17T00:00:00Z");
+  const other = deployment("2026-11-16T00:00:00Z");
+  const pages = [deploymentsPage([same, other], 5000), deploymentsPage([same, other], 4000), deploymentsPage([same], null)];
+  const ctx = makeContext((_call, n) => pages[n - 1]);
+  const result = await fetchDeployments(ctx.client, "prj_1");
+  assert.equal(ctx.calls.length, 3);
+  assert.deepEqual(result.deployments.map((item) => item.id), [same.uid, other.uid]);
+  assert.equal(result.truncated, false);
+});
+
+test("fetchDeployments dedupe does not drop entries without an id", async () => {
+  const bare = { name: "x", created: Date.parse("2026-11-17T00:00:00Z") };
+  const ctx = makeContext(() => deploymentsPage([bare, bare]));
+  const result = await fetchDeployments(ctx.client, "prj_1");
+  assert.equal(result.deployments.length, 2);
+});

@@ -35,6 +35,42 @@ test("request refuses every method except GET without calling the network", asyn
   assert.equal(calls.length, 0);
 });
 
+test("request refuses relative path segments, plain or encoded, without calling the network", async () => {
+  const { client, calls } = build(() => json({}));
+  for (const path of ["/v9/projects/..", "/v9/projects/%2e%2e", "/v9/./projects", "/v9/projects/%2E", "/v9/projects/%zz"]) {
+    await assert.rejects(client.get(path), /relative segments/, path);
+  }
+  assert.equal(calls.length, 0);
+  await client.get("/v9/projects/a..b");
+  assert.equal(calls.length, 1);
+});
+
+test("get can skip the team id and the client exposes its secret list", async () => {
+  const { client, calls } = build(() => json({ ok: true }), TEAM);
+  await client.get("/v5/user/tokens/current", undefined, { team: false });
+  assert.equal(calls[0].query.teamId, undefined);
+  assert.deepEqual(client.secrets, [TOKEN]);
+});
+
+test("an error thrown while reading the response body is wrapped and redacted", async () => {
+  const { client } = build(() => ({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    headers: new Headers(),
+    text: async () => {
+      throw new Error(`stream reset with Bearer ${TOKEN} and ${TOKEN}`);
+    },
+  }));
+  await assert.rejects(client.get("/v2/user"), (error) => {
+    assert.ok(error instanceof VercelApiError);
+    assert.ok(!error.message.includes(TOKEN));
+    assert.match(error.message, /failed to read response/);
+    assert.equal(error.status, 200);
+    return true;
+  });
+});
+
 test("429 is retried honoring Retry-After and then succeeds", async () => {
   const { client, calls, delays } = build((_call, n) =>
     n === 1 ? vercelFail(429, "Too many requests", { code: "rate_limited", headers: { "retry-after": "4" } }) : json({ ok: 1 })

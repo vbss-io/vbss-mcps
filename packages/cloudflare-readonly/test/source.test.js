@@ -256,3 +256,28 @@ test("source_snapshot with no configured zones yields an empty series list", asy
   assert.deepEqual(snapshot.series, []);
   assert.deepEqual(snapshot.notes, []);
 });
+
+function leakyBody(call) {
+  if (call.path === "/graphql") {
+    return {
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      headers: new Headers(),
+      text: async () => {
+        throw new Error(`stream reset with Bearer ${TOKEN}`);
+      },
+    };
+  }
+  return healthyRoute(call);
+}
+
+test("a body read failure never leaks the token into snapshot notes or health details", async () => {
+  const context = makeContext(leakyBody);
+  const snapshot = await collectSourceSnapshot(context, { from: "2026-11-01", to: "2026-11-18" }, NOW);
+  assert.ok(snapshot.notes.some((note) => /failed to read response/.test(note)));
+  assert.ok(!JSON.stringify(snapshot).includes(TOKEN));
+  const health = await collectSourceHealth(makeContext(leakyBody), NOW);
+  assert.ok(JSON.stringify(health.details).includes("failed to read response"));
+  assert.ok(!JSON.stringify(health).includes(TOKEN));
+});

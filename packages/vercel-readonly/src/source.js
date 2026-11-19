@@ -1,16 +1,42 @@
 import { createHash } from "node:crypto";
 import { isExpiredCredential } from "./client.js";
 import { fetchDeployments, fetchProject } from "./vercel.js";
-import { isPartialWindow, messageOf, monthWindows, parseRange } from "./util.js";
+import { isPartialWindow, messageOf, monthWindows, parseRange, pathSegment } from "./util.js";
 
 export const CONTRACT_VERSION = 1;
 export const WEB_ANALYTICS_NOTE = "web analytics not available via API: Vercel documents no REST endpoint for Web Analytics data, so no usage series is produced";
 
 const FAILED_STATE = "ERROR";
+const EXPIRING_DAYS = 14;
+const TOKEN_METADATA_PATH = "/v5/user/tokens/current";
+
+function expiryOf(result) {
+  const raw = result?.token?.expiresAt ?? result?.expiresAt;
+  if (raw === undefined || raw === null) return null;
+  const date = new Date(raw);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function credentialFromExpiry(expiresAt, now) {
+  if (expiresAt === null) return { state: "valid", expiresAt: null };
+  const remainingMs = Date.parse(expiresAt) - now.getTime();
+  if (remainingMs <= 0) return { state: "expired", expiresAt };
+  if (remainingMs <= EXPIRING_DAYS * 86400000) return { state: "expiring", expiresAt };
+  return { state: "valid", expiresAt };
+}
+
+async function lookupCredential(client, now) {
+  try {
+    const expiresAt = expiryOf(await client.get(TOKEN_METADATA_PATH, undefined, { team: false }));
+    return { credential: credentialFromExpiry(expiresAt, now), expiryKnown: expiresAt !== null };
+  } catch {
+    return { credential: { state: "valid", expiresAt: null }, expiryKnown: false };
+  }
+}
 
 async function checkAccount(client, config) {
   if (config.teamId !== null) {
-    const team = await client.get(`/v2/teams/${encodeURIComponent(config.teamId)}`);
+    const team = await client.get(`/v2/teams/${pathSegment(config.teamId)}`);
     return { mode: "team", name: team?.slug ?? team?.name ?? null };
   }
   const result = await client.get("/v2/user");
@@ -60,7 +86,9 @@ export async function collectSourceHealth({ client, config }, now = new Date()) 
   try {
     const account = await checkAccount(client, config);
     details["account.name"] = account.name;
-    credential = { state: "valid", expiresAt: null };
+    const lookup = await lookupCredential(client, now);
+    credential = lookup.credential;
+    details["token.expiryKnown"] = lookup.expiryKnown;
     accountOk = true;
   } catch (error) {
     const message = messageOf(error, secrets);

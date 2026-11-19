@@ -132,3 +132,59 @@ test("isAuthError only matches 401 and 403", () => {
   assert.equal(isAuthError({ status: 500 }), false);
   assert.equal(isAuthError(undefined), false);
 });
+
+function throwingBody(message) {
+  return {
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    headers: new Headers(),
+    text: async () => {
+      throw new Error(message);
+    },
+  };
+}
+
+test("an error thrown while reading the response body is wrapped and redacted", async () => {
+  const { client } = build(() => throwingBody(`stream reset with Bearer ${TOKEN} and ${TOKEN}`));
+  await assert.rejects(client.get("/zones/z1"), (error) => {
+    assert.ok(error instanceof CloudflareApiError);
+    assert.ok(!error.message.includes(TOKEN));
+    assert.match(error.message, /failed to read response/);
+    assert.equal(error.status, 200);
+    return true;
+  });
+});
+
+test("request refuses GraphQL mutations in any casing, comment or spacing without calling the network", async () => {
+  const { client, calls } = build(() => json({ data: {} }));
+  const bodies = [
+    { query: "mutation { deleteZone(id: 1) { id } }" },
+    { query: "MUTATION { a }" },
+    { query: "# harmless\nmutation { a }" },
+    { query: "m u t a t i o n { a }" },
+    { query: "mu#c\ntation { a }" },
+    { query: 42 },
+    {},
+    undefined,
+  ];
+  for (const body of bodies) {
+    await assert.rejects(client.request("POST", "/graphql", { body }), /mutations are not allowed/);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("request allows a plain GraphQL query POST and refuses non-GET on any other path", async () => {
+  const { client, calls } = build(() => json({ data: { ok: true } }));
+  const payload = await client.request("POST", "/graphql", { body: { query: "query { viewer { zones { zoneTag } } }" } });
+  assert.deepEqual(payload.data, { ok: true });
+  assert.equal(calls.length, 1);
+  await assert.rejects(client.request("POST", "/graphql/extra", { body: { query: "query { a }" } }), /read-only/);
+  await assert.rejects(client.request("post", "/graphql", { body: { query: "query { a }" } }), /read-only/);
+  assert.equal(calls.length, 1);
+});
+
+test("the client exposes its secret list", () => {
+  const { client } = build(() => json({}));
+  assert.deepEqual(client.secrets, [TOKEN]);
+});

@@ -77,6 +77,7 @@ export function projectBody(key) {
 }
 
 export function healthyRoute(call) {
+  if (call.path === "/v5/user/tokens/current") return vercelFail(404, "not found", { code: "not_found" });
   if (call.path === "/v2/user") return json({ user: { id: "u1", username: "demo-user", email: "demo@example.test" } });
   if (call.path.startsWith("/v2/teams/")) return json({ id: TEAM, slug: "demo-team", name: "Demo" });
   if (call.path.startsWith("/v9/projects/")) return json(projectBody(decodeURIComponent(call.path.split("/")[3])));

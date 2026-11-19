@@ -44,7 +44,10 @@ test("source_health in team mode checks the team and sends the team id", async (
   assert.equal(health.details["account.mode"], "team");
   assert.equal(health.details["account.name"], "demo-team");
   assert.equal(ctx.calls[0].path, `/v2/teams/${TEAM}`);
-  assert.ok(ctx.calls.every((call) => call.query.teamId === TEAM));
+  const metadata = ctx.calls.filter((call) => call.path === "/v5/user/tokens/current");
+  assert.equal(metadata.length, 1);
+  assert.equal(metadata[0].query.teamId, undefined);
+  assert.ok(ctx.calls.filter((call) => call !== metadata[0]).every((call) => call.query.teamId === TEAM));
 });
 
 test("source_health tolerates sparse account and project answers", async () => {
@@ -240,4 +243,65 @@ test("source_snapshot rejects an invalid range and handles no configured project
   const snapshot = await collectSourceSnapshot(empty, { from: "2026-10-01", to: "2026-10-31" }, NOW);
   assert.deepEqual(snapshot.series, []);
   assert.deepEqual(snapshot.notes, [WEB_ANALYTICS_NOTE]);
+});
+
+function withTokenMetadata(body, status = 200) {
+  return (call) => {
+    if (call.path === "/v5/user/tokens/current") {
+      return status === 200 ? json(body) : vercelFail(status, "metadata unavailable", { code: "forbidden" });
+    }
+    return healthyRoute(call);
+  };
+}
+
+test("source_health uses the token expiry from the metadata endpoint when it answers expiresAt", async () => {
+  const soon = Date.parse("2026-11-25T12:00:00Z");
+  const expiring = await collectSourceHealth(makeContext(withTokenMetadata({ token: { id: "t1", expiresAt: soon } })), NOW);
+  assertHealthShape(expiring);
+  assert.deepEqual(expiring.credential, { state: "expiring", expiresAt: "2026-11-25T12:00:00.000Z" });
+  assert.equal(expiring.details["token.expiryKnown"], true);
+  assert.equal(expiring.ok, true);
+  const far = await collectSourceHealth(makeContext(withTokenMetadata({ token: { expiresAt: Date.parse("2027-06-01T00:00:00Z") } })), NOW);
+  assert.deepEqual(far.credential, { state: "valid", expiresAt: "2027-06-01T00:00:00.000Z" });
+  const flat = await collectSourceHealth(makeContext(withTokenMetadata({ expiresAt: "2027-06-01T00:00:00Z" })), NOW);
+  assert.equal(flat.credential.expiresAt, "2027-06-01T00:00:00.000Z");
+  const past = await collectSourceHealth(makeContext(withTokenMetadata({ token: { expiresAt: Date.parse("2026-11-01T00:00:00Z") } })), NOW);
+  assert.equal(past.credential.state, "expired");
+});
+
+test("source_health keeps expiresAt null when the metadata endpoint is unavailable or has no expiry", async () => {
+  for (const status of [404, 403, 500]) {
+    const health = await collectSourceHealth(makeContext(withTokenMetadata(null, status)), NOW);
+    assert.deepEqual(health.credential, { state: "valid", expiresAt: null });
+    assert.equal(health.details["token.expiryKnown"], false);
+    assert.equal(health.ok, true);
+  }
+  for (const body of [{ token: { id: "t1" } }, { token: { expiresAt: null } }, { token: { expiresAt: "not a date" } }]) {
+    const health = await collectSourceHealth(makeContext(withTokenMetadata(body)), NOW);
+    assert.deepEqual(health.credential, { state: "valid", expiresAt: null });
+    assert.equal(health.details["token.expiryKnown"], false);
+  }
+});
+
+test("a body read failure never leaks the token into health details or snapshot notes", async () => {
+  const leaky = (call) => {
+    if (call.path === "/v6/deployments") {
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: new Headers(),
+        text: async () => {
+          throw new Error(`stream reset with Bearer ${TOKEN}`);
+        },
+      };
+    }
+    return healthyRoute(call);
+  };
+  const health = await collectSourceHealth(makeContext(leaky), NOW);
+  assert.ok(JSON.stringify(health.details).includes("failed to read response"));
+  assert.ok(!JSON.stringify(health).includes(TOKEN));
+  const snapshot = await collectSourceSnapshot(makeContext(leaky), { from: "2026-11-01", to: "2026-11-18" }, NOW);
+  assert.ok(snapshot.notes.some((note) => /failed to read response/.test(note)));
+  assert.ok(!JSON.stringify(snapshot).includes(TOKEN));
 });

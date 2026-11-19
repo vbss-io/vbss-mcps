@@ -36,6 +36,14 @@ export function redact(text, secrets = []) {
   return output.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, `$1${REDACTED}`);
 }
 
+export function pathSegment(value) {
+  const text = String(value);
+  if (text === "" || text === "." || text === "..") {
+    throw new Error(`Invalid path segment "${text}"`);
+  }
+  return encodeURIComponent(text);
+}
+
 export function messageOf(error, secrets = []) {
   return redact(error?.message ? error.message : String(error), secrets);
 }

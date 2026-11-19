@@ -65,7 +65,7 @@ export async function fetchTraffic(client, zoneTag, from, to) {
       days.push(...rows.map(toDay));
       loaded.push({ ...window, rowCount: rows.length });
     } catch (error) {
-      const message = messageOf(error);
+      const message = messageOf(error, client.secrets ?? []);
       if (isAuthError(error)) {
         for (const rest of windows.slice(index)) failed.push({ ...rest, message });
         break;
