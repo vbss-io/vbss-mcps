@@ -48,7 +48,8 @@
   },
   "scripts": {
     "start": "node src/index.js",
-    "test": "node --test \"test/*.test.js\""
+    "test": "node --test \"test/*.test.js\"",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-include=\"src/**\" --test-coverage-exclude=\"src/index.js\" --test-coverage-lines=90 --test-coverage-functions=90 --test-coverage-branches=80 \"test/*.test.js\""
   },
   "mcp": {
     "label": "MongoDB Read-Only",

@@ -32,6 +32,7 @@ export function org(key, allow, extra = {}) {
 export function makeManager(orgs, options = {}) {
   const calls = [];
   const pipelines = [];
+  const aggregateOptions = [];
   const catalog = options.catalog || {
     demo: ["items", "secrets", "a.b"],
     other: ["logs", "items"],
@@ -57,7 +58,10 @@ export function makeManager(orgs, options = {}) {
           },
         }),
         command: async (cmd) => {
-          if (cmd.ping) return { ok: 1 };
+          if (cmd.ping) {
+            if (options.pingError) throw new Error(options.pingError);
+            return { ok: 1 };
+          }
           calls.push(`collStats:${name}.${cmd.collStats}`);
           if (options.statsError) throw new Error("stats failed");
           return { count: 2, size: 10, avgObjSize: 5, storageSize: 20, nindexes: 1, totalIndexSize: 4 };
@@ -79,12 +83,15 @@ export function makeManager(orgs, options = {}) {
             calls.push(`indexes:${name}.${colName}`);
             return [{ name: "_id_" }];
           },
-          aggregate: (pipeline) => {
+          aggregate: (pipeline, aggregateOption) => {
             pipelines.push(pipeline);
+            aggregateOptions.push(aggregateOption);
             return {
               toArray: async () => {
                 calls.push(`aggregate:${name}.${colName}`);
-                return [{ ok: true }];
+                const failure = options.aggregateError && options.aggregateError(pipeline, name, colName);
+                if (failure) throw failure;
+                return options.aggregateResult ? options.aggregateResult(pipeline, name, colName) : [{ ok: true }];
               },
             };
           },
@@ -103,7 +110,7 @@ export function makeManager(orgs, options = {}) {
   });
   const manager = new ClientManager({ clientFactory });
   manager.initialize(new Map(orgs.map((item) => [item.key, item])));
-  return { manager, calls, pipelines };
+  return { manager, calls, pipelines, aggregateOptions };
 }
 
 export function makeFakeServer() {

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { loadOrganizations, getMaxDocs } from "../src/config.js";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadOrganizations, getMaxDocs, getTimezone } from "../src/config.js";
 import { withEnv } from "./helpers.js";
 
 test("organization without ALLOW has a null allowlist", () => {
@@ -90,4 +92,58 @@ test("host organization builds the URL with credentials, tls and auth source", (
 test("getMaxDocs reads MONGO_MAX_DOCS with a default", () => {
   withEnv({}, () => assert.equal(getMaxDocs(), 1000));
   withEnv({ MONGO_MAX_DOCS: "5" }, () => assert.equal(getMaxDocs(), 5));
+});
+
+const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
+
+test("METRICS_FILE is parsed at startup for URL and host organizations", () => {
+  withEnv(
+    {
+      MONGO_ORGS: "demo,acme",
+      MONGO_DEMO_URL: "mongodb://127.0.0.1:1/demo",
+      MONGO_DEMO_METRICS_FILE: join(FIXTURES, "metrics.valid.json"),
+      MONGO_ACME_HOST: "db.local",
+      MONGO_ACME_METRICS_FILE: join(FIXTURES, "metrics.valid.json"),
+    },
+    () => assert.throws(() => loadOrganizations(), /Metric "orders_revenue@storefront" is defined by both "demo" and "acme"/)
+  );
+  withEnv(
+    {
+      MONGO_ORGS: "demo,acme",
+      MONGO_DEMO_URL: "mongodb://127.0.0.1:1/demo",
+      MONGO_DEMO_METRICS_FILE: join(FIXTURES, "metrics.valid.json"),
+      MONGO_ACME_HOST: "db.local",
+    },
+    () => {
+      const orgs = loadOrganizations();
+      assert.deepEqual(orgs.get("demo").metrics.map((metric) => metric.name), ["orders_revenue", "signups"]);
+      assert.equal(orgs.get("acme").metrics, null);
+    }
+  );
+  withEnv(
+    { MONGO_ORGS: "acme", MONGO_ACME_HOST: "db.local", MONGO_ACME_METRICS_FILE: join(FIXTURES, "metrics.valid.json") },
+    () => assert.equal(loadOrganizations().get("acme").metrics.length, 2)
+  );
+});
+
+test("organization without METRICS_FILE has null metrics", () => {
+  withEnv({ MONGO_ORGS: "demo", MONGO_DEMO_URL: "mongodb://127.0.0.1:1/demo" }, () => {
+    assert.equal(loadOrganizations().get("demo").metrics, null);
+  });
+});
+
+test("unreadable or invalid METRICS_FILE fails at startup naming the variable", () => {
+  const base = { MONGO_ORGS: "demo", MONGO_DEMO_URL: "mongodb://127.0.0.1:1/demo" };
+  withEnv({ ...base, MONGO_DEMO_METRICS_FILE: join(FIXTURES, "missing.json") }, () => {
+    assert.throws(() => loadOrganizations(), /Cannot read MONGO_DEMO_METRICS_FILE/);
+  });
+  withEnv({ ...base, MONGO_DEMO_METRICS_FILE: join(FIXTURES, "metrics.broken.json") }, () => {
+    assert.throws(() => loadOrganizations(), /MONGO_DEMO_METRICS_FILE is not valid JSON/);
+  });
+});
+
+test("getTimezone reads MONGO_TIMEZONE with a UTC default and rejects invalid zones", () => {
+  withEnv({}, () => assert.equal(getTimezone(), "UTC"));
+  withEnv({ MONGO_TIMEZONE: "America/Sao_Paulo" }, () => assert.equal(getTimezone(), "America/Sao_Paulo"));
+  withEnv({ MONGO_TIMEZONE: "Nowhere/Land" }, () => assert.throws(() => getTimezone(), /MONGO_TIMEZONE/));
 });

@@ -91,6 +91,64 @@ Com isso, em todas as tools:
 
 A allowlist é uma camada do servidor MCP. Continue usando um usuário de banco só leitura e, quando possível, com permissão restrita às mesmas collections.
 
+## Métricas e contrato de fonte (opcional)
+
+Para alimentar um coletor (por exemplo o módulo Operações do CC Hub) com séries agregadas, defina `MONGO_<ORG>_METRICS_FILE` apontando para um JSON com as definições das métricas. Sem a variável nada muda: as tools abaixo nem são registradas.
+
+```env
+MONGO_ACME_METRICS_FILE=/caminho/para/acme-metrics.json
+MONGO_TIMEZONE=America/Sao_Paulo
+```
+
+`MONGO_TIMEZONE` (default `UTC`) define o fuso usado para agrupar por dia ou mês e para decidir o que é "hoje". Zona inválida derruba o servidor na inicialização.
+
+Exemplo de arquivo (nomes fictícios):
+
+```json
+{
+  "metrics": [
+    {
+      "name": "revenue",
+      "unit": "BRL",
+      "database": "loja",
+      "collection": "pedidos",
+      "dateField": "criadoEm",
+      "valueExpr": "$total",
+      "match": { "status": "pago" },
+      "dimensions": ["plano"],
+      "project": "loja-online",
+      "granularity": "month"
+    },
+    {
+      "name": "signups",
+      "unit": "count",
+      "database": "loja",
+      "collection": "usuarios",
+      "dateField": "criadoEm",
+      "project": "loja-online",
+      "granularity": "day"
+    }
+  ]
+}
+```
+
+Campos de cada métrica:
+
+- `name`, `unit`, `database`, `collection`, `dateField`, `granularity` (`month` ou `day`): obrigatórios. `dateField` é um caminho simples de campo (sem `$`) e pode guardar `Date` ou string ISO.
+- `valueExpr`: expressão de aggregation somada por período (string como `"$total"`, número ou objeto). Sem ela a métrica conta documentos.
+- `match`: filtro extra aplicado antes do agrupamento.
+- `dimensions`: até 5 campos para agrupar; viram `dimensions` da série (valor ausente vira `unknown`).
+- `project`: id do projeto; vai em `dimensions.project` da série.
+- `name` + `project` é único em todas as orgs. `$where`, `$function` e `$accumulator` são recusados.
+
+O arquivo é validado na inicialização (JSON inválido, campo faltando, duplicata ou arquivo ilegível derrubam o servidor com um erro que cita a variável). A allowlist `MONGO_<ORG>_ALLOW` vale para toda métrica: o pipeline inteiro passa pela mesma checagem do `aggregate`, e uma métrica fora da lista vira problema no `source_health` e nota no `source_snapshot`, sem consulta à collection.
+
+Tools adicionais (só com metrics file):
+
+- `source_health`: documento do contrato de fonte v1. Testa a conexão de cada org com métricas e cada métrica (collection permitida e legível, data mais antiga e mais recente). `ok` é falso se houver qualquer problema; credencial rejeitada marca `credential.state` como `expired`.
+- `source_snapshot({ from, to })`: uma aggregation por métrica (`$match` do intervalo e do `match`, `$group` por período e dimensões, `$sum` do `valueExpr` ou contagem). Aceita `Date` ou string ISO nos documentos. A saída tem só agregados, nenhum documento: `series` com `metric`, `unit`, `dimensions` e `points` (`from`, `to`, `value`, `completeness`), `revision` (sha256 das linhas agregadas, estável entre execuções sem mudança de dados) e `notes`.
+- Mês corrente e últimos 3 dias saem `partial`. Período sem dados sai `value: null` com `completeness: "unknown"`, nunca 0. Grupos além de `MONGO_MAX_DOCS` por métrica são truncados e avisados em `notes`.
+
 ## Alternativa: usar a partir do clone
 
 Para rodar sem o npm, por exemplo para testar uma mudança no código, clone o repositório e instale as dependências:
