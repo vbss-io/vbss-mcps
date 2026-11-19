@@ -1,0 +1,61 @@
+{
+  "name": "@vbss-ai/mcp-vercel-readonly",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Read-only Vercel MCP server for projects, deployments and a source contract v1 snapshot",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "vercel",
+    "deployments",
+    "readonly"
+  ],
+  "license": "MIT",
+  "funding": [
+    {
+      "type": "github",
+      "url": "https://github.com/sponsors/vbss-io"
+    },
+    {
+      "type": "individual",
+      "url": "https://buymeacoffee.com/vbss.io"
+    }
+  ],
+  "author": "Vitor Bastos <vitor@vbss.io> (https://vbss.io/)",
+  "homepage": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/vercel-readonly#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vbss-io/vbss-mcps.git",
+    "directory": "packages/vercel-readonly"
+  },
+  "bugs": {
+    "url": "https://github.com/vbss-io/vbss-mcps/issues"
+  },
+  "main": "src/index.js",
+  "bin": {
+    "vbss-mcp-vercel-readonly": "src/index.js"
+  },
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test \"test/*.test.js\"",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-exclude=\"test/**\" --test-coverage-lines=90 --test-coverage-branches=80 --test-coverage-functions=90 \"test/*.test.js\""
+  },
+  "mcp": {
+    "label": "Vercel Read-Only",
+    "toolPattern": "mcp__vercel-readonly__*"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.31.0",
+    "zod": "^3.25.0"
+  }
+}

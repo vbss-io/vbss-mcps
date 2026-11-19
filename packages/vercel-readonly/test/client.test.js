@@ -1,0 +1,149 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { BASE_URL, createClient, isAuthError, isExpiredCredential, VercelApiError } from "../src/client.js";
+import { json, makeFetch, TEAM, TOKEN, vercelFail } from "./helpers.js";
+
+function build(route, teamId = null) {
+  const { fetchImpl, calls } = makeFetch(route);
+  const delays = [];
+  const client = createClient({ token: TOKEN, teamId, fetchImpl, sleep: async (ms) => delays.push(ms) });
+  return { client, calls, delays };
+}
+
+test("get sends a bearer GET with query parameters and the team id", async () => {
+  const { client, calls } = build(() => json({ ok: true }), TEAM);
+  assert.deepEqual(await client.get("/v6/deployments", { limit: 5, skip: undefined, none: null }), { ok: true });
+  assert.equal(calls[0].method, "GET");
+  assert.equal(calls[0].url.origin, BASE_URL);
+  assert.equal(calls[0].query.limit, "5");
+  assert.equal(calls[0].query.teamId, TEAM);
+  assert.equal("skip" in calls[0].query, false);
+  assert.equal(calls[0].headers.Authorization, `Bearer ${TOKEN}`);
+});
+
+test("get omits the team id when none is configured", async () => {
+  const { client, calls } = build(() => json({}));
+  await client.get("/v2/user");
+  assert.equal("teamId" in calls[0].query, false);
+});
+
+test("request refuses every method except GET without calling the network", async () => {
+  const { client, calls } = build(() => json({}));
+  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+    await assert.rejects(client.request(method, "/v9/projects/x"), /read-only/);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("request refuses relative path segments, plain or encoded, without calling the network", async () => {
+  const { client, calls } = build(() => json({}));
+  for (const path of ["/v9/projects/..", "/v9/projects/%2e%2e", "/v9/./projects", "/v9/projects/%2E", "/v9/projects/%zz"]) {
+    await assert.rejects(client.get(path), /relative segments/, path);
+  }
+  assert.equal(calls.length, 0);
+  await client.get("/v9/projects/a..b");
+  assert.equal(calls.length, 1);
+});
+
+test("get can skip the team id and the client exposes its secret list", async () => {
+  const { client, calls } = build(() => json({ ok: true }), TEAM);
+  await client.get("/v5/user/tokens/current", undefined, { team: false });
+  assert.equal(calls[0].query.teamId, undefined);
+  assert.deepEqual(client.secrets, [TOKEN]);
+});
+
+test("an error thrown while reading the response body is wrapped and redacted", async () => {
+  const { client } = build(() => ({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    headers: new Headers(),
+    text: async () => {
+      throw new Error(`stream reset with Bearer ${TOKEN} and ${TOKEN}`);
+    },
+  }));
+  await assert.rejects(client.get("/v2/user"), (error) => {
+    assert.ok(error instanceof VercelApiError);
+    assert.ok(!error.message.includes(TOKEN));
+    assert.match(error.message, /failed to read response/);
+    assert.equal(error.status, 200);
+    return true;
+  });
+});
+
+test("429 is retried honoring Retry-After and then succeeds", async () => {
+  const { client, calls, delays } = build((_call, n) =>
+    n === 1 ? vercelFail(429, "Too many requests", { code: "rate_limited", headers: { "retry-after": "4" } }) : json({ ok: 1 })
+  );
+  assert.deepEqual(await client.get("/v2/user"), { ok: 1 });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(delays, [4000]);
+});
+
+test("429 falls back to x-ratelimit-reset, then to the default backoff, and gives up after the retries", async () => {
+  const resetSoon = String(Math.ceil(Date.now() / 1000) + 3);
+  const reset = build((_call, n) =>
+    n === 1 ? vercelFail(429, "slow", { headers: { "x-ratelimit-reset": resetSoon } }) : json({ ok: 1 })
+  );
+  await reset.client.get("/v2/user");
+  assert.ok(reset.delays[0] > 0 && reset.delays[0] <= 4000, `delay ${reset.delays[0]}`);
+
+  const past = build((_call, n) =>
+    n === 1 ? vercelFail(429, "slow", { headers: { "x-ratelimit-reset": "1000" } }) : json({ ok: 1 })
+  );
+  await past.client.get("/v2/user");
+  assert.deepEqual(past.delays, [0]);
+
+  const stubborn = build(() => vercelFail(429, "slow"));
+  await assert.rejects(stubborn.client.get("/v2/user"), (error) => error.status === 429);
+  assert.equal(stubborn.calls.length, 3);
+  assert.deepEqual(stubborn.delays, [5000, 10000]);
+});
+
+test("auth failure keeps the flags and redacts the token from the message", async () => {
+  const { client } = build(() => vercelFail(403, `Not authorized: Invalid token ${TOKEN}`, { invalidToken: true }));
+  await assert.rejects(client.get("/v2/user"), (error) => {
+    assert.equal(isAuthError(error), true);
+    assert.equal(error.invalidToken, true);
+    assert.equal(isExpiredCredential(error), true);
+    assert.equal(error.code, "forbidden");
+    assert.ok(!error.message.includes(TOKEN));
+    return true;
+  });
+});
+
+test("network failures are wrapped and redacted", async () => {
+  const client = createClient({
+    token: TOKEN,
+    fetchImpl: async () => {
+      throw new Error(`connect ECONNRESET while sending ${TOKEN}`);
+    },
+  });
+  await assert.rejects(client.get("/v2/user"), (error) => {
+    assert.ok(error instanceof VercelApiError);
+    assert.ok(!error.message.includes(TOKEN));
+    assert.match(error.message, /request failed/);
+    return true;
+  });
+});
+
+test("non-ok responses without a Vercel error body use the status text", async () => {
+  const html = build(() => new Response("<html>bad gateway</html>", { status: 502, statusText: "Bad Gateway" }));
+  await assert.rejects(html.client.get("/v2/user"), /HTTP 502: Bad Gateway/);
+  const empty = build(() => new Response("", { status: 500 }));
+  await assert.rejects(empty.client.get("/v2/user"), (error) => /HTTP 500: request failed/.test(error.message) && error.code === null);
+});
+
+test("ok responses that are not JSON fail", async () => {
+  const text = build(() => new Response("not json", { status: 200 }));
+  await assert.rejects(text.client.get("/v2/user"), /not valid JSON/);
+  const empty = build(() => new Response("", { status: 200 }));
+  await assert.rejects(empty.client.get("/v2/user"), /not valid JSON/);
+});
+
+test("isExpiredCredential needs an auth status and an invalid or expired signal", () => {
+  assert.equal(isExpiredCredential(new VercelApiError("Token expired", { status: 401 })), true);
+  assert.equal(isExpiredCredential(new VercelApiError("no access to team", { status: 403 })), false);
+  assert.equal(isExpiredCredential(new VercelApiError("expired", { status: 500 })), false);
+  assert.equal(isAuthError(undefined), false);
+});
