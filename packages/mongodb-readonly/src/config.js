@@ -2,6 +2,8 @@ import dotenv from "dotenv";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { parseAllowlist } from "./allowlist.js";
+import { loadMetricsFile, assertUniqueAcrossOrganizations } from "./metrics.js";
+import { resolveTimezone } from "./period.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: resolve(__dirname, "..", ".env"), quiet: true });
@@ -29,10 +31,11 @@ export function loadOrganizations() {
     const label = process.env[`${prefix}LABEL`] || key;
     const tlsAllowInvalidCertificates = process.env[`${prefix}TLS_VERIFY`] === "false";
     const allowlist = parseAllowlist(process.env[`${prefix}ALLOW`], `${prefix}ALLOW`);
+    const metrics = loadMetricsFile(process.env[`${prefix}METRICS_FILE`], `${prefix}METRICS_FILE`);
     if (url) {
       const parsed = new URL(url);
       const database = parsed.pathname.replace(/^\//, "") || "test";
-      organizations.set(key, { key, label, url, database, tlsAllowInvalidCertificates, allowlist });
+      organizations.set(key, { key, label, url, database, tlsAllowInvalidCertificates, allowlist, metrics });
       continue;
     }
     const host = process.env[`${prefix}HOST`];
@@ -53,11 +56,19 @@ export function loadOrganizations() {
     const params = [tlsParam, authParam].filter(Boolean).join("&");
     const query = params ? `?${params}` : "";
     const builtUrl = `mongodb://${userPart}${host}:${port}/${database}${query}`;
-    organizations.set(key, { key, label, url: builtUrl, database, tlsAllowInvalidCertificates, allowlist });
+    organizations.set(key, { key, label, url: builtUrl, database, tlsAllowInvalidCertificates, allowlist, metrics });
   }
+  assertUniqueAcrossOrganizations(organizations);
   return organizations;
 }
 
 export function getMaxDocs() {
   return parseInt(process.env.MONGO_MAX_DOCS || "1000", 10);
+}
+
+export function getTimezone(organizations = null) {
+  if (organizations !== null && ![...organizations.values()].some((config) => config.metrics?.length > 0)) {
+    return "UTC";
+  }
+  return resolveTimezone(process.env.MONGO_TIMEZONE);
 }

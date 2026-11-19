@@ -1,0 +1,24 @@
+{
+  "metrics": [
+    {
+      "name": "orders_revenue",
+      "unit": "BRL",
+      "database": "shop",
+      "collection": "orders",
+      "dateField": "createdAt",
+      "valueExpr": "$total",
+      "match": { "status": "paid" },
+      "dimensions": ["plan"],
+      "project": "storefront",
+      "granularity": "month"
+    },
+    {
+      "name": "signups",
+      "unit": "count",
+      "database": "shop",
+      "collection": "users",
+      "dateField": "createdAt",
+      "granularity": "day"
+    }
+  ]
+}

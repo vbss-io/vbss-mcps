@@ -91,6 +91,95 @@ Com isso, em todas as tools:
 
 A allowlist é uma camada do servidor MCP. Continue usando um usuário de banco só leitura e, quando possível, com permissão restrita às mesmas collections.
 
+## Métricas e contrato de fonte (opcional)
+
+Para alimentar um coletor (por exemplo o módulo Operações do CC Hub) com séries agregadas, defina `MONGO_<ORG>_METRICS_FILE` apontando para um JSON com as definições das métricas. Sem a variável nada muda: as tools abaixo nem são registradas.
+
+```env
+MONGO_ACME_METRICS_FILE=/caminho/para/acme-metrics.json
+MONGO_TIMEZONE=America/Sao_Paulo
+```
+
+`MONGO_TIMEZONE` (default `UTC`) define o fuso usado para agrupar por dia ou mês e para decidir o que é "hoje". Zona inválida derruba o servidor na inicialização, mas só quando alguma org tem metrics file; sem métricas a variável é ignorada.
+
+Exemplo de arquivo (nomes fictícios):
+
+```json
+{
+  "metrics": [
+    {
+      "name": "revenue",
+      "unit": "BRL",
+      "database": "loja",
+      "collection": "pedidos",
+      "dateField": "criadoEm",
+      "valueExpr": "$total",
+      "match": { "status": "pago" },
+      "dimensions": ["plano"],
+      "project": "loja-online",
+      "granularity": "month"
+    },
+    {
+      "name": "signups",
+      "unit": "count",
+      "database": "loja",
+      "collection": "usuarios",
+      "dateField": "criadoEm",
+      "project": "loja-online",
+      "granularity": "day"
+    }
+  ]
+}
+```
+
+Campos de cada métrica:
+
+- `name`, `unit`, `database`, `collection`, `dateField`, `granularity` (`month` ou `day`): obrigatórios. `dateField` é um caminho simples de campo (sem `$`) e precisa guardar `Date` do BSON. Documento cujo `dateField` não é `Date` (string ISO, número, ausente) fica fora de toda métrica, em qualquer intervalo pedido; o `source_health` conta as strings na janela e avisa (veja abaixo).
+- `valueExpr`: expressão de aggregation somada por período: string `"$campo.caminho"` (string sem `$` é recusada na inicialização), número ou objeto de expressão (só os operadores da lista branca abaixo). Sem ela a métrica conta documentos.
+- `match`: filtro extra aplicado antes do agrupamento (só campos com valores literais, os operadores da lista branca, `$and`, `$or` e `$expr`).
+- `dimensions`: até 5 campos para agrupar; viram `dimensions` da série (valor ausente vira `unknown`). Veja as regras abaixo.
+- `maxDistinct`: máximo de combinações distintas de dimensões por métrica na janela (default 50, máximo 200). Acima disso a métrica não emite nenhum valor de dimensão (veja abaixo).
+- `minGroupSize`: tamanho mínimo de grupo por métrica, inteiro de 1 a 1000 (default 5). Grupo com menos documentos que isso nunca é emitido (veja abaixo).
+- `allowDimensions`: lista explícita, escrita pelo operador (nunca por agente), de campos de `dimensions` que passam pela lista de recusa (veja abaixo). Cada campo precisa estar em `dimensions`.
+- `project`: id do projeto; vai em `dimensions.project` da série.
+- `name` + `project` é único em todas as orgs. `project` é nome de dimensão reservado (qualquer caixa): declarar `project` em `dimensions` derruba o servidor na inicialização.
+- Uma collection (`database` + `collection`) só pode ser usada por mais de uma métrica da mesma org se elas diferirem apenas em `name`, `unit` e `valueExpr`: `dimensions` (em qualquer ordem), `minGroupSize`, `match`, `granularity`, `dateField`, `maxDistinct`, `allowDimensions` e `project` precisam ser idênticos. Senão a inicialização falha citando as duas métricas, a collection e o campo que difere. Isso impede subtrair uma métrica de outra (total menos soma por dimensão, filtro mais largo menos filtro mais estreito, mês menos dias emitidos) para isolar um grupo pequeno.
+
+Lista branca de operadores (`valueExpr` e `match`):
+
+- Permitidos: referências `"$campo.caminho"`, literais (número, string, booleano, `null`) e os operadores `$add`, `$subtract`, `$multiply`, `$divide`, `$abs`, `$round`, `$cond` (array ou `if`/`then`/`else`), `$ifNull`, `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$and`, `$or`, `$not`, `$in`, `$nin`, `$exists`, `$type`, `$toDouble`, `$toInt`, `$toLong` e `$toDecimal`. No `match`, `$expr` é aceito com uma expressão que segue as mesmas regras.
+- Qualquer outro operador (por exemplo `$getField`, `$objectToArray`, `$let`, `$literal`, `$function`, `$where`, `$accumulator`, `$regex`, `$elemMatch`, `$nor`, `$size`, `$sum`, `$strLenCP`, `$indexOfCP`, `$concat`, `$toString`) e qualquer variável `$$` (`$$ROOT`, `$$CURRENT`, `$$NOW`, variáveis de `$let`), em qualquer profundidade, derrubam o servidor na inicialização com erro citando métrica e operador ou variável. Objeto de expressão precisa ter exatamente um operador; condição de campo no `match` precisa ser literal, array de literais ou objeto só com operadores (subdocumento literal é recusado, use caminho com `.`).
+
+Regras das dimensões (só agregados, nunca dado pessoal ou identificador):
+
+- Lista de recusa, igual no código e aqui. A inicialização recusa, com erro citando métrica e campo, a dimensão em que algum segmento do caminho (separado por `.`), em minúsculas e sem separadores (`_`, `-`, caixa), satisfaz qualquer uma destas regras:
+  - termina em `id` ou `ids`, ou é `uid` (cobre `_id`, `userId`, `customerid`, `customerIds`; também recusa `paid` e `valid`, que terminam em `id`);
+  - começa ou termina com um token curto, ou é igual a ele, ou o tem como palavra isolada (separada por caixa, `_`, `-` ou `.`): `ip`, `cep`, `rg`, `dob`, `ssn`, `pix`, `cpf` ou `cnpj` (`ip`, `clientip`, `ipcliente`, `cepcliente`, `nrcep`, `rgcliente`, `customerssn`, `pixkey`, `pixchave`, `dobcliente`, `shipping_cep_code`), ou contém `ipv4` ou `ipv6`. No meio do segmento o token curto não conta (`recipe`, `exception`, `receipt`, `principal`, `shipping`, `description` passam);
+  - contém `email`, `mail`, `password`, `passwd`, `senha`, `hash`, `token`, `secret`, `salt`, `phone`, `telefone`, `celular`, `cpf`, `cnpj`, `document`, `documento`, `address`, `remoteaddr`, `endereco`, `name`, `nome`, `user`, `login`, `birth`, `nascimento` ou `chavepix`.
+  - Recusados, por exemplo: `userid`, `customerid`, `uid`, `customerIds`, `fullname`, `nickname`, `nomecompleto`, `documento`, `mailbox`, `ipv4`, `senha`, `celular`, `birthDate`, `customer.email`, `shipping.address.street`, `cep`, `rg`, `dob`, `lastLogin`, `ssn`, `chavePix`, `chave_pix`, `remoteAddr`, `remoteAddress`, `pixkey`, `nrcep`, `rgcliente`, `customerssn`. Passam: `plan`, `status`, `buyer.country`, `payment.method`, `description`, `shipping`, `accepted`, `concept`, `orgUnit`, `region`, `recipe`, `exception`.
+  - Falsos positivos aceitos pela regra de início e fim: `org` (termina em `rg`), `pixels` (começa com `pix`), `ipsum`, `ship`, `tip`, `membership` (começam ou terminam em `ip`), `dobra` (começa com `dob`). Para uma dimensão, o operador libera com `allowDimensions`; `dateField`, `valueExpr` e `match` precisam de outro nome de campo.
+- Os mesmos campos valem para o resto da definição: o `dateField`, todo caminho `"$campo"` em qualquer ponto do `valueExpr` e todo nome de campo do `match` (inclusive dentro de `$and`, `$or`, `$not` e os caminhos `"$campo"` dentro de `$expr`) passam pela mesma lista; `"$password"`, `"$cpf"`, `{"$abs": "$senha"}` e `dateField: "lastLoginAt"` derrubam o servidor na inicialização. `allowDimensions` não libera `dateField`, `valueExpr` nem `match`.
+- Tamanho mínimo de grupo (`minGroupSize`): a aggregation conta os documentos de cada grupo (período e dimensões). No `source_snapshot`, grupo com menos de `minGroupSize` documentos (exatamente `minGroupSize` é emitido) nunca tem seus valores de dimensão emitidos: os grupos suprimidos do mesmo período são somados numa única combinação `(other)` (todas as dimensões valem `(other)`), cujo valor só é emitido se a soma tiver pelo menos `minGroupSize` documentos; senão o ponto fica `null` com completude `unknown`. Métrica sem dimensões aplica o mesmo mínimo a cada período (valor `null` se houver menos documentos). Ponto sem documentos e ponto suprimido saem iguais: `null` com `unknown` e uma única nota genérica por métrica, `<metrica>: no publishable data for this period`, sempre que algum ponto consultado da métrica fica sem valor. Nenhuma nota nem a `revision` trazem contagem de grupos suprimidos, por ponto ou no total. Grupo sem `count` legível é ignorado.
+- Só valores escalares saem como dimensão: string, número, booleano ou `null` (`null` e ausente viram `unknown`). Array, objeto, data ou qualquer outro tipo suprime o grupo (entra no `(other)`).
+- Teto `maxDistinct`: no `source_snapshot`, se as linhas devolvidas na janela tiverem mais combinações distintas de dimensões que `maxDistinct` (exatamente `maxDistinct` é aceito), a métrica emite uma única série com `dimensions` `*`, valores `null` e completude `unknown`, mais a nota `dimension too granular`. O `source_health` faz a mesma contagem (limitada a `maxDistinct + 1` grupos) nos últimos 90 dias e reporta o problema `dimension too granular`.
+- Valores de dimensão saem como string, truncados em 64 caracteres; grupos que colidem após o truncamento são somados (documentos inclusive) antes do `minGroupSize`. `(other)` é reservado para o grupo sintético: um valor real `(other)` sai como `(other: value)`.
+- Override do operador, `allowDimensions: ["planName"]`: deixa passar pela lista de recusa só os campos listados (que precisam estar em `dimensions`). `project` continua reservado. `minGroupSize` e `maxDistinct` continuam valendo. O `source_health` lista os campos liberados em `details["<org>.<metrica>.overriddenDimensions"]`, como string separada por vírgula (`"planName,paid"`). Risco: o campo liberado pode carregar dado pessoal ou identificador (um `planName` livre pode virar o nome de uma pessoa); só os dois limites acima protegem, então libere apenas campos de vocabulário pequeno e conhecido, revisados por quem escreve o arquivo de métricas.
+
+O arquivo é validado na inicialização (JSON inválido, campo faltando, duplicata ou arquivo ilegível derrubam o servidor com um erro que cita a variável). A allowlist `MONGO_<ORG>_ALLOW` vale para toda métrica: o pipeline inteiro passa pela mesma checagem do `aggregate`, e uma métrica fora da lista vira problema no `source_health` e nota no `source_snapshot`, sem consulta à collection.
+
+Tools adicionais (só com metrics file):
+
+- `source_health`: documento do contrato de fonte v1. Testa a conexão de cada org com métricas e cada métrica (collection permitida e legível, data mais recente). Só faz consultas limitadas: `$match` na janela dos últimos 90 dias antes de qualquer `$sort`, `$limit` e `maxTimeMS`, nunca um sort da collection inteira; por isso a data mais recente vale só dentro dessa janela (`null` sem dados recentes) e `earliestDataAt` e `coverage.from` ficam `null`. A data mais recente sai só com precisão de mês, no `MONGO_TIMEZONE`: `details["<org>.<metrica>.latestDataAt"]` é `YYYY-MM`, e `latestDataAt` e `coverage.to` do documento são o primeiro dia desse mês (`YYYY-MM-01`, porque o contrato exige data ISO), nunca o horário de um documento. Todo valor de `details` é string, número, booleano ou `null`. Cada métrica também conta, na mesma janela de 90 dias, os documentos com `dateField` do tipo string (comparado como texto pelo dia `YYYY-MM-DD`, com o `match` da métrica, `$limit` de 10001 e `maxTimeMS`): se houver algum, gera o problema `dateField is not stored as a date in N documents; those are ignored` (acima de 10000 sai `more than 10000`) e `details["<org>.<metrica>.nonDateDocuments"]` traz a contagem; nenhum valor de documento sai. Outros tipos que não `Date` (número, por exemplo) também ficam fora das métricas, mas não entram nessa contagem, porque não dá para situá-los na janela sem supor a unidade. Org com métricas e sem `MONGO_<ORG>_ALLOW` gera o problema `no allowlist: metrics may read any database` (as métricas rodam mesmo assim). `ok` é falso se houver qualquer problema; credencial rejeitada marca `credential.state` como `expired`.
+- `source_snapshot({ from, to })`: janelas fixas, independentes do intervalo pedido (veja abaixo); uma aggregation por métrica (`$match` do intervalo e do `match`, `$group` por período e dimensões, `$sum` do `valueExpr` ou contagem, mais a contagem de documentos do grupo para o `minGroupSize`). Só entram documentos com `dateField` do tipo `Date`: o `$match` é `{ <dateField>: { $type: "date", $gte: <início>, $lt: <fim exclusivo> } }`, com os limites na meia-noite local do `MONGO_TIMEZONE` da janela fixa, e o `$group` agrupa a mesma data no mesmo fuso, então o período de um documento nunca depende do intervalo pedido. String, número ou qualquer outro tipo nunca entra em período algum. Toda aggregation roda com `maxTimeMS`. A saída tem só agregados, nenhum documento, e nenhum grupo com menos de `minGroupSize` documentos: `series` com `metric`, `unit`, `dimensions` e `points` (`from`, `to`, `value`, `completeness`), `revision` (sha256 do período efetivo, das linhas agregadas com org, métrica, projeto, unidade, dimensões, período e valor emitidos e das métricas que falharam ou ficaram granulares demais; estável entre execuções sem mudança no que é publicado) e `notes`.
+- Janelas fixas (para que dois pedidos sobrepostos, como `10-01..10-15` e `10-01..10-16`, nunca isolem um documento pela diferença):
+  - Métrica `month`: `from` é arredondado para o primeiro dia do mês e `to` para o último dia do mês, no `MONGO_TIMEZONE`; `period` do snapshot reflete esse intervalo efetivo. Pedidos diferentes dentro dos mesmos meses dão o mesmo resultado e a mesma `revision`.
+  - Mês corrente (ainda aberto) nunca é emitido por métrica `month` com `dimensions` ou com `minGroupSize` maior que 1: nem entra na consulta, o ponto sai `value: null` com `completeness: "partial"` e a nota `<metrica>: current month withheld until it closes`. Só métrica sem dimensões e com `minGroupSize: 1` mostra o mês corrente, como `partial`.
+  - Métrica `day`: `to` é limitado a ontem (o dia corrente nunca sai); cada dia é um grupo próprio sujeito ao `minGroupSize`. Pedido sem nenhum dia fechado não consulta nada e gera a nota `no closed day in the period`.
+  - Linhas devolvidas para um período fora das janelas consultadas são ignoradas e geram a nota `groups ignored because the date, the value or the count could not be read`, sem contagem.
+- Só `value` sai em cada ponto; a contagem de documentos do grupo fica interna (serve só para o `minGroupSize`).
+- Erro do banco nunca sai como texto bruto, porque a mensagem pode citar valores de documento (um `$toDouble` que falha, por exemplo). Notas do `source_snapshot`, problemas do `source_health` e `details["<org>.<metrica>.error"]` trazem só a classe: `conversion failed`, `timeout`, `not authorized`, `authentication failed`, `connection failed`, `aggregation failed (code N)` ou `aggregation failed`. Falha de conexão sai `connection failed (network error)`, `(timeout)` ou `(authentication failed)`. Só a recusa da allowlist, montada a partir da configuração e não de documentos, mantém o texto (`Collection "loja.pedidos" is not allowed by MONGO_<ORG>_ALLOW`).
+- Últimos 3 dias fechados e mês corrente (quando emitido) saem `partial`. Período sem dados sai `value: null` com `completeness: "unknown"`, nunca 0. Grupos além de `MONGO_MAX_DOCS` por métrica são truncados e avisados em `notes`; o período cortado no meio pelo truncamento é descartado inteiro (sai `null`), nunca emitido com total parcial.
+
 ## Alternativa: usar a partir do clone
 
 Para rodar sem o npm, por exemplo para testar uma mudança no código, clone o repositório e instale as dependências:

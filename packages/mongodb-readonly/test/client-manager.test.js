@@ -88,3 +88,10 @@ test("createClient builds the driver client with pool and timeout options and co
   await createClient({ url: "mongodb://x/y", tlsAllowInvalidCertificates: false }, FakeMongoClient);
   assert.equal("tlsAllowInvalidCertificates" in seen[2].options, false);
 });
+
+test("getOrganizations exposes metrics_active only when metrics are configured", () => {
+  const { manager } = makeManager([org("plain"), org("measured", undefined, { metrics: [{ name: "m" }] })]);
+  const [plain, measured] = manager.getOrganizations();
+  assert.deepEqual(plain, { key: "plain", label: "plain", default_database: "demo" });
+  assert.deepEqual(measured, { key: "measured", label: "measured", default_database: "demo", metrics_active: true });
+});

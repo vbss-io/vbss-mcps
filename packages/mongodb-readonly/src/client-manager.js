@@ -62,6 +62,7 @@ export class ClientManager {
       label: config.label,
       default_database: config.database,
       ...(config.allowlist && { allowlist_active: true }),
+      ...(config.metrics && { metrics_active: true }),
     }));
   }
 

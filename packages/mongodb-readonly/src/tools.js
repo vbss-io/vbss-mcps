@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { validateAggregationPipeline, parseJsonSafe } from "./query-validator.js";
+import { hasMetrics, registerSourceTools } from "./source-tools.js";
 
 function textResult(data) {
   return {
@@ -35,7 +36,7 @@ function filterCollections(clientManager, org, database, collections) {
   return collections.filter((col) => allowlist.isCollectionAllowed(name, col.name));
 }
 
-export function registerTools(server, clientManager, maxDocs) {
+export function registerTools(server, clientManager, maxDocs, sourceOptions = {}) {
   const orgKeySchema = z
     .string()
     .describe("Organization identifier (use list_organizations to see available ones)");
@@ -373,6 +374,10 @@ export function registerTools(server, clientManager, maxDocs) {
       }
     }
   );
+
+  if (hasMetrics(clientManager)) {
+    registerSourceTools(server, clientManager, { maxDocs, ...sourceOptions });
+  }
 }
 
 function collectFields(obj, prefix, fieldMap) {
