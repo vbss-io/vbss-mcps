@@ -60,6 +60,16 @@ export function addDays(day, amount) {
   return date.toISOString().slice(0, 10);
 }
 
+export function monthStart(day) {
+  return `${day.slice(0, 7)}-01`;
+}
+
+export function monthEnd(day) {
+  const year = Number(day.slice(0, 4));
+  const month = Number(day.slice(5, 7));
+  return new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+}
+
 function localDay(instantMs, timezone) {
   return todayIn(new Date(instantMs), timezone);
 }

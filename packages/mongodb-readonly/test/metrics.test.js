@@ -95,7 +95,7 @@ test("parseMetricsDefinition rejects duplicates and script operators", () => {
     /metrics\.0\.match: operator \$where is not allowed/
   );
   assert.throws(
-    () => parse([base({ valueExpr: { $sum: [{ $function: { body: "x", args: [], lang: "js" } }] } })]),
+    () => parse([base({ valueExpr: { $add: [{ $function: { body: "x", args: [], lang: "js" } }] } })]),
     /metrics\.0\.valueExpr: operator \$function is not allowed/
   );
   assert.throws(() => parse([base({ match: { $and: [{ a: { $accumulator: {} } }] } })]), /\$accumulator/);
@@ -422,9 +422,9 @@ test("valueExpr field paths go through the same denylist", () => {
     "$cpf",
     "$customer.email",
     "$userId",
-    { $strLenCP: "$senha" },
-    { $sum: [1, { $multiply: ["$qty", { $cond: [{ $gt: ["$token", 0] }, 1, 0] }] }] },
-    { $concat: ["$a", "$owner.address.city"] },
+    { $abs: "$senha" },
+    { $add: [1, { $multiply: ["$qty", { $cond: [{ $gt: ["$token", 0] }, 1, 0] }] }] },
+    { $add: ["$a", "$owner.address.city"] },
   ];
   for (const valueExpr of refused) {
     assert.throws(() => parse([base({ valueExpr })]), (error) => {
@@ -434,8 +434,8 @@ test("valueExpr field paths go through the same denylist", () => {
     });
   }
   assert.throws(() => parse([base({ valueExpr: "$password" })]), /field "password"/);
-  assert.throws(() => parse([base({ valueExpr: { $strLenCP: "$senha" } })]), /field "senha"/);
-  const accepted = ["$total", "$order.total", { $multiply: ["$qty", "$price"] }, { $sum: ["$a", 2, "text", "$$ROOT"] }];
+  assert.throws(() => parse([base({ valueExpr: { $abs: "$senha" } })]), /field "senha"/);
+  const accepted = ["$total", "$order.total", { $multiply: ["$qty", "$price"] }, { $add: ["$a", 2, "text"] }];
   for (const valueExpr of accepted) {
     assert.deepEqual(parse([base({ valueExpr })])[0].valueExpr, valueExpr);
   }
@@ -447,7 +447,7 @@ test("match field names and expression paths go through the same denylist", () =
     { "customer.email": { $exists: true } },
     { $and: [{ status: "paid" }, { password: { $ne: null } }] },
     { $or: [{ a: 1 }, { cpf: "1" }] },
-    { items: { $elemMatch: { token: "x" } } },
+    { items: { $not: { $eq: 1 } }, token: "x" },
     { $expr: { $eq: ["$senha", "x"] } },
     { $expr: { $cond: { if: { $gt: ["$user.age", 1] }, then: true, else: false } } },
     { _id: { $gt: 1 } },

@@ -5,10 +5,39 @@ import { validateAggregationPipeline } from "./query-validator.js";
 import { startOfDay, addDays } from "./period.js";
 
 const FIELD_PATH = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/;
-const FORBIDDEN_OPERATORS = new Set(["$where", "$function", "$accumulator"]);
 const VALUE_PATH = /^\$[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/;
 const PERIOD_FORMATS = { month: "%Y-%m", day: "%Y-%m-%d" };
 const RESERVED_DIMENSION = "project";
+const ALLOWED_OPERATORS = new Set([
+  "$add",
+  "$subtract",
+  "$multiply",
+  "$divide",
+  "$abs",
+  "$round",
+  "$cond",
+  "$ifNull",
+  "$eq",
+  "$ne",
+  "$gt",
+  "$gte",
+  "$lt",
+  "$lte",
+  "$and",
+  "$or",
+  "$not",
+  "$in",
+  "$nin",
+  "$exists",
+  "$type",
+  "$toDouble",
+  "$toInt",
+  "$toLong",
+  "$toDecimal",
+]);
+const COMPARISON_CONDITIONS = new Set(["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$exists", "$type"]);
+const COND_BRANCHES = new Set(["if", "then", "else"]);
+const DENIED_WORDS = new Set(["ip", "cep", "rg", "dob", "ssn", "pix"]);
 const DENIED_FRAGMENTS = [
   "email",
   "mail",
@@ -27,12 +56,15 @@ const DENIED_FRAGMENTS = [
   "document",
   "documento",
   "address",
+  "remoteaddr",
   "endereco",
   "name",
   "nome",
   "user",
+  "login",
   "birth",
   "nascimento",
+  "chavepix",
 ];
 
 const fieldPath = z.string().regex(FIELD_PATH, "must be a plain field path such as status or customer.plan");
@@ -85,7 +117,9 @@ function words(segment) {
 function sensitiveSegment(segment) {
   const normalized = segment.toLowerCase().replace(/[^a-z0-9]/g, "");
   if (normalized === "uid" || /ids?$/.test(normalized)) return "identifier field";
-  if (/ipv[46]/.test(normalized) || words(segment).includes("ip")) return "identifier or personal data field";
+  if (/ipv[46]/.test(normalized) || words(segment).some((word) => DENIED_WORDS.has(word))) {
+    return "identifier or personal data field";
+  }
   if (DENIED_FRAGMENTS.some((fragment) => normalized.includes(fragment))) return "identifier or personal data field";
   return null;
 }
@@ -110,58 +144,101 @@ export function overriddenDimensions(metric) {
   return metric.allowDimensions.filter((field) => dimensionProblem(field) !== null);
 }
 
-function collectValueFields(node, out) {
-  if (typeof node === "string") {
-    if (VALUE_PATH.test(node)) out.push(node.slice(1));
-    return;
-  }
-  if (Array.isArray(node)) {
-    node.forEach((item) => collectValueFields(item, out));
-    return;
-  }
-  if (typeof node === "object" && node !== null) {
-    Object.values(node).forEach((value) => collectValueFields(value, out));
-  }
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function collectMatchFields(node, inExpression, out) {
-  if (typeof node === "string") {
-    if (inExpression && VALUE_PATH.test(node)) out.push(node.slice(1));
-    return;
-  }
-  if (Array.isArray(node)) {
-    node.forEach((item) => collectMatchFields(item, inExpression, out));
-    return;
-  }
-  if (typeof node !== "object" || node === null) return;
-  for (const [key, value] of Object.entries(node)) {
-    if (!inExpression && !key.startsWith("$")) out.push(key);
-    collectMatchFields(value, inExpression || key === "$expr", out);
-  }
-}
-
-function referencedFields(metric, part) {
-  const out = [];
-  if (part === "valueExpr") collectValueFields(metric.valueExpr, out);
-  else collectMatchFields(metric.match, false, out);
-  return out;
-}
-
-function findForbiddenOperator(node) {
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      const found = findForbiddenOperator(item);
-      if (found) return found;
-    }
-    return null;
-  }
-  if (typeof node !== "object" || node === null) return null;
-  for (const [key, value] of Object.entries(node)) {
-    if (FORBIDDEN_OPERATORS.has(key)) return key;
-    const found = findForbiddenOperator(value);
-    if (found) return found;
+function firstProblem(items, check) {
+  for (const item of items) {
+    const problem = check(item);
+    if (problem) return problem;
   }
   return null;
+}
+
+function operatorProblem(key) {
+  return ALLOWED_OPERATORS.has(key) ? `operator ${key} is not allowed at this position` : `operator ${key} is not allowed`;
+}
+
+function variableProblem(text) {
+  return `variable ${text.split(".")[0]} is not allowed`;
+}
+
+function literalProblem(value) {
+  if (typeof value === "string") return value.startsWith("$$") ? variableProblem(value) : null;
+  if (value === null || typeof value === "number" || typeof value === "boolean") return null;
+  return "only string, number, boolean or null literals are allowed";
+}
+
+function valueProblem(value) {
+  return Array.isArray(value) ? firstProblem(value, literalProblem) : literalProblem(value);
+}
+
+function expressionProblem(node, fields) {
+  if (typeof node === "string") {
+    if (node.startsWith("$$")) return variableProblem(node);
+    if (!node.startsWith("$")) return null;
+    if (!VALUE_PATH.test(node)) return `"${node}" is not a plain "$field.path" reference`;
+    fields.push(node.slice(1));
+    return null;
+  }
+  if (Array.isArray(node)) return firstProblem(node, (item) => expressionProblem(item, fields));
+  if (!isPlainObject(node)) return literalProblem(node);
+  const keys = Object.keys(node);
+  const refused = keys.find((key) => key.startsWith("$") && !ALLOWED_OPERATORS.has(key));
+  if (refused) return operatorProblem(refused);
+  if (keys.length !== 1 || !keys[0].startsWith("$")) {
+    return "an expression object must have exactly one operator key";
+  }
+  const [operator] = keys;
+  const argument = node[operator];
+  if (operator === "$cond" && isPlainObject(argument)) {
+    const branches = Object.keys(argument);
+    const unknown = branches.find((branch) => !COND_BRANCHES.has(branch));
+    if (unknown) return `$cond only takes if, then and else, got "${unknown}"`;
+    return firstProblem(Object.values(argument), (item) => expressionProblem(item, fields));
+  }
+  return expressionProblem(argument, fields);
+}
+
+function conditionProblem(value) {
+  if (!isPlainObject(value)) return valueProblem(value);
+  const entries = Object.entries(value);
+  if (entries.length === 0) return "a condition object needs at least one operator";
+  return firstProblem(entries, ([key, argument]) => {
+    if (!key.startsWith("$")) return `"${key}" must be written as a dotted field path`;
+    if (COMPARISON_CONDITIONS.has(key)) return valueProblem(argument);
+    if (key === "$in" || key === "$nin") return Array.isArray(argument) ? valueProblem(argument) : `${key} takes an array`;
+    if (key === "$not") return isPlainObject(argument) ? conditionProblem(argument) : "$not takes an operator object";
+    return operatorProblem(key);
+  });
+}
+
+function queryProblem(node, fields) {
+  if (!isPlainObject(node)) return "each condition must be an object";
+  return firstProblem(Object.entries(node), ([key, value]) => {
+    if (key === "$and" || key === "$or") {
+      if (!Array.isArray(value)) return `${key} takes an array of conditions`;
+      return firstProblem(value, (item) => queryProblem(item, fields));
+    }
+    if (key === "$expr") return expressionProblem(value, fields);
+    if (key.startsWith("$")) return operatorProblem(key);
+    if (!FIELD_PATH.test(key)) return `"${key}" is not a plain field path`;
+    fields.push(key);
+    return conditionProblem(value);
+  });
+}
+
+function inspectPart(metric, part) {
+  const fields = [];
+  if (metric[part] === undefined) return { fields, problem: null };
+  const problem = part === "valueExpr" ? expressionProblem(metric[part], fields) : queryProblem(metric[part], fields);
+  return { fields, problem };
+}
+
+function sameShape(a, b) {
+  const dimensions = (metric) => JSON.stringify([...metric.dimensions].sort());
+  return dimensions(a) === dimensions(b) && a.minGroupSize === b.minGroupSize;
 }
 
 export function metricKey(metric) {
@@ -179,23 +256,19 @@ export function parseMetricsDefinition(raw, envName) {
   if (!result.success) {
     throw new Error(`Invalid metrics definition in ${envName}: ${formatIssues(result.error.issues)}`);
   }
+  const fail = (index, part, detail) => {
+    throw new Error(`Invalid metrics definition in ${envName}: metrics.${index}${part ? `.${part}` : ""}: ${detail}`);
+  };
   const seen = new Set();
+  const collections = new Map();
   result.data.metrics.forEach((metric, index) => {
     const key = metricKey(metric);
-    if (seen.has(key)) {
-      throw new Error(
-        `Invalid metrics definition in ${envName}: metrics.${index}: duplicate metric "${key}" (name + project must be unique)`
-      );
-    }
+    if (seen.has(key)) fail(index, "", `duplicate metric "${key}" (name + project must be unique)`);
     seen.add(key);
-    if (new Set(metric.dimensions).size !== metric.dimensions.length) {
-      throw new Error(`Invalid metrics definition in ${envName}: metrics.${index}.dimensions: duplicate dimension`);
-    }
+    if (new Set(metric.dimensions).size !== metric.dimensions.length) fail(index, "dimensions", "duplicate dimension");
     for (const field of metric.allowDimensions) {
       if (!metric.dimensions.includes(field)) {
-        throw new Error(
-          `Invalid metrics definition in ${envName}: metrics.${index}.allowDimensions: field "${field}" is not a dimension of metric "${metric.name}"`
-        );
+        fail(index, "allowDimensions", `field "${field}" is not a dimension of metric "${metric.name}"`);
       }
     }
     for (const field of metric.dimensions) {
@@ -205,24 +278,30 @@ export function parseMetricsDefinition(raw, envName) {
       const detail = problem.reserved
         ? `field "${field}" in metric "${metric.name}": ${problem.reason}`
         : `field "${field}" is not allowed as a dimension in metric "${metric.name}": ${problem.reason}`;
-      throw new Error(`Invalid metrics definition in ${envName}: metrics.${index}.dimensions: ${detail}`);
+      fail(index, "dimensions", detail);
+    }
+    const dateReason = fieldProblem(metric.dateField);
+    if (dateReason) {
+      fail(index, "dateField", `field "${metric.dateField}" is not allowed in metric "${metric.name}": ${dateReason}`);
     }
     for (const part of ["valueExpr", "match"]) {
-      for (const field of referencedFields(metric, part)) {
+      const { fields, problem } = inspectPart(metric, part);
+      if (problem) fail(index, part, `${problem} in metric "${metric.name}"`);
+      for (const field of fields) {
         const reason = fieldProblem(field);
-        if (reason) {
-          throw new Error(
-            `Invalid metrics definition in ${envName}: metrics.${index}.${part}: field "${field}" is not allowed in metric "${metric.name}": ${reason}`
-          );
-        }
-      }
-      const forbidden = findForbiddenOperator(metric[part]);
-      if (forbidden) {
-        throw new Error(
-          `Invalid metrics definition in ${envName}: metrics.${index}.${part}: operator ${forbidden} is not allowed`
-        );
+        if (reason) fail(index, part, `field "${field}" is not allowed in metric "${metric.name}": ${reason}`);
       }
     }
+    const collection = `${metric.database}.${metric.collection}`;
+    const owner = collections.get(collection);
+    if (owner && !sameShape(owner, metric)) {
+      fail(
+        index,
+        "collection",
+        `collection "${collection}" is already used by metric "${metricKey(owner)}"; metrics on the same collection need identical dimensions and minGroupSize`
+      );
+    }
+    if (!owner) collections.set(collection, metric);
   });
   return result.data.metrics;
 }

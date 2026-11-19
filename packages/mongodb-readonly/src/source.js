@@ -7,7 +7,7 @@ import {
   metricKey,
   overriddenDimensions,
 } from "./metrics.js";
-import { addDays, buildWindows, isPartial, parseRange, todayIn } from "./period.js";
+import { addDays, buildWindows, isPartial, monthEnd, monthStart, parseRange, todayIn } from "./period.js";
 
 export const CONTRACT_VERSION = 1;
 
@@ -16,6 +16,8 @@ const HEALTH_MAX_TIME_MS = 15000;
 const HEALTH_WINDOW_DAYS = 90;
 const DIMENSION_TEXT_LIMIT = 64;
 const OTHER_GROUP = "(other)";
+const REAL_OTHER = "(other: value)";
+const WITHHELD_NOTE = "current month withheld until it closes";
 const AUTH_FAILURE_PATTERN = /authentication failed|AuthenticationFailed/i;
 
 function messageOf(error) {
@@ -49,11 +51,12 @@ function toNumber(value) {
   return Number.isFinite(number) ? number : null;
 }
 
-async function latestDataAt(clientManager, orgKey, config, metric, window, timezone) {
+async function latestMonth(clientManager, orgKey, config, metric, window, timezone) {
   const pipeline = buildLatestPipeline(metric, window, timezone);
   guardMetric(config, metric, pipeline);
   const rows = await runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS);
-  return rows.length === 0 ? null : toIso(rows[0].value);
+  const iso = rows.length === 0 ? null : toIso(rows[0].value);
+  return iso === null ? null : todayIn(new Date(iso), timezone).slice(0, 7);
 }
 
 async function distinctCombinations(clientManager, orgKey, config, metric, window, timezone) {
@@ -73,7 +76,7 @@ async function checkMetric(clientManager, orgKey, config, metric, window, timezo
   const problems = [];
   let latest = null;
   try {
-    latest = await latestDataAt(clientManager, orgKey, config, metric, window, timezone);
+    latest = await latestMonth(clientManager, orgKey, config, metric, window, timezone);
     if (metric.dimensions.length > 0) {
       const distinct = await distinctCombinations(clientManager, orgKey, config, metric, window, timezone);
       facts[`${prefix}.dimensionsOk`] = distinct <= metric.maxDistinct;
@@ -110,7 +113,7 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
     details[`${key}.allowlistActive`] = Boolean(config.allowlist);
     for (const metric of config.metrics) {
       const overridden = overriddenDimensions(metric);
-      if (overridden.length > 0) details[`${key}.${metricKey(metric)}.overriddenDimensions`] = overridden;
+      if (overridden.length > 0) details[`${key}.${metricKey(metric)}.overriddenDimensions`] = overridden.join(",");
     }
     if (!config.allowlist) problems.push(`${key}: no allowlist: metrics may read any database`);
     if (!status.connected) {
@@ -131,6 +134,7 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
     }
   }
   details.organizationCount = orgs.length;
+  const latestDay = latest === null ? null : `${latest}-01`;
   let state = "valid";
   if (authFailed) state = "expired";
   else if (!allConnected) state = "unknown";
@@ -139,15 +143,16 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
     ok: problems.length === 0,
     checkedAt: now.toISOString(),
     credential: { state, expiresAt: null },
-    coverage: { from: null, to: latest },
-    latestDataAt: latest,
+    coverage: { from: null, to: latestDay },
+    latestDataAt: latestDay,
     details,
     problems,
   };
 }
 
-function pointsFor(windows, values, today) {
+function pointsFor(windows, values, today, withheld) {
   return windows.map((window) => {
+    if (window.key === withheld) return { from: window.from, to: window.to, value: null, completeness: "partial" };
     const value = values.get(window.key);
     if (value === undefined || value === null) {
       return { from: window.from, to: window.to, value: null, completeness: "unknown" };
@@ -178,8 +183,9 @@ function dimensionText(raw) {
 
 function scalarDimension(raw) {
   if (raw === undefined || raw === null) return "unknown";
-  if (typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean") return dimensionText(raw);
-  return null;
+  if (typeof raw !== "string" && typeof raw !== "number" && typeof raw !== "boolean") return null;
+  const text = dimensionText(raw);
+  return text === OTHER_GROUP ? REAL_OTHER : text;
 }
 
 function tooGranular(metric, rows) {
@@ -192,7 +198,11 @@ function readRows(metric, documents, windows, maxRows, notes) {
   const known = new Set(windows.map((window) => window.key));
   let docs = documents;
   if (docs.length > maxRows) {
+    const boundary = docs[maxRows]._id?.period;
     docs = docs.slice(0, maxRows);
+    if (docs.length > 0 && docs[docs.length - 1]._id?.period === boundary) {
+      docs = docs.filter((doc) => doc._id?.period !== boundary);
+    }
     notes.push(`${label}: more than ${maxRows} groups returned, the result was truncated and totals may be incomplete`);
   }
   const rows = [];
@@ -239,11 +249,11 @@ function mergeRows(rows) {
   return [...groups.values()];
 }
 
-function seriesFor(metric, rows, windows, today, notes) {
+function seriesFor(metric, rows, view, notes) {
   const label = metricKey(metric);
   if (rows.length === 0) {
     notes.push(`${label}: no data returned for the period`);
-    return { series: [failedSeries(metric, windows, today)], emitted: [], suppressed: 0 };
+    return { series: [failedSeries(metric, view)], emitted: [], suppressed: 0 };
   }
   const minSize = metric.minGroupSize;
   const kept = new Map();
@@ -279,7 +289,7 @@ function seriesFor(metric, rows, windows, today, notes) {
     );
   }
   if (groups.length === 0 && metric.dimensions.length === 0) groups.push({ tuple: [], values: new Map() });
-  if (groups.length === 0) return { series: [failedSeries(metric, windows, today)], emitted: [], suppressed };
+  if (groups.length === 0) return { series: [failedSeries(metric, view)], emitted: [], suppressed };
   const emitted = [];
   const series = groups.map((group) => {
     for (const [period, value] of group.values) emitted.push({ tuple: group.tuple, period, value });
@@ -287,19 +297,36 @@ function seriesFor(metric, rows, windows, today, notes) {
       metric: metric.name,
       unit: metric.unit,
       dimensions: dimensionsOf(metric, group.tuple),
-      points: pointsFor(windows, group.values, today),
+      points: pointsFor(view.windows, group.values, view.today, view.withheld),
     };
   });
   return { series, emitted, suppressed };
 }
 
-function failedSeries(metric, windows, today) {
+function failedSeries(metric, view) {
   return {
     metric: metric.name,
     unit: metric.unit,
     dimensions: dimensionsOf(metric, metric.dimensions.map(() => "*")),
-    points: pointsFor(windows, new Map(), today),
+    points: pointsFor(view.windows, new Map(), view.today, view.withheld),
   };
+}
+
+function withholdsCurrentMonth(metric) {
+  return metric.dimensions.length > 0 || metric.minGroupSize > 1;
+}
+
+function metricPlan(metric, range, today) {
+  if (metric.granularity === "day") {
+    const yesterday = addDays(today, -1);
+    const toDay = range.toDay < yesterday ? range.toDay : yesterday;
+    return { fromDay: range.fromDay, toDay, queryTo: toDay, withheld: null };
+  }
+  const fromDay = monthStart(range.fromDay);
+  const toDay = monthEnd(range.toDay);
+  const current = monthStart(today);
+  if (!withholdsCurrentMonth(metric) || toDay < current) return { fromDay, toDay, queryTo: toDay, withheld: null };
+  return { fromDay, toDay, queryTo: addDays(current, -1), withheld: current.slice(0, 7) };
 }
 
 function compareSeries(a, b) {
@@ -322,24 +349,40 @@ export async function collectSourceSnapshot(
   const failed = [];
   const granular = [];
   const suppressedCounts = [];
+  let periodFrom = range.fromDay;
+  let periodTo = range.toDay;
+  let planned = false;
   for (const { key, config } of metricOrgs(clientManager)) {
     for (const metric of config.metrics) {
       const label = `${key}/${metricKey(metric)}`;
-      const windows = buildWindows(range.fromDay, range.toDay, metric.granularity);
+      const plan = metricPlan(metric, range, today);
+      if (!planned || plan.fromDay < periodFrom) periodFrom = plan.fromDay;
+      if (!planned || plan.toDay > periodTo) periodTo = plan.toDay;
+      planned = true;
+      const windows = plan.toDay < plan.fromDay ? [] : buildWindows(plan.fromDay, plan.toDay, metric.granularity);
+      const view = { windows, today, withheld: plan.withheld };
+      const queried = windows.filter((window) => window.to <= plan.queryTo);
+      if (windows.some((window) => window.key === plan.withheld)) notes.push(`${metricKey(metric)}: ${WITHHELD_NOTE}`);
+      if (queried.length === 0) {
+        if (windows.length === 0) notes.push(`${metricKey(metric)}: no closed day in the period`);
+        series.push(failedSeries(metric, view));
+        continue;
+      }
       try {
-        const pipeline = buildMetricPipeline(metric, range, timezone, maxRows);
+        const queryRange = { fromDay: plan.fromDay, toDay: queried[queried.length - 1].to };
+        const pipeline = buildMetricPipeline(metric, queryRange, timezone, maxRows);
         guardMetric(config, metric, pipeline);
         const documents = await runAggregate(clientManager, key, metric, pipeline);
-        const rows = readRows(metric, documents, windows, maxRows, notes);
+        const rows = readRows(metric, documents, queried, maxRows, notes);
         if (tooGranular(metric, rows)) {
           notes.push(
             `${label}: ${granularNote(metric)} in the window, maxDistinct is ${metric.maxDistinct}); no dimension values emitted`
           );
           granular.push(label);
-          series.push(failedSeries(metric, windows, today));
+          series.push(failedSeries(metric, view));
           continue;
         }
-        const built = seriesFor(metric, rows, windows, today, notes);
+        const built = seriesFor(metric, rows, view, notes);
         series.push(...built.series);
         if (built.suppressed > 0) suppressedCounts.push([label, built.suppressed]);
         for (const row of built.emitted) {
@@ -348,10 +391,11 @@ export async function collectSourceSnapshot(
       } catch (error) {
         notes.push(`${label}: ${messageOf(error)}`);
         failed.push(label);
-        series.push(failedSeries(metric, windows, today));
+        series.push(failedSeries(metric, view));
       }
     }
   }
+  const period = { from: periodFrom, to: periodTo < periodFrom ? periodFrom : periodTo };
   series.sort(compareSeries);
   evidence.sort((a, b) => {
     const keyA = JSON.stringify(a);
@@ -362,7 +406,7 @@ export async function collectSourceSnapshot(
   const revision = createHash("sha256")
     .update(
       JSON.stringify({
-        period: { from: range.fromDay, to: range.toDay },
+        period,
         rows: evidence,
         failed: failed.sort(),
         granular: granular.sort(),
@@ -373,7 +417,7 @@ export async function collectSourceSnapshot(
   return {
     contractVersion: CONTRACT_VERSION,
     revision,
-    period: { from: range.fromDay, to: range.toDay },
+    period,
     generatedAt: now.toISOString(),
     series,
     rawRef: null,
