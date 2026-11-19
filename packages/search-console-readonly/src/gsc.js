@@ -1,3 +1,4 @@
+import { normalizeSiteUrl } from "./config.js";
 import { addDays, formatDay, parseRange } from "./dates.js";
 
 export const ALLOWED_DIMENSIONS = ["query", "page", "date", "country", "device"];
@@ -20,8 +21,9 @@ export function describeSites(config) {
 
 export function resolveSite(config, reference) {
   const text = String(reference ?? "").trim();
+  const normalized = normalizeSiteUrl(text);
   const found = config.sites.find(
-    (site) => site.siteUrl === text || site.project.toLowerCase() === text.toLowerCase()
+    (site) => site.siteUrl === normalized || site.project.toLowerCase() === text.toLowerCase()
   );
   if (!found) {
     throw new Error(`Site "${reference}" is not allowed. Allowed sites: ${describeSites(config)}`);
@@ -80,7 +82,8 @@ export async function fetchSearchRows(client, siteUrl, { from, to, dimensions, l
       startRow,
     });
     pages += 1;
-    const batch = data.rows ?? [];
+    const received = data.rows ?? [];
+    const batch = received.slice(0, pageSize);
     for (const row of batch) {
       rows.push({
         keys: dimensions.map((_, index) => row.keys?.[index] ?? ""),
@@ -91,7 +94,7 @@ export async function fetchSearchRows(client, siteUrl, { from, to, dimensions, l
       });
     }
     startRow += batch.length;
-    lastPageFull = batch.length >= pageSize;
+    lastPageFull = received.length >= pageSize;
     if (!lastPageFull) break;
   }
   const truncated = lastPageFull;

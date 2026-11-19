@@ -5,6 +5,30 @@ export function formatDay(date) {
   return date.toISOString().slice(0, 10);
 }
 
+export function validateTimeZone(value) {
+  const text = String(value ?? "").trim();
+  if (!text) return "UTC";
+  const invalid = () => new Error(`GA4_TIMEZONE "${text}" is not a valid IANA time zone (e.g. America/Sao_Paulo)`);
+  if (/^[+-]/.test(text)) throw invalid();
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: text });
+  } catch {
+    throw invalid();
+  }
+  return text;
+}
+
+export function todayIn(now, timeZone) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(now);
+  const pick = (type) => parts.find((part) => part.type === type).value;
+  return `${pick("year")}-${pick("month")}-${pick("day")}`;
+}
+
 export function addDays(date, days) {
   return new Date(date.getTime() + days * DAY_MS);
 }

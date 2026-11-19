@@ -45,6 +45,7 @@ export function createEnv({
   token,
   properties = DEFAULT_PROPERTIES,
   snapshotChannels = false,
+  timezone = "UTC",
   start = "2026-11-18T12:00:00Z",
   scope = SCOPE,
   extraConfig = {},
@@ -85,6 +86,7 @@ export function createEnv({
     credentialsPath: "/fake/service-account.json",
     properties,
     snapshotChannels,
+    timezone,
     ...extraConfig,
   };
   return { clock, now, tokenCalls, apiCalls, sleeps, fetchImpl, auth, client, config, ctx: { config, auth, client, now } };

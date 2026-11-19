@@ -235,6 +235,28 @@ test("source_health flags a forbidden site with the grant hint and keeps checkin
   assert.match(health.problems[0], /acme-site \(https:\/\/www\.acme\.test\/\): site lookup failed \(403\), add the service account reader@acme-demo\.iam\.gserviceaccount\.com as a user/);
 });
 
+test("source_health on a 404 hints at the exact property URL and the service account access", async () => {
+  const env = createEnv({
+    sites: [{ siteUrl: ACME, project: "acme-site" }],
+    api: async () => jsonResponse(404, { error: { status: "NOT_FOUND", message: "Site not found" } }),
+  });
+  const health = await collectSourceHealth(env.ctx);
+  assert.equal(health.ok, false);
+  assert.equal(health.details["acme-site.errorStatus"], 404);
+  assert.match(health.problems[0], /site lookup failed \(404\), the site URL must match the Search Console property exactly \(URL-prefix ends with \/\)/);
+  assert.match(health.problems[0], /and add the service account reader@acme-demo\.iam\.gserviceaccount\.com as a user of the property/);
+});
+
+test("source_health does not add a hint for other statuses", async () => {
+  const env = createEnv({
+    sites: [{ siteUrl: ACME, project: "acme-site" }],
+    api: async () => jsonResponse(500, { error: { message: "boom" } }),
+  });
+  const health = await collectSourceHealth(env.ctx);
+  assert.ok(!health.problems[0].includes("add the service account"));
+  assert.ok(!health.problems[0].includes("must match"));
+});
+
 test("source_health flags an unverified user and a failing query separately", async () => {
   const unverified = createEnv({
     sites: [{ siteUrl: ACME, project: "acme-site" }],

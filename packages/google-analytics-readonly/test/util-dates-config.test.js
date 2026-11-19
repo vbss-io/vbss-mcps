@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { addDays, formatDay, isPartialWindow, monthWindows, parseDay, parseRange } from "../src/dates.js";
+import { addDays, formatDay, isPartialWindow, monthWindows, parseDay, parseRange, todayIn, validateTimeZone } from "../src/dates.js";
 import { loadConfig, SCOPE } from "../src/config.js";
 import { compareStrings, errorResult, messageOf, redactSecrets, sha256, textResult, truncatedResult } from "../src/util.js";
 
@@ -109,4 +109,28 @@ test("loadConfig rejects missing or malformed settings", () => {
   assert.throws(() => loadConfig({ ...base, GA4_PROPERTIES: "1:" }), /invalid project name/);
   assert.throws(() => loadConfig({ ...base, GA4_PROPERTIES: "1:a,1:b" }), /property 1 more than once/);
   assert.throws(() => loadConfig({ ...base, GA4_PROPERTIES: "1:a,2:A" }), /project "A" more than once/);
+});
+
+test("todayIn computes the calendar day of an instant in a time zone", () => {
+  const instant = new Date("2026-11-18T01:30:00Z");
+  assert.equal(todayIn(instant, "UTC"), "2026-11-18");
+  assert.equal(todayIn(instant, "America/Sao_Paulo"), "2026-11-17");
+  assert.equal(todayIn(new Date("2026-11-18T23:30:00Z"), "Pacific/Auckland"), "2026-11-19");
+  assert.equal(todayIn(new Date("2026-12-31T23:30:00Z"), "Asia/Tokyo"), "2027-01-01");
+});
+
+test("validateTimeZone defaults to UTC and rejects anything that is not an IANA zone", () => {
+  assert.equal(validateTimeZone(undefined), "UTC");
+  assert.equal(validateTimeZone("  "), "UTC");
+  assert.equal(validateTimeZone(" America/Sao_Paulo "), "America/Sao_Paulo");
+  assert.throws(() => validateTimeZone("Mars/Olympus"), /GA4_TIMEZONE "Mars\/Olympus" is not a valid IANA time zone/);
+  assert.throws(() => validateTimeZone("+03:00"), /not a valid IANA time zone/);
+  assert.throws(() => validateTimeZone("-0300"), /not a valid IANA time zone/);
+});
+
+test("loadConfig reads GA4_TIMEZONE with UTC as the default and rejects invalid zones", () => {
+  const base = { GOOGLE_APPLICATION_CREDENTIALS: "/k", GA4_PROPERTIES: "1:a" };
+  assert.equal(loadConfig(base).timezone, "UTC");
+  assert.equal(loadConfig({ ...base, GA4_TIMEZONE: "America/Sao_Paulo" }).timezone, "America/Sao_Paulo");
+  assert.throws(() => loadConfig({ ...base, GA4_TIMEZONE: "Nowhere/City" }), /GA4_TIMEZONE/);
 });

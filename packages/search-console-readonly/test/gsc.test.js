@@ -167,3 +167,42 @@ test("fetchSearchRows handles an empty answer and missing or invalid values", as
   const result = await fetchSearchRows(odd.client, "https://www.acme.test/", { from: "2026-10-01", to: "2026-10-31", dimensions: ["query"], limit: 10 });
   assert.deepEqual(result.rows, [{ keys: [""], clicks: null, impressions: null, ctr: null, position: null }]);
 });
+
+test("resolveSite matches a URL-prefix reference given without the trailing slash", () => {
+  const { config } = createEnv();
+  assert.equal(resolveSite(config, "https://www.acme.test").project, "acme-site");
+  assert.equal(resolveSite(config, "sc-domain:globex.test").project, "globex-app");
+  assert.throws(() => resolveSite(config, "https://www.acme.test/other"), /not allowed/);
+});
+
+test("searchAnalytics resolves a slashless site and queries the normalised property", async () => {
+  const env = createEnv({ api: async () => searchRows([[["q"], 1, 2, 0.5, 1]]) });
+  const result = await searchAnalytics(env.ctx, { site: "https://www.acme.test", from: "2026-10-01", to: "2026-10-31", dimensions: ["query"] });
+  assert.equal(result.site.siteUrl, "https://www.acme.test/");
+  assert.equal(env.apiCalls[0].url, ACME_QUERY_URL);
+});
+
+test("fetchSearchRows trims an oversized batch to the requested limit", async () => {
+  const env = createEnv({
+    api: async () => searchRows(Array.from({ length: 8 }, (_, index) => [[`q${index}`], 1, 2, 0.5, 1])),
+  });
+  const result = await fetchSearchRows(env.client, "https://www.acme.test/", {
+    from: "2026-10-01",
+    to: "2026-10-31",
+    dimensions: ["query"],
+    limit: 5,
+  });
+  assert.equal(result.rows.length, 5);
+  assert.deepEqual(result.rows.map((row) => row.keys[0]), ["q0", "q1", "q2", "q3", "q4"]);
+  assert.equal(result.truncated, true);
+  assert.equal(env.apiCalls.length, 1);
+});
+
+test("searchAnalytics never returns more rows than rowLimit", async () => {
+  const env = createEnv({
+    api: async () => searchRows(Array.from({ length: 6 }, (_, index) => [[`q${index}`], 1, 2, 0.5, 1])),
+  });
+  const result = await searchAnalytics(env.ctx, { site: "acme-site", from: "2026-10-01", to: "2026-10-31", dimensions: ["query"], rowLimit: 2 });
+  assert.equal(result.returnedRows, 2);
+  assert.equal(result.rows.length, 2);
+});

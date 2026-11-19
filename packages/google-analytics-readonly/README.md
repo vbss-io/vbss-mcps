@@ -21,6 +21,7 @@ Requer Node.js 22 ou superior. Adicione no `.mcp.json` do projeto (ou no `~/.cla
       "env": {
         "GOOGLE_APPLICATION_CREDENTIALS": "/caminho/seguro/ga-reader.json",
         "GA4_PROPERTIES": "123456789:acme-site,987654321:globex-app",
+        "GA4_TIMEZONE": "America/Sao_Paulo",
         "GA4_SNAPSHOT_CHANNELS": "false"
       }
     }
@@ -34,6 +35,7 @@ No Windows, use `"command": "cmd"` e `"args": ["/c", "npx", "-y", "@vbss-ai/mcp-
 
 - `GOOGLE_APPLICATION_CREDENTIALS` (obrigatória): caminho do JSON da service account. O arquivo é lido uma vez na partida; o servidor não inicia se ele não existir ou não for uma chave de service account.
 - `GA4_PROPERTIES` (obrigatória): lista separada por vírgula de `propertyId:project`. O `propertyId` é o número da propriedade (Admin > Detalhes da propriedade). O `project` é o nome lógico que aparece na dimensão `project` do snapshot; não pode repetir.
+- `GA4_TIMEZONE` (opcional, padrão `UTC`): fuso IANA da propriedade (Admin > Detalhes da propriedade > Fuso horário, ex.: `America/Sao_Paulo`). O GA4 reporta no fuso da propriedade, então o servidor usa esse fuso para calcular "hoje" e decidir quais meses ainda estão parciais; um valor inválido (ou um offset como `+03:00`) impede a partida. Sem ele, um mês pode sair `complete` ou `partial` no dia errado para propriedades fora de UTC.
 - `GA4_SNAPSHOT_CHANNELS` (opcional, padrão `false`): com `true`, o `source_snapshot` acrescenta séries por `sessionDefaultChannelGroup`.
 
 Propriedades fora de `GA4_PROPERTIES` são recusadas em todas as tools.
@@ -52,7 +54,7 @@ O escopo pedido no token é somente `https://www.googleapis.com/auth/analytics.r
 
 - `run_report`: `property` (id ou `project`), `from`, `to` (ISO), `metrics` (1 a 10), `dimensions` (até 4, opcional) e `limit` (padrão 1000, máximo 10000). Devolve as linhas como objetos nomeados, `totalRows`, `truncated` e `notes` (amostragem, linha `(other)`).
 - `source_health`: documento de saúde do contrato v1. Troca o token, roda um `runReport` mínimo por propriedade e informa o último dia com dados em `latestDataAt`. `credential.state` fica `expired` quando o Google responde `invalid_grant` (chave removida ou desativada) e `unknown` nas outras falhas de token.
-- `source_snapshot`: snapshot do contrato v1 para `{ from, to }`: por propriedade e mês, `activeUsers`, `sessions`, `newUsers` e `keyEvents`, com a dimensão `project` (e `channel` quando `GA4_SNAPSHOT_CHANNELS=true`). Mês `partial` quando não cobre o mês de calendário inteiro ou termina no último dia (o GA4 atrasa até 24 a 48 horas); mês sem linhas vem `null` com `unknown`, nunca 0. No máximo 36 meses por chamada.
+- `source_snapshot`: snapshot do contrato v1 para `{ from, to }`: por propriedade e mês, `activeUsers`, `sessions`, `newUsers` e `keyEvents`, com a dimensão `project` (e `channel` quando `GA4_SNAPSHOT_CHANNELS=true`). Mês `partial` quando não cobre o mês de calendário inteiro ou termina nos últimos 2 dias, contados a partir de "hoje" no `GA4_TIMEZONE` (o GA4 atrasa até 24 a 48 horas); mês sem linhas vem `null` com `unknown`, nunca 0. No máximo 36 meses por chamada.
 
 Métricas permitidas: `activeUsers`, `newUsers`, `sessions`, `engagedSessions`, `screenPageViews`, `keyEvents`, `conversions`, `totalRevenue`, `purchaseRevenue`, `transactions`.
 

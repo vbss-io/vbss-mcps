@@ -32,7 +32,7 @@ No Windows, use `"command": "cmd"` e `"args": ["/c", "npx", "-y", "@vbss-ai/mcp-
 ## Configuração
 
 - `GOOGLE_APPLICATION_CREDENTIALS` (obrigatória): caminho do JSON da service account. O arquivo é lido uma vez na partida; o servidor não inicia se ele não existir ou não for uma chave de service account.
-- `GSC_SITES` (obrigatória): lista separada por vírgula de `siteUrl|project`. O `siteUrl` é exatamente o identificador da propriedade no Search Console: `https://www.acme.test/` (prefixo de URL, com a barra final) ou `sc-domain:acme.test` (propriedade de domínio). O `project` é o nome lógico que aparece na dimensão `project` do snapshot; não pode repetir.
+- `GSC_SITES` (obrigatória): lista separada por vírgula de `siteUrl|project`. O `siteUrl` é exatamente o identificador da propriedade no Search Console: `https://www.acme.test/` (prefixo de URL, que sempre termina com `/`; sem a barra final o servidor acrescenta, tanto no `GSC_SITES` quanto no `site` das tools) ou `sc-domain:acme.test` (propriedade de domínio). O `project` é o nome lógico que aparece na dimensão `project` do snapshot; não pode repetir.
 
 Sites fora de `GSC_SITES` são recusados em todas as tools.
 
@@ -44,7 +44,7 @@ Sites fora de `GSC_SITES` são recusados em todas as tools.
 4. No Search Console, abra a propriedade > Configurações > Usuários e permissões > Adicionar usuário, informe o e-mail da service account (`...@...iam.gserviceaccount.com`) e escolha a permissão **Restrita** (somente leitura). Não use Completa nem Proprietário.
 5. Repita o passo 4 para cada propriedade listada em `GSC_SITES`.
 
-O escopo pedido no token é somente `https://www.googleapis.com/auth/webmasters.readonly`. Depois de configurar, a tool `source_health` mostra o e-mail da service account, o nível de permissão por site (`siteRestrictedUser` é o esperado) e se uma consulta mínima funcionou; erro 403 ou 404 indica que a service account ainda não foi adicionada àquela propriedade.
+O escopo pedido no token é somente `https://www.googleapis.com/auth/webmasters.readonly`. Depois de configurar, a tool `source_health` mostra o e-mail da service account, o nível de permissão por site (`siteRestrictedUser` é o esperado) e se uma consulta mínima funcionou; erro 403 indica que a service account ainda não foi adicionada àquela propriedade; erro 404 indica isso ou que o `siteUrl` não bate exatamente com a propriedade (prefixo de URL termina com `/`).
 
 ## Tools
 

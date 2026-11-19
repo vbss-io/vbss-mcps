@@ -1,9 +1,9 @@
-import { addDays, formatDay, isPartialWindow, monthWindows, parseRange } from "./dates.js";
+import { addDays, formatDay, isPartialWindow, monthWindows, parseRange, todayIn } from "./dates.js";
 import { fetchReportRows } from "./ga4.js";
 import { compareStrings, messageOf, sha256 } from "./util.js";
 
 export const CONTRACT_VERSION = 1;
-export const LAG_DAYS = 1;
+export const LAG_DAYS = 2;
 export const MAX_SNAPSHOT_MONTHS = 36;
 export const HEALTH_WINDOW_DAYS = 7;
 
@@ -61,7 +61,7 @@ async function checkProperty(ctx, property, today) {
 
 export async function collectSourceHealth(ctx) {
   const now = ctx.now();
-  const today = new Date(`${formatDay(now)}T00:00:00Z`);
+  const today = new Date(`${todayIn(now, ctx.config.timezone)}T00:00:00Z`);
   const details = { serviceAccount: ctx.auth.email, propertyCount: ctx.config.properties.length };
   const problems = [];
   let credentialState = "valid";
@@ -149,7 +149,7 @@ export async function collectSourceSnapshot(ctx, { from, to }) {
   if (windows.length > MAX_SNAPSHOT_MONTHS) {
     throw new Error(`Snapshot period spans ${windows.length} months, the maximum is ${MAX_SNAPSHOT_MONTHS}`);
   }
-  const today = formatDay(now);
+  const today = todayIn(now, ctx.config.timezone);
   const fromDay = formatDay(fromDate);
   const toDay = formatDay(toDate);
   const metrics = SNAPSHOT_METRICS.map((metric) => metric.name);

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { addDays, formatDay, isPartialWindow, monthWindows, parseDay, parseRange } from "../src/dates.js";
-import { loadConfig, SCOPE } from "../src/config.js";
+import { loadConfig, normalizeSiteUrl, SCOPE } from "../src/config.js";
 import { compareStrings, errorResult, messageOf, redactSecrets, sha256, textResult, truncatedResult } from "../src/util.js";
 
 test("parseDay accepts dates and ISO datetimes and rejects invalid ones", () => {
@@ -106,4 +106,26 @@ test("loadConfig rejects missing or malformed settings", () => {
   assert.throws(() => loadConfig({ ...base, GSC_SITES: "https://a.test/|" }), /invalid project name/);
   assert.throws(() => loadConfig({ ...base, GSC_SITES: "https://a.test/|a,https://a.test/|b" }), /site https:\/\/a\.test\/ more than once/);
   assert.throws(() => loadConfig({ ...base, GSC_SITES: "https://a.test/|a,https://b.test/|A" }), /project "A" more than once/);
+});
+
+test("loadConfig normalises URL-prefix sites to end with a slash and keeps domain properties", () => {
+  const config = loadConfig({
+    GOOGLE_APPLICATION_CREDENTIALS: "/k",
+    GSC_SITES: "https://acme.test|a, https://www.globex.test/blog|b, http://initech.test/|c, sc-domain:umbrella.test|d",
+  });
+  assert.deepEqual(
+    config.sites.map((site) => site.siteUrl),
+    ["https://acme.test/", "https://www.globex.test/blog/", "http://initech.test/", "sc-domain:umbrella.test"]
+  );
+  assert.throws(
+    () => loadConfig({ GOOGLE_APPLICATION_CREDENTIALS: "/k", GSC_SITES: "https://a.test|a,https://a.test/|b" }),
+    /site https:\/\/a\.test\/ more than once/
+  );
+});
+
+test("normalizeSiteUrl appends the slash only to URL prefixes", () => {
+  assert.equal(normalizeSiteUrl("https://acme.test"), "https://acme.test/");
+  assert.equal(normalizeSiteUrl(" https://acme.test/ "), "https://acme.test/");
+  assert.equal(normalizeSiteUrl("sc-domain:acme.test"), "sc-domain:acme.test");
+  assert.equal(normalizeSiteUrl(undefined), "/");
 });

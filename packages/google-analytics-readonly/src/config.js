@@ -1,3 +1,5 @@
+import { validateTimeZone } from "./dates.js";
+
 export const SCOPE = "https://www.googleapis.com/auth/analytics.readonly";
 
 const PROPERTY_ID = /^\d{1,20}$/;
@@ -48,6 +50,7 @@ export function loadConfig(env = process.env) {
   return {
     credentialsPath,
     properties: parseProperties(env.GA4_PROPERTIES),
+    timezone: validateTimeZone(env.GA4_TIMEZONE),
     snapshotChannels: (env.GA4_SNAPSHOT_CHANNELS ?? "").trim().toLowerCase() === "true",
   };
 }

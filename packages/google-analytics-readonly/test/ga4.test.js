@@ -209,3 +209,32 @@ test("fetchReportRows fills blanks when the API omits values", async () => {
   });
   assert.deepEqual(result.rows, [{ dimensions: [""], metrics: [null] }]);
 });
+
+test("fetchReportRows trims an oversized batch to the requested limit and flags truncation", async () => {
+  const env = createEnv({
+    api: async () => reportRows(Array.from({ length: 8 }, (_, index) => [[`p${index}`], [index]]), { rowCount: 8 }),
+  });
+  const result = await fetchReportRows(env.client, "111111111", {
+    from: "2026-11-01",
+    to: "2026-11-02",
+    metrics: ["sessions"],
+    dimensions: ["pagePath"],
+    limit: 5,
+  });
+  assert.equal(env.apiCalls.length, 1);
+  assert.deepEqual(result.rows.map((row) => row.dimensions[0]), ["p0", "p1", "p2", "p3", "p4"]);
+  assert.equal(result.total, 8);
+  assert.equal(result.truncated, true);
+  assert.match(result.notes[0], /Results truncated at 5 of 8 rows/);
+});
+
+test("runReport never returns more rows than limit", async () => {
+  const env = createEnv({
+    api: async () => reportRows(Array.from({ length: 6 }, (_, index) => [[`p${index}`], [1]]), { rowCount: 6 }),
+  });
+  const result = await runReport(env.ctx, { property: "acme-site", from: "2026-11-01", to: "2026-11-02", metrics: ["sessions"], dimensions: ["pagePath"], limit: 2 });
+  assert.equal(result.returnedRows, 2);
+  assert.equal(result.rows.length, 2);
+  assert.equal(result.totalRows, 6);
+  assert.equal(result.truncated, true);
+});

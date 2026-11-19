@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { collectSourceHealth, collectSourceSnapshot, MAX_SNAPSHOT_MONTHS } from "../src/source.js";
+import { collectSourceHealth, collectSourceSnapshot, LAG_DAYS, MAX_SNAPSHOT_MONTHS } from "../src/source.js";
 import { createEnv, jsonResponse, reportRows, TEST_KEYS, TEST_TOKEN } from "./helpers.js";
 
 const SNAPSHOT_METRIC_ORDER = ["activeUsers", "sessions", "newUsers", "keyEvents"];
@@ -316,4 +316,83 @@ test("source_health downgrades the credential to unknown when the API keeps answ
   const health = await collectSourceHealth(env.ctx);
   assert.equal(health.ok, false);
   assert.equal(health.credential.state, "unknown");
+});
+
+test("the lag is two days", () => {
+  assert.equal(LAG_DAYS, 2);
+});
+
+test("a month closed two days ago is complete and one closed yesterday is partial (UTC)", async () => {
+  const make = (start) =>
+    createEnv({ properties: [{ id: "111111111", project: "acme-site" }], start, api: async (call) => monthlyApi(call) });
+  const onLastDay = make("2026-11-02T08:00:00Z");
+  const early = await collectSourceSnapshot(onLastDay.ctx, { from: "2026-10-01", to: "2026-10-31" });
+  assert.equal(pick(early, "activeUsers", "acme-site").points[0].completeness, "partial");
+  const settled = make("2026-11-03T00:00:00Z");
+  const late = await collectSourceSnapshot(settled.ctx, { from: "2026-10-01", to: "2026-10-31" });
+  assert.equal(pick(late, "activeUsers", "acme-site").points[0].completeness, "complete");
+});
+
+test("the property time zone decides today, so a zone behind UTC keeps the month partial longer", async () => {
+  const instant = "2026-11-03T01:00:00Z";
+  const utc = createEnv({ properties: [{ id: "111111111", project: "acme-site" }], start: instant, api: async (call) => monthlyApi(call) });
+  const behind = createEnv({
+    properties: [{ id: "111111111", project: "acme-site" }],
+    start: instant,
+    timezone: "America/Sao_Paulo",
+    api: async (call) => monthlyApi(call),
+  });
+  const inUtc = await collectSourceSnapshot(utc.ctx, { from: "2026-10-01", to: "2026-10-31" });
+  const inBehind = await collectSourceSnapshot(behind.ctx, { from: "2026-10-01", to: "2026-10-31" });
+  assert.equal(pick(inUtc, "activeUsers", "acme-site").points[0].completeness, "complete");
+  assert.equal(pick(inBehind, "activeUsers", "acme-site").points[0].completeness, "partial");
+  assert.equal(inBehind.generatedAt, "2026-11-03T01:00:00.000Z");
+});
+
+test("a zone ahead of UTC settles the month earlier", async () => {
+  const instant = "2026-11-02T20:00:00Z";
+  const utc = createEnv({ properties: [{ id: "111111111", project: "acme-site" }], start: instant, api: async (call) => monthlyApi(call) });
+  const ahead = createEnv({
+    properties: [{ id: "111111111", project: "acme-site" }],
+    start: instant,
+    timezone: "Pacific/Auckland",
+    api: async (call) => monthlyApi(call),
+  });
+  const inUtc = await collectSourceSnapshot(utc.ctx, { from: "2026-10-01", to: "2026-10-31" });
+  const inAhead = await collectSourceSnapshot(ahead.ctx, { from: "2026-10-01", to: "2026-10-31" });
+  assert.equal(pick(inUtc, "activeUsers", "acme-site").points[0].completeness, "partial");
+  assert.equal(pick(inAhead, "activeUsers", "acme-site").points[0].completeness, "complete");
+});
+
+test("the current month boundary follows the property zone at month rollover", async () => {
+  const instant = "2026-12-01T02:00:00Z";
+  const behind = createEnv({
+    properties: [{ id: "111111111", project: "acme-site" }],
+    start: instant,
+    timezone: "America/Sao_Paulo",
+    api: async (call) => monthlyApi(call),
+  });
+  const snapshot = await collectSourceSnapshot(behind.ctx, { from: "2026-11-01", to: "2026-11-30" });
+  assert.equal(pick(snapshot, "activeUsers", "acme-site").points[0].completeness, "partial");
+});
+
+test("source_health anchors the report window on today in the property zone", async () => {
+  const behind = createEnv({
+    properties: [{ id: "111111111", project: "acme-site" }],
+    start: "2026-11-18T01:00:00Z",
+    timezone: "America/Sao_Paulo",
+    api: async () => reportRows([[["20261116"], [3]]]),
+  });
+  const health = await collectSourceHealth(behind.ctx);
+  assert.equal(health.checkedAt, "2026-11-18T01:00:00.000Z");
+  assert.deepEqual(behind.apiCalls[0].body.dateRanges, [{ startDate: "2026-11-10", endDate: "2026-11-17" }]);
+
+  const ahead = createEnv({
+    properties: [{ id: "111111111", project: "acme-site" }],
+    start: "2026-11-18T23:30:00Z",
+    timezone: "Pacific/Auckland",
+    api: async () => reportRows([[["20261116"], [3]]]),
+  });
+  await collectSourceHealth(ahead.ctx);
+  assert.deepEqual(ahead.apiCalls[0].body.dateRanges, [{ startDate: "2026-11-12", endDate: "2026-11-19" }]);
 });

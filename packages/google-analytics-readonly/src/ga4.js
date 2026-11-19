@@ -106,7 +106,7 @@ export async function fetchReportRows(client, propertyId, { from, to, metrics, d
       keepEmptyRows: false,
     });
     pages += 1;
-    const batch = data.rows ?? [];
+    const batch = (data.rows ?? []).slice(0, pageSize);
     total = numberOf(data.rowCount) ?? total ?? batch.length;
     if (pages === 1) {
       if (data.metadata?.dataLossFromOtherRow) {

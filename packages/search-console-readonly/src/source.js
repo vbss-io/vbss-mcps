@@ -15,10 +15,12 @@ const SNAPSHOT_METRICS = [
 
 function failureProblem(ctx, site, step, error) {
   const status = error?.status ?? null;
-  const hint =
-    status === 403 || status === 404
-      ? `, add the service account ${ctx.auth.email} as a user of the property in Search Console (Settings > Users and permissions)`
-      : "";
+  const access = `add the service account ${ctx.auth.email} as a user of the property in Search Console (Settings > Users and permissions)`;
+  let hint = "";
+  if (status === 403) hint = `, ${access}`;
+  if (status === 404) {
+    hint = `, the site URL must match the Search Console property exactly (URL-prefix ends with /) and ${access}`;
+  }
   return `${site.project} (${site.siteUrl}): ${step} failed (${status ?? "no status"})${hint}: ${messageOf(error)}`;
 }
 
