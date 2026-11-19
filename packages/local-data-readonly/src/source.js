@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   DEFAULT_TIME_ZONE,
   MAX_DEPTH,
+  couldMatchPath,
   dateInZone,
   datasetsOf,
   isDataFile,
@@ -77,6 +78,14 @@ function listingIssues(state) {
   return issues;
 }
 
+function listingAffects(state, dataset) {
+  if (state.walkTruncated) return true;
+  return (
+    state.rejected.some((entry) => couldMatchPath(dataset.files, entry.path, entry.directory)) ||
+    state.depthSkipped.some((folder) => couldMatchPath(dataset.files, folder, true))
+  );
+}
+
 function duplicateProblems(dataset, loaded) {
   return loaded.duplicates.map(
     (entry) => `dataset "${dataset.name}": possible duplicate export: ${entry.path} has the same content as ${entry.sameAs}`
@@ -106,6 +115,8 @@ export async function collectSourceHealth(state, now = new Date()) {
       details[`${dataset.name}.possibleDuplicates`] = loaded.duplicates.length;
       if (loaded.matched === 0) {
         problems.push(`dataset "${dataset.name}": no files match "${dataset.files}"`);
+      } else if (loaded.rows.length === 0) {
+        problems.push(`dataset "${dataset.name}": no valid rows in the ${loaded.matched} matched files`);
       }
       loaded.problems.forEach((problem) => problems.push(`dataset "${dataset.name}": ${problem}`));
       duplicateProblems(dataset, loaded).forEach((problem) => problems.push(problem));
@@ -179,7 +190,7 @@ function noteLoss(notes, dataset, loaded) {
     notes.push(`${prefix}: ${skipped.invalidDate} rows skipped, date not in ${dataset.dateFormat}; ${EVERY_MONTH}`);
   }
   if (skipped.malformed > 0) {
-    notes.push(`${prefix}: ${skipped.malformed} rows skipped, cell count differs from the header; ${EVERY_MONTH}`);
+    notes.push(`${prefix}: ${skipped.malformed} rows skipped, malformed (cell count differs from the header, or a JSON item is not an object); ${EVERY_MONTH}`);
   }
   if (skipped.invalidValue > 0) {
     const months = [...incomplete.months.entries()]
@@ -222,14 +233,15 @@ export async function collectSourceSnapshot(state, { from, to }, now = new Date(
   const contributing = [];
   const issues = listingIssues(state);
   issues.forEach((issue) => notes.push(issue));
-  if (issues.length > 0) notes.push(`file listing is incomplete; ${EVERY_MONTH}`);
+
 
   for (const dataset of state.mapping.datasets) {
     const loaded = await loadDataset(state, dataset);
     for (const file of loaded.files) contributing.push(file);
-    loaded.problems.forEach((problem) => notes.push(`dataset "${dataset.name}": ${problem}`));
     noteLoss(notes, dataset, loaded);
-    const incomplete = partialMonths(loaded, windows, issues.length > 0);
+    const listingLoss = listingAffects(state, dataset);
+    if (listingLoss) notes.push(`dataset "${dataset.name}": file listing is incomplete; ${EVERY_MONTH}`);
+    const incomplete = partialMonths(loaded, windows, listingLoss);
     if (loaded.matched === 0) notes.push(`dataset "${dataset.name}": no files match "${dataset.files}"`);
 
     const groups = new Map();

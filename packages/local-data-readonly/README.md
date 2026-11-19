@@ -89,19 +89,23 @@ Campos desconhecidos, nomes ou métricas repetidos e globs fora da pasta são er
 - Linha com mais ou menos células que o cabeçalho é ignorada e contada junto (`skippedRows`), nunca truncada nem completada.
 - Arquivo com coluna faltando ou que não parseia é ignorado e vira problema no health e nota no snapshot; os demais arquivos seguem.
 - Limite de 20 MiB por arquivo, 2000 arquivos listados e 8 níveis de pasta. Pastas mais fundas e listagem cortada viram problema no health, nota no snapshot e `foldersNotRead` no `list_files`.
-- O mesmo arquivo alcançado por link simbólico ou hard link (mesmo caminho real ou mesmo dev/inode) é lido uma vez por dataset e anotado. Arquivos distintos com conteúdo idêntico (hash igual) são mantidos e somados, mas viram problema no health e nota no snapshot: `possible duplicate export`.
+- Links: a listagem nunca desce em link de pasta (link simbólico ou junction). Todo arquivo é identificado pelo caminho canônico (`realpath`) relativo a `LOCAL_DATA_DIR`, e o glob do dataset casa com esse caminho canônico. Link de pasta cujo alvo está dentro da pasta aparece uma vez em `foldersNotRead` do `list_files` ("link not followed (target is read at its real path)"); o conteúdo é lido pela pasta real e o link não marca mês parcial nem vira problema no health. Link de arquivo cujo alvo está dentro da pasta vira o caminho canônico do alvo e entra uma vez só. Link cujo alvo sai da pasta continua rejeitado (ver Confinamento). Hard link (mesmo dev/inode) é lido uma vez por dataset e anotado.
+- Arquivos distintos com conteúdo idêntico (hash igual) são mantidos e somados, mas viram problema no health e nota no snapshot: `possible duplicate export`. Arquivos sem nenhuma linha de dados (só cabeçalho) não entram nessa checagem.
+- Item de um array JSON que não é objeto é uma linha ignorada e contada (`skippedRows`) e marca todos os meses do dataset como parciais.
+- Hora fora da faixa (`T25:99:00`, `T24:00`, minuto ou segundo acima de 59) torna a data ilegível: a linha é ignorada e contada.
+- Caminho rejeitado, pasta funda demais ou listagem cortada marcam como parciais só os datasets cujo glob pode casar com aquele caminho (ou com algo dentro dele, se for pasta); se não der para decidir, o dataset fica parcial. Listagem cortada afeta todos. Cada causa vira uma nota só no snapshot.
 
 ## Confinamento
 
-- Todo caminho é resolvido com `realpath` e precisa ficar dentro de `LOCAL_DATA_DIR`. Link simbólico, junction ou `..` que escapam são rejeitados: aparecem em `rejected` no `list_files` e em `problems` no health, e nunca são lidos.
+- Todo caminho é resolvido com `realpath` e precisa ficar dentro de `LOCAL_DATA_DIR`. Link simbólico, junction ou `..` que escapam são rejeitados: aparecem em `rejected` no `list_files` e em `problems` no health, e nunca são lidos. O alvo de um link é lido pelo caminho real, que também precisa estar dentro da pasta.
 - O servidor só lê. Não há tool de escrita e nenhum caminho de escrita no código.
 - O arquivo de mapeamento padrão também precisa estar dentro da pasta. Com `LOCAL_DATA_CONFIG` o operador escolhe o caminho livremente.
 
 ## Tools disponíveis
 
-- `list_files({ dataset? })`: arquivos sob `LOCAL_DATA_DIR` (caminho relativo, bytes, `modifiedAt`, datasets que casam) e os caminhos rejeitados. Funciona mesmo sem mapeamento válido.
+- `list_files({ dataset? })`: arquivos sob `LOCAL_DATA_DIR` (caminho relativo, bytes, `modifiedAt`, datasets que casam) os caminhos rejeitados e `foldersNotRead` (pastas fundas demais e links de pasta não seguidos). Funciona mesmo sem mapeamento válido.
 - `read_rows({ dataset, from?, to?, limit? })`: linhas normalizadas do dataset, ordenadas por data: `{ file, row, date, value, dimensions }`. `limit` padrão 100, máximo 1000. Traz `rowCount`, `truncated`, `skipped` e `problems`.
-- `source_health()`: documento de saúde (contrato v1). `ok` só é verdadeiro sem `problems`. São problemas: pasta ausente, fuso inválido, mapeamento ausente ou inválido, dataset sem arquivos, arquivo sem as colunas mapeadas ou ilegível, possível exportação duplicada, arquivo `.csv` ou `.json` que nenhum dataset cobre, caminho rejeitado, pasta funda demais e listagem cortada. `coverage` e `latestDataAt` vêm das datas das linhas (`YYYY-MM-DD`); `credential` é `valid` com a pasta acessível, sem expiração.
+- `source_health()`: documento de saúde (contrato v1). `ok` só é verdadeiro sem `problems`. São problemas: pasta ausente, fuso inválido, mapeamento ausente ou inválido, dataset sem arquivos, dataset com arquivos mas nenhuma linha válida, arquivo sem as colunas mapeadas ou ilegível, possível exportação duplicada, arquivo `.csv` ou `.json` que nenhum dataset cobre, caminho rejeitado, pasta funda demais e listagem cortada. `coverage` e `latestDataAt` vêm das datas das linhas (`YYYY-MM-DD`); `credential` é `valid` com a pasta acessível, sem expiração.
 - `source_snapshot({ from, to })`: snapshot (contrato v1).
 
 ## Snapshot

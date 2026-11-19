@@ -35,8 +35,11 @@ export async function listFiles(state, datasetName) {
     fileCount: files.length,
     truncated: state.walkTruncated,
     files,
-    rejected: state.rejected,
-    foldersNotRead: state.depthSkipped,
+    rejected: state.rejected.map(({ path: entryPath, reason }) => ({ path: entryPath, reason })),
+    foldersNotRead: [
+      ...state.depthSkipped,
+      ...state.linksNotFollowed.map((entry) => `${entry.path}: link not followed (target is read at its real path)`),
+    ],
   };
 }
 

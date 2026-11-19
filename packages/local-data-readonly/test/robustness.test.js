@@ -9,6 +9,8 @@ import { listFiles, readRows } from "../src/tools.js";
 import { NOW, dataset, makeSource, makeTempDir, removeDir, writeTree } from "./helpers.js";
 
 const HEADER = "date,category,amount";
+const MALFORMED_NOTE = (count) =>
+  `dataset "ledger": ${count} rows skipped, malformed (cell count differs from the header, or a JSON item is not an object); every month marked partial`;
 
 function monthsOf(snapshot, dimensions) {
   const found = snapshot.series.find((series) => JSON.stringify(series.dimensions) === JSON.stringify(dimensions));
@@ -125,7 +127,7 @@ test("rows with the wrong number of cells are skipped, counted and mark every mo
     ["2026-09", null, "unknown"],
     ["2026-10", 4, "partial"],
   ]);
-  assert.ok(snapshot.notes.includes('dataset "ledger": 2 rows skipped, cell count differs from the header; every month marked partial'));
+  assert.ok(snapshot.notes.includes(MALFORMED_NOTE(2)));
   const { dir, env } = await makeSource({ "ledger/a.csv": [HEADER, "2026-08-10,x,1,9"].join("\n") });
   try {
     const state = await openSource(env);
@@ -189,7 +191,7 @@ test("a missing or blank dimension value becomes (none)", async () => {
   assert.equal(snapshot.series[0].points[0].value, 3);
 });
 
-test("the same file reached through a symlink is counted once", async (t) => {
+test("the same file reached through a symlink is listed once at its canonical path", async (t) => {
   const { dir, env } = await makeSource({ "ledger/a.csv": [HEADER, "2026-08-10,x,10"].join("\n") });
   try {
     try {
@@ -199,12 +201,12 @@ test("the same file reached through a symlink is counted once", async (t) => {
       return;
     }
     const state = await openSource(env);
-    assert.equal(state.files.length, 2);
+    assert.deepEqual(state.files.map((file) => file.path).filter((file) => file.endsWith(".csv")), ["ledger/a.csv"]);
     const snapshot = await collectSourceSnapshot(state, { from: "2026-08-01", to: "2026-08-31" }, NOW);
     assert.deepEqual(monthsOf(snapshot, { category: "x" }), [["2026-08", 10, "complete"]]);
-    assert.ok(snapshot.notes.some((note) => /^dataset "ledger": ledger\/\w+\.csv is the same file as ledger\/\w+\.csv \(link\), counted once$/.test(note)));
+    assert.deepEqual(snapshot.notes, []);
     const health = await collectSourceHealth(state, NOW);
-    assert.equal(health.details["ledger.aliasedFiles"], 1);
+    assert.equal(health.details["ledger.aliasedFiles"], 0);
     assert.equal(health.problems.some((problem) => /possible duplicate export/.test(problem)), false);
   } finally {
     await removeDir(dir);

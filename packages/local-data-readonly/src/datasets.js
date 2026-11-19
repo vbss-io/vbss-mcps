@@ -93,8 +93,66 @@ export function globToRegExp(glob) {
   return new RegExp(`^${translateGlob(glob, false)}$`, "i");
 }
 
+function canonicalRelative(realRoot, real) {
+  return path.relative(realRoot, real).split(path.sep).join("/");
+}
+
+async function directoryFlag(real) {
+  try {
+    return (await stat(real)).isDirectory();
+  } catch {
+    return undefined;
+  }
+}
+
 async function walk(realRoot, excludeReal, state) {
-  const visited = new Set([normalizeCase(realRoot)]);
+  const seen = new Set();
+  const reject = (relativePath, reason, directory) => {
+    const entry = { path: relativePath, reason };
+    if (directory !== undefined) entry.directory = directory;
+    state.rejected.push(entry);
+  };
+  const addFile = (canonical, info, real) => {
+    const key = normalizeCase(canonical);
+    if (seen.has(key)) return;
+    if (excludeReal && normalizeCase(real) === normalizeCase(excludeReal)) return;
+    seen.add(key);
+    state.files.push({ path: canonical, bytes: info.size, modifiedAt: info.mtime.toISOString() });
+  };
+  const visitLink = async (relativePath) => {
+    let real;
+    try {
+      real = await realpath(path.join(realRoot, relativePath));
+    } catch {
+      reject(relativePath, "cannot be resolved");
+      return;
+    }
+    if (!isInside(realRoot, real)) {
+      reject(relativePath, "resolves outside the data directory", await directoryFlag(real));
+      return;
+    }
+    let info;
+    try {
+      info = await stat(real);
+    } catch {
+      reject(relativePath, "cannot be resolved");
+      return;
+    }
+    const canonical = canonicalRelative(realRoot, real);
+    const segments = canonical === "" ? [] : canonical.split("/");
+    if (info.isDirectory()) {
+      if (segments.some((segment) => SKIPPED_DIRECTORIES.has(segment))) return;
+      state.linksNotFollowed.push({ path: relativePath });
+    } else if (info.isFile()) {
+      if (segments.slice(0, -1).some((segment) => SKIPPED_DIRECTORIES.has(segment))) return;
+      if (segments.length - 1 > MAX_DEPTH) {
+        const folder = segments.slice(0, -1).join("/");
+        if (!state.depthSkipped.includes(folder)) state.depthSkipped.push(folder);
+        return;
+      }
+      addFile(canonical, info, real);
+    }
+  };
   const visit = async (relative, depth) => {
     const entries = await readdir(path.join(realRoot, relative), { withFileTypes: true });
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -104,30 +162,22 @@ async function walk(realRoot, excludeReal, state) {
         return;
       }
       const relativePath = relative === "" ? entry.name : `${relative}/${entry.name}`;
-      if (entry.isDirectory() && SKIPPED_DIRECTORIES.has(entry.name)) continue;
-      let real;
-      try {
-        real = await resolveInside(realRoot, relativePath);
-      } catch (error) {
-        const escaped = /escapes/.test(messageOf(error));
-        state.rejected.push({
-          path: relativePath,
-          reason: escaped ? "resolves outside the data directory" : "cannot be resolved",
-        });
-        continue;
-      }
-      const info = await stat(real);
-      if (info.isDirectory()) {
-        const key = normalizeCase(real);
-        if (visited.has(key)) continue;
+      if (entry.isSymbolicLink()) {
+        await visitLink(relativePath);
+      } else if (entry.isDirectory()) {
+        if (SKIPPED_DIRECTORIES.has(entry.name)) continue;
         if (depth >= MAX_DEPTH) {
           state.depthSkipped.push(relativePath);
           continue;
         }
-        visited.add(key);
         await visit(relativePath, depth + 1);
-      } else if (info.isFile() && !(excludeReal && normalizeCase(real) === normalizeCase(excludeReal))) {
-        state.files.push({ path: relativePath, bytes: info.size, modifiedAt: info.mtime.toISOString() });
+      } else if (entry.isFile()) {
+        const real = path.join(realRoot, relativePath);
+        try {
+          addFile(relativePath, await stat(real), real);
+        } catch {
+          reject(relativePath, "cannot be resolved");
+        }
       }
     }
   };
@@ -143,6 +193,7 @@ export async function openSource(env = process.env) {
     files: [],
     rejected: [],
     depthSkipped: [],
+    linksNotFollowed: [],
     walkTruncated: false,
     timeZone: DEFAULT_TIME_ZONE,
   };
@@ -204,6 +255,18 @@ export function matchFiles(state, dataset) {
   return state.files.filter((file) => matcher.test(file.path));
 }
 
+export function couldMatchPath(glob, relativePath, isDirectory) {
+  if (isDirectory === false) return globToRegExp(glob).test(relativePath);
+  const globSegments = glob.split("/");
+  const pathSegments = relativePath.split("/");
+  for (let index = 0; index < globSegments.length; index += 1) {
+    const segment = globSegments[index];
+    if (segment.includes("**") || index >= pathSegments.length) return true;
+    if (!globToRegExp(segment).test(pathSegments[index])) return false;
+  }
+  return pathSegments.length <= globSegments.length;
+}
+
 export function datasetsOf(state, file) {
   if (state.mapping === null) return [];
   return state.mapping.datasets.filter((dataset) => globToRegExp(dataset.files).test(file.path)).map((d) => d.name);
@@ -261,11 +324,13 @@ export function parseDate(raw, format, timeZone = DEFAULT_TIME_ZONE) {
     if (!match || !validDate(+match[3], +match[2], +match[1])) return null;
     return formatDate(+match[3], +match[2], +match[1]);
   }
-  const match = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:?\d{2})?)?$/.exec(text);
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.exec(text);
   if (!match || !validDate(+match[1], +match[2], +match[3])) return null;
-  if (match[5] === undefined) return text.slice(0, 10);
-  const time = match[4].length === 5 ? `${match[4]}:00` : match[4];
-  const offset = /^[+-]\d{4}$/.test(match[5]) ? `${match[5].slice(0, 3)}:${match[5].slice(3)}` : match[5];
+  if (match[4] !== undefined && (+match[4] > 23 || +match[5] > 59 || +(match[6] ?? 0) > 59)) return null;
+  if (match[8] === undefined) return text.slice(0, 10);
+  const time = `${match[4]}:${match[5]}:${match[6] ?? "00"}${match[7] ?? ""}`;
+  const offset = /^[+-]\d{4}$/.test(match[8]) ? `${match[8].slice(0, 3)}:${match[8].slice(3)}` : match[8];
   const instant = new Date(`${text.slice(0, 10)}T${time}${offset}`);
   return Number.isNaN(instant.getTime()) ? null : dateInZone(instant, timeZone);
 }
@@ -354,12 +419,16 @@ function parseJsonRecords(text) {
   if (!Array.isArray(parsed)) throw new Error("JSON file must contain an array of objects");
   const header = new Set();
   const records = [];
-  parsed.forEach((item) => {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) return;
+  let malformed = 0;
+  parsed.forEach((item, index) => {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      malformed += 1;
+      return;
+    }
     Object.keys(item).forEach((key) => header.add(key));
-    records.push({ row: records.length + 1, values: item });
+    records.push({ row: index + 1, values: item });
   });
-  return { header: [...header], records, malformed: 0 };
+  return { header: [...header], records, malformed };
 }
 
 function textOf(value) {
@@ -438,7 +507,6 @@ export async function loadDataset(state, dataset) {
   const timeZone = state.timeZone ?? DEFAULT_TIME_ZONE;
   const matched = matchFiles(state, dataset);
   result.matched = matched.length;
-  const byReal = new Map();
   const byIdentity = new Map();
   const byHash = new Map();
   const lose = (problem) => {
@@ -454,13 +522,11 @@ export async function loadDataset(state, dataset) {
     let buffer;
     try {
       const { real, key } = await identityOf(state, file);
-      const realKey = normalizeCase(real);
-      const original = byReal.get(realKey) ?? (key === null ? undefined : byIdentity.get(key));
+      const original = key === null ? undefined : byIdentity.get(key);
       if (original !== undefined) {
         result.aliases.push({ path: file.path, sameAs: original });
         continue;
       }
-      byReal.set(realKey, file.path);
       if (key !== null) byIdentity.set(key, file.path);
       buffer = await readFile(real);
     } catch (error) {
@@ -469,9 +535,6 @@ export async function loadDataset(state, dataset) {
     }
     const hash = createHash("sha256").update(buffer).digest("hex");
     result.files.push({ path: file.path, bytes: buffer.length, hash });
-    const twin = byHash.get(hash);
-    if (twin === undefined) byHash.set(hash, file.path);
-    else result.duplicates.push({ path: file.path, sameAs: twin });
     let parsed;
     try {
       const text = decode(buffer);
@@ -479,6 +542,11 @@ export async function loadDataset(state, dataset) {
     } catch (error) {
       lose(`${file.path}: cannot be parsed: ${messageOf(error)}`);
       continue;
+    }
+    if (parsed.records.length + parsed.malformed > 0) {
+      const twin = byHash.get(hash);
+      if (twin === undefined) byHash.set(hash, file.path);
+      else result.duplicates.push({ path: file.path, sameAs: twin });
     }
     const missing = requiredFields(dataset).filter((field) => !parsed.header.includes(field));
     if (missing.length > 0) {
