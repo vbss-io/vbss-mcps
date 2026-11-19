@@ -150,11 +150,11 @@ test("source_snapshot notes skipped rows and unreadable files without failing", 
   try {
     const snapshot = await collectSourceSnapshot(await openSource(env), { from: "2026-10-01", to: "2026-10-31" }, NOW);
     assertSnapshotContract(snapshot);
-    assert.deepEqual(pointsOf(snapshot, { category: "x" }), [["2026-10-01", "2026-10-31", 1, "complete"]]);
+    assert.deepEqual(pointsOf(snapshot, { category: "x" }), [["2026-10-01", "2026-10-31", 1, "partial"]]);
     const notes = snapshot.notes.join("\n");
-    assert.match(notes, /b\.csv: missing field\(s\) category/);
-    assert.match(notes, /1 rows skipped, date not in YYYY-MM-DD/);
-    assert.match(notes, /1 rows skipped, value is not a number/);
+    assert.match(notes, /b\.csv: missing field\(s\) category; every month marked partial/);
+    assert.match(notes, /1 rows skipped, date not in YYYY-MM-DD; every month marked partial/);
+    assert.match(notes, /1 rows skipped, value is not a number; months marked partial: 2026-10 \(1\)/);
   } finally {
     await removeDir(dir);
   }

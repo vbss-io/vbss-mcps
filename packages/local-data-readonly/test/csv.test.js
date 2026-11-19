@@ -46,18 +46,25 @@ test("detectDelimiter picks the most frequent candidate in the header and ignore
   assert.equal(detectDelimiter(""), ",");
 });
 
-test("csvToRecords maps rows to header fields, pads short rows and skips blank ones", () => {
-  const { header, records } = csvToRecords(" date ; amount ;\n2026-01-01;1,5\n ; \n2026-01-02;2;extra\n");
+test("csvToRecords maps rows to header fields and skips blank ones", () => {
+  const { header, records, malformed } = csvToRecords(" date ; amount ;\n2026-01-01;1,5;\n ; ;\n2026-01-02;2;\n");
   assert.deepEqual(header, ["date", "amount"]);
   assert.equal(records.length, 2);
+  assert.equal(malformed, 0);
   assert.equal(records[0].values.date, "2026-01-01");
   assert.equal(records[0].values.amount, "1,5");
   assert.deepEqual(records.map((record) => record.row), [1, 2]);
   assert.equal(records[1].values.amount, "2");
 });
 
+test("csvToRecords skips and counts rows with more or fewer cells than the header", () => {
+  const { records, malformed } = csvToRecords("date,amount\n2026-01-01,1\n2026-01-02,2,extra\n2026-01-03\n2026-01-04,4\n");
+  assert.equal(malformed, 2);
+  assert.deepEqual(records.map((record) => [record.row, record.values.amount]), [[1, "1"], [4, "4"]]);
+});
+
 test("csvToRecords on an empty file yields no header and no records", () => {
-  assert.deepEqual(csvToRecords(""), { header: [], records: [] });
+  assert.deepEqual(csvToRecords(""), { header: [], records: [], malformed: 0 });
 });
 
 test("csvToRecords honors an explicit delimiter over detection", () => {

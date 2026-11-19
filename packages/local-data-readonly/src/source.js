@@ -1,10 +1,19 @@
 import { createHash } from "node:crypto";
-import { datasetsOf, isDataFile, loadDataset, parseDateInput } from "./datasets.js";
+import {
+  DEFAULT_TIME_ZONE,
+  MAX_DEPTH,
+  dateInZone,
+  datasetsOf,
+  isDataFile,
+  loadDataset,
+  parseDateInput,
+} from "./datasets.js";
 
 export const CONTRACT_VERSION = 1;
 const LAG_DAYS = 3;
 const MAX_MONTHS = 240;
 const MAX_LISTED_UNMAPPED = 20;
+const MAX_LISTED_DEEP = 20;
 
 export function requireMapping(state) {
   if (state.problems.length > 0 || state.mapping === null) {
@@ -47,13 +56,31 @@ function round(value) {
   return Math.round(value * 1e6) / 1e6;
 }
 
-export function parsePeriod(from, to) {
-  const fromDate = parseDateInput(from);
-  const toDate = parseDateInput(to);
+export function parsePeriod(from, to, timeZone = DEFAULT_TIME_ZONE) {
+  const fromDate = parseDateInput(from, timeZone);
+  const toDate = parseDateInput(to, timeZone);
   if (fromDate === null) throw new Error(`invalid from date: ${from}`);
   if (toDate === null) throw new Error(`invalid to date: ${to}`);
   if (fromDate > toDate) throw new Error("from must not be after to");
   return { from: fromDate, to: toDate };
+}
+
+function listingIssues(state) {
+  const issues = state.rejected.map((entry) => `${entry.path}: ${entry.reason}`);
+  if (state.walkTruncated) issues.push(`too many files, listing truncated`);
+  state.depthSkipped.slice(0, MAX_LISTED_DEEP).forEach((folder) => {
+    issues.push(`${folder}: folder not read, deeper than ${MAX_DEPTH} levels`);
+  });
+  if (state.depthSkipped.length > MAX_LISTED_DEEP) {
+    issues.push(`${state.depthSkipped.length - MAX_LISTED_DEEP} more folders not read, deeper than ${MAX_DEPTH} levels`);
+  }
+  return issues;
+}
+
+function duplicateProblems(dataset, loaded) {
+  return loaded.duplicates.map(
+    (entry) => `dataset "${dataset.name}": possible duplicate export: ${entry.path} has the same content as ${entry.sameAs}`
+  );
 }
 
 export async function collectSourceHealth(state, now = new Date()) {
@@ -63,6 +90,7 @@ export async function collectSourceHealth(state, now = new Date()) {
     configPath: state.configPath,
     fileCount: state.files.length,
     datasetCount: state.mapping === null ? 0 : state.mapping.datasets.length,
+    timeZone: state.timeZone,
   };
   let coverageFrom = null;
   let coverageTo = null;
@@ -72,11 +100,15 @@ export async function collectSourceHealth(state, now = new Date()) {
       const loaded = await loadDataset(state, dataset);
       details[`${dataset.name}.files`] = loaded.matched;
       details[`${dataset.name}.rows`] = loaded.rows.length;
-      details[`${dataset.name}.skippedRows`] = loaded.skipped.invalidDate + loaded.skipped.invalidValue;
+      details[`${dataset.name}.skippedRows`] =
+        loaded.skipped.invalidDate + loaded.skipped.invalidValue + loaded.skipped.malformed;
+      details[`${dataset.name}.aliasedFiles`] = loaded.aliases.length;
+      details[`${dataset.name}.possibleDuplicates`] = loaded.duplicates.length;
       if (loaded.matched === 0) {
         problems.push(`dataset "${dataset.name}": no files match "${dataset.files}"`);
       }
       loaded.problems.forEach((problem) => problems.push(`dataset "${dataset.name}": ${problem}`));
+      duplicateProblems(dataset, loaded).forEach((problem) => problems.push(problem));
       if (loaded.rows.length > 0) {
         const first = loaded.rows[0].date;
         const last = loaded.rows[loaded.rows.length - 1].date;
@@ -94,9 +126,9 @@ export async function collectSourceHealth(state, now = new Date()) {
     details.unmappedFiles = unmapped.length;
   }
 
-  state.rejected.forEach((entry) => problems.push(`${entry.path}: ${entry.reason}`));
+  listingIssues(state).forEach((issue) => problems.push(issue));
   details.rejectedPaths = state.rejected.length;
-  if (state.walkTruncated) problems.push("too many files, listing truncated");
+  details.unreadFolders = state.depthSkipped.length;
 
   return {
     contractVersion: CONTRACT_VERSION,
@@ -123,7 +155,7 @@ function compareSeries(a, b) {
   return keyA > keyB ? 1 : 0;
 }
 
-function pointsFor(windows, byMonth, today) {
+function pointsFor(windows, byMonth, today, incomplete) {
   return windows.map((window) => {
     const value = byMonth.get(window.key);
     if (value === undefined) {
@@ -133,46 +165,71 @@ function pointsFor(windows, byMonth, today) {
       from: window.from,
       to: window.to,
       value: round(value),
-      completeness: isPartial(window, today) ? "partial" : "complete",
+      completeness: incomplete.has(window.key) || isPartial(window, today) ? "partial" : "complete",
     };
   });
 }
 
-function noteSkipped(notes, dataset, skipped) {
+const EVERY_MONTH = "every month marked partial";
+
+function noteLoss(notes, dataset, loaded) {
+  const { skipped, incomplete } = loaded;
+  const prefix = `dataset "${dataset.name}"`;
   if (skipped.invalidDate > 0) {
-    notes.push(`dataset "${dataset.name}": ${skipped.invalidDate} rows skipped, date not in ${dataset.dateFormat}`);
+    notes.push(`${prefix}: ${skipped.invalidDate} rows skipped, date not in ${dataset.dateFormat}; ${EVERY_MONTH}`);
+  }
+  if (skipped.malformed > 0) {
+    notes.push(`${prefix}: ${skipped.malformed} rows skipped, cell count differs from the header; ${EVERY_MONTH}`);
   }
   if (skipped.invalidValue > 0) {
-    notes.push(`dataset "${dataset.name}": ${skipped.invalidValue} rows skipped, value is not a number`);
+    const months = [...incomplete.months.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([month, count]) => `${month} (${count})`)
+      .join(", ");
+    notes.push(`${prefix}: ${skipped.invalidValue} rows skipped, value is not a number; months marked partial: ${months}`);
   }
+  incomplete.reasons.forEach((reason) => notes.push(`${prefix}: ${reason}; ${EVERY_MONTH}`));
+  loaded.aliases.forEach((entry) => {
+    notes.push(`${prefix}: ${entry.path} is the same file as ${entry.sameAs} (link), counted once`);
+  });
+  duplicateProblems(dataset, loaded).forEach((note) => notes.push(note));
 }
 
-function revisionOf(files, mapping) {
+function partialMonths(loaded, windows, everyMonth) {
+  if (everyMonth || loaded.incomplete.all) return new Set(windows.map((window) => window.key));
+  return new Set(loaded.incomplete.months.keys());
+}
+
+function revisionOf(files, mapping, timeZone) {
   const unique = new Map();
   files.forEach((file) => unique.set(file.path, file.hash));
   const lines = [...unique.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([filePath, hash]) => `${filePath}\n${hash}`);
   return createHash("sha256")
-    .update(`${lines.join("\n")}\nmapping\n${JSON.stringify(mapping)}`)
+    .update(`${lines.join("\n")}\nmapping\n${JSON.stringify(mapping)}\ntimezone\n${timeZone}`)
     .digest("hex");
 }
 
 export async function collectSourceSnapshot(state, { from, to }, now = new Date()) {
   requireMapping(state);
-  const period = parsePeriod(from, to);
+  const period = parsePeriod(from, to, state.timeZone);
   const windows = monthWindows(period.from, period.to);
   const firstMonthStart = windows[0].from;
-  const today = now.toISOString().slice(0, 10);
+  const today = dateInZone(now, state.timeZone);
   const series = [];
   const notes = [];
   const contributing = [];
+  const issues = listingIssues(state);
+  issues.forEach((issue) => notes.push(issue));
+  if (issues.length > 0) notes.push(`file listing is incomplete; ${EVERY_MONTH}`);
 
   for (const dataset of state.mapping.datasets) {
     const loaded = await loadDataset(state, dataset);
-    contributing.push(...loaded.files);
+    for (const file of loaded.files) contributing.push(file);
     loaded.problems.forEach((problem) => notes.push(`dataset "${dataset.name}": ${problem}`));
-    noteSkipped(notes, dataset, loaded.skipped);
+    noteLoss(notes, dataset, loaded);
+    const incomplete = partialMonths(loaded, windows, issues.length > 0);
     if (loaded.matched === 0) notes.push(`dataset "${dataset.name}": no files match "${dataset.files}"`);
 
     const groups = new Map();
@@ -191,7 +248,7 @@ export async function collectSourceSnapshot(state, { from, to }, now = new Date(
         metric: dataset.metric,
         unit: dataset.unit,
         dimensions,
-        points: pointsFor(windows, new Map(), today),
+        points: pointsFor(windows, new Map(), today, incomplete),
       });
       continue;
     }
@@ -200,7 +257,7 @@ export async function collectSourceSnapshot(state, { from, to }, now = new Date(
         metric: dataset.metric,
         unit: dataset.unit,
         dimensions: group.dimensions,
-        points: pointsFor(windows, group.months, today),
+        points: pointsFor(windows, group.months, today, incomplete),
       });
     }
   }
@@ -208,7 +265,7 @@ export async function collectSourceSnapshot(state, { from, to }, now = new Date(
 
   return {
     contractVersion: CONTRACT_VERSION,
-    revision: revisionOf(contributing, state.mapping),
+    revision: revisionOf(contributing, state.mapping, state.timeZone),
     period,
     generatedAt: now.toISOString(),
     series,

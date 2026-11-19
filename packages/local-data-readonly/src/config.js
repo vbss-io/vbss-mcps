@@ -36,6 +36,24 @@ function checkUnknownKeys(value, allowed, where, errors) {
   }
 }
 
+function checkBraces(files, where, errors) {
+  let open = false;
+  let problem = null;
+  for (const ch of files) {
+    if (ch === "{") {
+      if (open) problem ??= "nested braces are not supported";
+      open = true;
+    } else if (ch === "}") {
+      if (!open) problem ??= 'unmatched "}"';
+      open = false;
+    } else if (ch === "/" && open) {
+      problem ??= 'an alternative inside braces cannot contain "/"';
+    }
+  }
+  if (open) problem ??= 'unclosed "{"';
+  if (problem !== null) errors.push(`${where}.files: ${problem}`);
+}
+
 function checkGlob(files, where, errors) {
   if (!isText(files)) {
     errors.push(`${where}.files: required, a glob relative to the data directory`);
@@ -49,6 +67,7 @@ function checkGlob(files, where, errors) {
   if (files.split("/").some((segment) => segment === "..")) {
     errors.push(`${where}.files: ".." is not allowed`);
   }
+  checkBraces(files, where, errors);
 }
 
 function normalizeFilters(filters, where, errors) {

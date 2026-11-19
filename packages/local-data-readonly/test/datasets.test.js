@@ -329,7 +329,7 @@ test("loadDataset parses csv with quotes, BOM, semicolons, comma decimals and fi
     const state = await openSource(env);
     const loaded = await loadDataset(state, state.mapping.datasets[0]);
     assert.deepEqual(loaded.problems, []);
-    assert.deepEqual(loaded.skipped, { invalidDate: 1, invalidValue: 1 });
+    assert.deepEqual(loaded.skipped, { invalidDate: 1, invalidValue: 1, malformed: 0 });
     assert.deepEqual(
       loaded.rows.map((row) => [row.date, row.value, row.dimensions.Categoria]),
       [
@@ -372,7 +372,7 @@ test("loadDataset reads json arrays, ignores non objects and filters with notEqu
     assert.deepEqual(loaded.problems, []);
     assert.deepEqual(loaded.rows.map((row) => [row.date, row.value, row.dimensions.area]), [
       ["2026-10-01", 10, "a"],
-      ["2026-10-03", 7, ""],
+      ["2026-10-03", 7, "(none)"],
     ]);
     assert.equal(loaded.skipped.invalidDate, 1);
   } finally {

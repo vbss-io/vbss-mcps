@@ -91,16 +91,24 @@ export function parseCsv(text, delimiter = ",") {
 
 export function csvToRecords(text, delimiter) {
   const rows = parseCsv(text, delimiter ?? detectDelimiter(text));
-  if (rows.length === 0) return { header: [], records: [] };
+  if (rows.length === 0) return { header: [], records: [], malformed: 0 };
   const header = rows[0].map((name) => name.trim());
   const records = [];
-  for (const cells of rows.slice(1)) {
+  let malformed = 0;
+  let rowNumber = 0;
+  for (let index = 1; index < rows.length; index += 1) {
+    const cells = rows[index];
     if (cells.every((cell) => cell.trim() === "")) continue;
+    rowNumber += 1;
+    if (cells.length !== header.length) {
+      malformed += 1;
+      continue;
+    }
     const values = Object.create(null);
-    header.forEach((name, index) => {
-      if (name !== "") values[name] = cells[index] ?? "";
+    header.forEach((name, column) => {
+      if (name !== "") values[name] = cells[column];
     });
-    records.push({ row: records.length + 1, values });
+    records.push({ row: rowNumber, values });
   }
-  return { header: header.filter((name) => name !== ""), records };
+  return { header: header.filter((name) => name !== ""), records, malformed };
 }

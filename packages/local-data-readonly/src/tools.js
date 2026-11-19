@@ -36,13 +36,14 @@ export async function listFiles(state, datasetName) {
     truncated: state.walkTruncated,
     files,
     rejected: state.rejected,
+    foldersNotRead: state.depthSkipped,
   };
 }
 
 export async function readRows(state, { dataset: datasetName, from, to, limit = DEFAULT_LIMIT }) {
   requireMapping(state);
   const dataset = findDataset(state, datasetName);
-  const period = from === undefined && to === undefined ? null : parsePeriod(from ?? "1000-01-01", to ?? "9999-12-31");
+  const period = from === undefined && to === undefined ? null : parsePeriod(from ?? "1000-01-01", to ?? "9999-12-31", state.timeZone);
   const size = Math.min(Math.max(Math.trunc(limit), 1), MAX_LIMIT);
   const loaded = await loadDataset(state, dataset);
   const rows = period ? loaded.rows.filter((row) => row.date >= period.from && row.date <= period.to) : loaded.rows;
