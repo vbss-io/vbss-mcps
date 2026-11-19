@@ -9,44 +9,30 @@ const FORBIDDEN_OPERATORS = new Set(["$where", "$function", "$accumulator"]);
 const VALUE_PATH = /^\$[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/;
 const PERIOD_FORMATS = { month: "%Y-%m", day: "%Y-%m-%d" };
 const RESERVED_DIMENSION = "project";
-const IDENTIFIER_SUFFIX = /(Id|_id|ID)$/;
-const SENSITIVE_WORDS = new Set([
-  "id",
+const DENIED_FRAGMENTS = [
   "email",
   "mail",
   "password",
   "passwd",
+  "senha",
   "hash",
   "token",
   "secret",
   "salt",
   "phone",
   "telefone",
+  "celular",
   "cpf",
   "cnpj",
   "document",
+  "documento",
   "address",
   "endereco",
-  "ip",
   "name",
   "nome",
-  "username",
   "user",
-]);
-const SENSITIVE_FRAGMENTS = [
-  "email",
-  "password",
-  "passwd",
-  "secret",
-  "token",
-  "telefone",
-  "endereco",
-  "username",
-  "address",
-  "phone",
-  "hash",
-  "cpf",
-  "cnpj",
+  "birth",
+  "nascimento",
 ];
 
 const fieldPath = z.string().regex(FIELD_PATH, "must be a plain field path such as status or customer.plan");
@@ -72,6 +58,8 @@ const metricSchema = z
     match: z.record(z.any()).optional(),
     dimensions: z.array(fieldPath).max(5).default([]),
     maxDistinct: z.number().int().min(1).max(200).default(50),
+    minGroupSize: z.number().int().min(1).max(1000).default(5),
+    allowDimensions: z.array(fieldPath).max(5).default([]),
     project: z.string().trim().min(1).max(100).optional(),
     granularity: z.enum(["month", "day"]),
   })
@@ -95,10 +83,18 @@ function words(segment) {
 }
 
 function sensitiveSegment(segment) {
-  if (IDENTIFIER_SUFFIX.test(segment)) return "identifier field";
-  if (words(segment).some((word) => SENSITIVE_WORDS.has(word))) return "identifier or personal data field";
-  const lower = segment.toLowerCase();
-  if (SENSITIVE_FRAGMENTS.some((fragment) => lower.includes(fragment))) return "identifier or personal data field";
+  const normalized = segment.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (normalized === "uid" || /ids?$/.test(normalized)) return "identifier field";
+  if (/ipv[46]/.test(normalized) || words(segment).includes("ip")) return "identifier or personal data field";
+  if (DENIED_FRAGMENTS.some((fragment) => normalized.includes(fragment))) return "identifier or personal data field";
+  return null;
+}
+
+function fieldProblem(field) {
+  for (const segment of field.split(".")) {
+    const reason = sensitiveSegment(segment);
+    if (reason) return `"${segment}" looks like an ${reason}`;
+  }
   return null;
 }
 
@@ -106,11 +102,49 @@ export function dimensionProblem(field) {
   if (field.toLowerCase() === RESERVED_DIMENSION) {
     return { reserved: true, reason: `"${RESERVED_DIMENSION}" is a reserved dimension name` };
   }
-  for (const segment of field.split(".")) {
-    const reason = sensitiveSegment(segment);
-    if (reason) return { reserved: false, reason: `"${segment}" looks like an ${reason}` };
+  const reason = fieldProblem(field);
+  return reason ? { reserved: false, reason } : null;
+}
+
+export function overriddenDimensions(metric) {
+  return metric.allowDimensions.filter((field) => dimensionProblem(field) !== null);
+}
+
+function collectValueFields(node, out) {
+  if (typeof node === "string") {
+    if (VALUE_PATH.test(node)) out.push(node.slice(1));
+    return;
   }
-  return null;
+  if (Array.isArray(node)) {
+    node.forEach((item) => collectValueFields(item, out));
+    return;
+  }
+  if (typeof node === "object" && node !== null) {
+    Object.values(node).forEach((value) => collectValueFields(value, out));
+  }
+}
+
+function collectMatchFields(node, inExpression, out) {
+  if (typeof node === "string") {
+    if (inExpression && VALUE_PATH.test(node)) out.push(node.slice(1));
+    return;
+  }
+  if (Array.isArray(node)) {
+    node.forEach((item) => collectMatchFields(item, inExpression, out));
+    return;
+  }
+  if (typeof node !== "object" || node === null) return;
+  for (const [key, value] of Object.entries(node)) {
+    if (!inExpression && !key.startsWith("$")) out.push(key);
+    collectMatchFields(value, inExpression || key === "$expr", out);
+  }
+}
+
+function referencedFields(metric, part) {
+  const out = [];
+  if (part === "valueExpr") collectValueFields(metric.valueExpr, out);
+  else collectMatchFields(metric.match, false, out);
+  return out;
 }
 
 function findForbiddenOperator(node) {
@@ -157,15 +191,31 @@ export function parseMetricsDefinition(raw, envName) {
     if (new Set(metric.dimensions).size !== metric.dimensions.length) {
       throw new Error(`Invalid metrics definition in ${envName}: metrics.${index}.dimensions: duplicate dimension`);
     }
+    for (const field of metric.allowDimensions) {
+      if (!metric.dimensions.includes(field)) {
+        throw new Error(
+          `Invalid metrics definition in ${envName}: metrics.${index}.allowDimensions: field "${field}" is not a dimension of metric "${metric.name}"`
+        );
+      }
+    }
     for (const field of metric.dimensions) {
       const problem = dimensionProblem(field);
       if (!problem) continue;
+      if (!problem.reserved && metric.allowDimensions.includes(field)) continue;
       const detail = problem.reserved
         ? `field "${field}" in metric "${metric.name}": ${problem.reason}`
         : `field "${field}" is not allowed as a dimension in metric "${metric.name}": ${problem.reason}`;
       throw new Error(`Invalid metrics definition in ${envName}: metrics.${index}.dimensions: ${detail}`);
     }
     for (const part of ["valueExpr", "match"]) {
+      for (const field of referencedFields(metric, part)) {
+        const reason = fieldProblem(field);
+        if (reason) {
+          throw new Error(
+            `Invalid metrics definition in ${envName}: metrics.${index}.${part}: field "${field}" is not allowed in metric "${metric.name}": ${reason}`
+          );
+        }
+      }
       const forbidden = findForbiddenOperator(metric[part]);
       if (forbidden) {
         throw new Error(
@@ -244,7 +294,7 @@ export function buildMetricPipeline(metric, range, timezone, maxRows) {
   });
   return [
     { $match: windowMatch(metric, range, timezone) },
-    { $group: { _id: id, value: { $sum: metric.valueExpr ?? 1 } } },
+    { $group: { _id: id, value: { $sum: metric.valueExpr ?? 1 }, count: { $sum: 1 } } },
     { $sort: sort },
     { $limit: maxRows + 1 },
   ];

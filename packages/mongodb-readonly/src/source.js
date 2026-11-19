@@ -5,6 +5,7 @@ import {
   buildMetricPipeline,
   guardMetric,
   metricKey,
+  overriddenDimensions,
 } from "./metrics.js";
 import { addDays, buildWindows, isPartial, parseRange, todayIn } from "./period.js";
 
@@ -14,6 +15,7 @@ const MAX_TIME_MS = 60000;
 const HEALTH_MAX_TIME_MS = 15000;
 const HEALTH_WINDOW_DAYS = 90;
 const DIMENSION_TEXT_LIMIT = 64;
+const OTHER_GROUP = "(other)";
 const AUTH_FAILURE_PATTERN = /authentication failed|AuthenticationFailed/i;
 
 function messageOf(error) {
@@ -106,6 +108,10 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
     details[`${key}.connected`] = status.connected;
     details[`${key}.metrics`] = config.metrics.length;
     details[`${key}.allowlistActive`] = Boolean(config.allowlist);
+    for (const metric of config.metrics) {
+      const overridden = overriddenDimensions(metric);
+      if (overridden.length > 0) details[`${key}.${metricKey(metric)}.overriddenDimensions`] = overridden;
+    }
     if (!config.allowlist) problems.push(`${key}: no allowlist: metrics may read any database`);
     if (!status.connected) {
       allConnected = false;
@@ -165,15 +171,20 @@ function dimensionsOf(metric, tuple) {
 }
 
 function dimensionText(raw) {
-  if (raw === undefined || raw === null) return "unknown";
   return String(raw)
     .slice(0, DIMENSION_TEXT_LIMIT)
     .replace(/[\ud800-\udbff]$/, "");
 }
 
+function scalarDimension(raw) {
+  if (raw === undefined || raw === null) return "unknown";
+  if (typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean") return dimensionText(raw);
+  return null;
+}
+
 function tooGranular(metric, rows) {
   if (metric.dimensions.length === 0) return false;
-  return new Set(rows.map((row) => JSON.stringify(row.tuple))).size > metric.maxDistinct;
+  return new Set(rows.map((row) => row.key)).size > metric.maxDistinct;
 }
 
 function readRows(metric, documents, windows, maxRows, notes) {
@@ -189,43 +200,97 @@ function readRows(metric, documents, windows, maxRows, notes) {
   for (const doc of docs) {
     const period = doc._id?.period;
     const value = toNumber(doc.value);
-    if (typeof period !== "string" || !known.has(period) || value === null) {
+    const count = toNumber(doc.count);
+    if (
+      typeof period !== "string" ||
+      !known.has(period) ||
+      value === null ||
+      count === null ||
+      !Number.isInteger(count) ||
+      count < 0
+    ) {
       ignored += 1;
       continue;
     }
-    const tuple = metric.dimensions.map((_, index) => dimensionText(doc._id[`d${index}`]));
-    rows.push({ period, tuple, value });
+    const raw = metric.dimensions.map((_, index) => doc._id[`d${index}`]);
+    const tuple = raw.map(scalarDimension);
+    const scalar = tuple.every((item) => item !== null);
+    const identity = raw.map((item, index) => (tuple[index] === null ? { raw: item } : tuple[index]));
+    rows.push({ period, tuple, scalar, key: JSON.stringify(identity), value, count });
   }
-  if (ignored > 0) notes.push(`${label}: ${ignored} group(s) ignored because the date or the value could not be read`);
+  if (ignored > 0) {
+    notes.push(`${label}: ${ignored} group(s) ignored because the date, the value or the count could not be read`);
+  }
   return rows;
+}
+
+function mergeRows(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const id = JSON.stringify([row.period, row.key]);
+    const group = groups.get(id);
+    if (group) {
+      group.value += row.value;
+      group.count += row.count;
+    } else {
+      groups.set(id, { ...row });
+    }
+  }
+  return [...groups.values()];
 }
 
 function seriesFor(metric, rows, windows, today, notes) {
   const label = metricKey(metric);
-  const groups = new Map();
-  for (const row of rows) {
-    const key = JSON.stringify(row.tuple);
-    if (!groups.has(key)) groups.set(key, { tuple: row.tuple, values: new Map() });
-    const values = groups.get(key).values;
-    values.set(row.period, (values.get(row.period) ?? 0) + row.value);
-  }
-  if (groups.size === 0) {
+  if (rows.length === 0) {
     notes.push(`${label}: no data returned for the period`);
-    return [
-      {
-        metric: metric.name,
-        unit: metric.unit,
-        dimensions: dimensionsOf(metric, metric.dimensions.map(() => "*")),
-        points: pointsFor(windows, new Map(), today),
-      },
-    ];
+    return { series: [failedSeries(metric, windows, today)], emitted: [], suppressed: 0 };
   }
-  return [...groups.values()].map((group) => ({
-    metric: metric.name,
-    unit: metric.unit,
-    dimensions: dimensionsOf(metric, group.tuple),
-    points: pointsFor(windows, group.values, today),
-  }));
+  const minSize = metric.minGroupSize;
+  const kept = new Map();
+  const others = new Map();
+  let suppressed = 0;
+  for (const group of mergeRows(rows)) {
+    if (group.scalar && group.count >= minSize) {
+      const id = JSON.stringify(group.tuple);
+      if (!kept.has(id)) kept.set(id, { tuple: group.tuple, values: new Map() });
+      const values = kept.get(id).values;
+      values.set(group.period, (values.get(group.period) ?? 0) + group.value);
+      continue;
+    }
+    suppressed += 1;
+    if (metric.dimensions.length === 0) continue;
+    const other = others.get(group.period) ?? { value: 0, count: 0 };
+    other.value += group.value;
+    other.count += group.count;
+    others.set(group.period, other);
+  }
+  const otherValues = new Map();
+  for (const [period, other] of others) {
+    if (other.count >= minSize) otherValues.set(period, other.value);
+  }
+  const groups = [...kept.values()];
+  if (otherValues.size > 0) {
+    groups.push({ tuple: metric.dimensions.map(() => OTHER_GROUP), values: otherValues });
+  }
+  if (suppressed > 0) {
+    const merged = otherValues.size > 0 ? `; merged into ${OTHER_GROUP}` : "";
+    notes.push(
+      `${label}: ${suppressed} group(s) suppressed because they have fewer than ${minSize} documents or non-scalar dimension values${merged}`
+    );
+  }
+  if (groups.length === 0 && metric.dimensions.length === 0) groups.push({ tuple: [], values: new Map() });
+  if (groups.length === 0) return { series: [failedSeries(metric, windows, today)], emitted: [], suppressed };
+  const emitted = [];
+  const series = groups.map((group) => {
+    for (const [period, value] of group.values) emitted.push({ tuple: group.tuple, period, value });
+    return {
+      metric: metric.name,
+      unit: metric.unit,
+      dimensions: dimensionsOf(metric, group.tuple),
+      points: pointsFor(windows, group.values, today),
+    };
+  });
+  return { series, emitted, suppressed };
 }
 
 function failedSeries(metric, windows, today) {
@@ -256,6 +321,7 @@ export async function collectSourceSnapshot(
   const evidence = [];
   const failed = [];
   const granular = [];
+  const suppressedCounts = [];
   for (const { key, config } of metricOrgs(clientManager)) {
     for (const metric of config.metrics) {
       const label = `${key}/${metricKey(metric)}`;
@@ -273,8 +339,10 @@ export async function collectSourceSnapshot(
           series.push(failedSeries(metric, windows, today));
           continue;
         }
-        series.push(...seriesFor(metric, rows, windows, today, notes));
-        for (const row of rows) {
+        const built = seriesFor(metric, rows, windows, today, notes);
+        series.push(...built.series);
+        if (built.suppressed > 0) suppressedCounts.push([label, built.suppressed]);
+        for (const row of built.emitted) {
           evidence.push([key, metric.name, metric.project ?? null, metric.unit, row.tuple, row.period, row.value]);
         }
       } catch (error) {
@@ -298,6 +366,7 @@ export async function collectSourceSnapshot(
         rows: evidence,
         failed: failed.sort(),
         granular: granular.sort(),
+        suppressed: suppressedCounts.sort(),
       })
     )
     .digest("hex");

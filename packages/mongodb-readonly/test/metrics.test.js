@@ -10,6 +10,7 @@ import {
   buildRangeCondition,
   guardMetric,
   metricKey,
+  overriddenDimensions,
 } from "../src/metrics.js";
 import { parseAllowlist } from "../src/allowlist.js";
 
@@ -47,6 +48,8 @@ test("parseMetricsDefinition applies defaults and keeps optional fields", () => 
     dimensions: ["plan"],
     project: "storefront",
     maxDistinct: 50,
+    minGroupSize: 5,
+    allowDimensions: [],
   });
   assert.deepEqual(parse([base()])[0].dimensions, []);
 });
@@ -163,6 +166,7 @@ test("buildMetricPipeline without match, valueExpr or dimensions counts document
           },
         },
         value: { $sum: 1 },
+        count: { $sum: 1 },
       },
     },
     { $sort: { "_id.period": 1 } },
@@ -190,6 +194,7 @@ test("buildMetricPipeline combines match, valueExpr, dimensions and the zone", (
   assert.equal(pipeline[1].$group._id.d0, "$plan");
   assert.equal(pipeline[1].$group._id.d1, "$buyer.country");
   assert.deepEqual(pipeline[1].$group.value, { $sum: { $multiply: ["$qty", "$price"] } });
+  assert.deepEqual(pipeline[1].$group.count, { $sum: 1 });
   assert.deepEqual(pipeline[2].$sort, { "_id.period": 1, "_id.d0": 1, "_id.d1": 1 });
   assert.equal(pipeline[3].$limit, 6);
 });
@@ -280,6 +285,29 @@ test("dimension fields that look like identifiers or personal data are refused n
     "userName",
     "user",
     "owner.user.plan",
+    "userid",
+    "customerid",
+    "uid",
+    "customerIds",
+    "customer_ids",
+    "fullname",
+    "fullName",
+    "nickname",
+    "nomecompleto",
+    "documento",
+    "mailbox",
+    "ipv4",
+    "ipv6",
+    "clientIpv4",
+    "clientIP",
+    "client_ip",
+    "senha",
+    "celular",
+    "birthDate",
+    "birth_date",
+    "nascimento",
+    "dataNascimento",
+    "guid",
   ];
   for (const field of refused) {
     assert.throws(() => parse([base({ dimensions: [field] })]), (error) => {
@@ -297,13 +325,16 @@ test("dimension fields that look like identifiers or personal data are refused n
     "country",
     "buyer.country",
     "shipping.state",
-    "paid",
     "planType",
     "payment.method",
     "description",
     "shipping",
-    "valid",
     "tier",
+    "channel",
+    "region",
+    "category",
+    "ipsum",
+    "tipo",
   ];
   for (const field of accepted) {
     assert.deepEqual(parse([base({ dimensions: [field] })])[0].dimensions, [field]);
@@ -365,4 +396,117 @@ test("guardMetric enforces the allowlist on collection and nested references", (
     /references "shop\.users" which is not allowed/
   );
   assert.throws(() => guardMetric({ allowlist: null }, metric, [{ $out: "x" }]), /not allowed in read-only mode/);
+});
+
+test("the identifier rule refuses segments ending in id or ids and accepts the others", () => {
+  for (const field of ["paid", "valid", "orderId", "orderIDs", "kids"]) {
+    assert.throws(() => parse([base({ dimensions: [field] })]), /not allowed as a dimension/);
+  }
+  for (const field of ["identifier", "idle", "idiom", "ship", "shipping", "recipient", "ipsum"]) {
+    assert.deepEqual(parse([base({ dimensions: [field] })])[0].dimensions, [field]);
+  }
+});
+
+test("minGroupSize defaults to 5, accepts 1 to 1000 integers and rejects the rest", () => {
+  assert.equal(parse([base()])[0].minGroupSize, 5);
+  assert.equal(parse([base({ minGroupSize: 1 })])[0].minGroupSize, 1);
+  assert.equal(parse([base({ minGroupSize: 1000 })])[0].minGroupSize, 1000);
+  for (const value of [0, 1001, -1, 2.5, "5", null]) {
+    assert.throws(() => parse([base({ minGroupSize: value })]), /metrics\.0\.minGroupSize/);
+  }
+});
+
+test("valueExpr field paths go through the same denylist", () => {
+  const refused = [
+    "$password",
+    "$cpf",
+    "$customer.email",
+    "$userId",
+    { $strLenCP: "$senha" },
+    { $sum: [1, { $multiply: ["$qty", { $cond: [{ $gt: ["$token", 0] }, 1, 0] }] }] },
+    { $concat: ["$a", "$owner.address.city"] },
+  ];
+  for (const valueExpr of refused) {
+    assert.throws(() => parse([base({ valueExpr })]), (error) => {
+      assert.match(error.message, /metrics\.0\.valueExpr: field "[^"]+" is not allowed in metric "orders"/);
+      assert.match(error.message, /looks like an (identifier|identifier or personal data) field/);
+      return true;
+    });
+  }
+  assert.throws(() => parse([base({ valueExpr: "$password" })]), /field "password"/);
+  assert.throws(() => parse([base({ valueExpr: { $strLenCP: "$senha" } })]), /field "senha"/);
+  const accepted = ["$total", "$order.total", { $multiply: ["$qty", "$price"] }, { $sum: ["$a", 2, "text", "$$ROOT"] }];
+  for (const valueExpr of accepted) {
+    assert.deepEqual(parse([base({ valueExpr })])[0].valueExpr, valueExpr);
+  }
+});
+
+test("match field names and expression paths go through the same denylist", () => {
+  const refused = [
+    { userId: 1 },
+    { "customer.email": { $exists: true } },
+    { $and: [{ status: "paid" }, { password: { $ne: null } }] },
+    { $or: [{ a: 1 }, { cpf: "1" }] },
+    { items: { $elemMatch: { token: "x" } } },
+    { $expr: { $eq: ["$senha", "x"] } },
+    { $expr: { $cond: { if: { $gt: ["$user.age", 1] }, then: true, else: false } } },
+    { _id: { $gt: 1 } },
+  ];
+  for (const match of refused) {
+    assert.throws(() => parse([base({ match })]), (error) => {
+      assert.match(error.message, /metrics\.0\.match: field "[^"]+" is not allowed in metric "orders"/);
+      return true;
+    });
+  }
+  const accepted = [
+    { status: "paid" },
+    { $and: [{ status: "paid" }, { qty: { $gt: 1 } }] },
+    { $or: [{ plan: "a" }, { "buyer.country": { $in: ["BR", "US"] } }] },
+    { $expr: { $cond: { if: { $gt: ["$qty", 1] }, then: true, else: false } } },
+    { note: "$password" },
+  ];
+  for (const match of accepted) {
+    assert.deepEqual(parse([base({ match })])[0].match, match);
+  }
+});
+
+test("allowDimensions lets a denylisted dimension through but nothing else", () => {
+  assert.throws(() => parse([base({ dimensions: ["planName"] })]), /"planName" is not allowed as a dimension/);
+  const [metric] = parse([base({ dimensions: ["planName", "country"], allowDimensions: ["planName"] })]);
+  assert.deepEqual(metric.dimensions, ["planName", "country"]);
+  assert.deepEqual(metric.allowDimensions, ["planName"]);
+  assert.equal(parse([base()])[0].allowDimensions.length, 0);
+  assert.throws(
+    () => parse([base({ dimensions: ["planName", "userId"], allowDimensions: ["planName"] })]),
+    /"userId" is not allowed as a dimension/
+  );
+  assert.throws(
+    () => parse([base({ dimensions: ["plan"], allowDimensions: ["planName"] })]),
+    /metrics\.0\.allowDimensions: field "planName" is not a dimension of metric "orders"/
+  );
+  assert.throws(
+    () => parse([base({ dimensions: ["project"], allowDimensions: ["project"] })]),
+    /"project" is a reserved dimension name/
+  );
+  assert.throws(
+    () => parse([base({ dimensions: ["planName"], allowDimensions: ["planName"], valueExpr: "$password" })]),
+    /metrics\.0\.valueExpr: field "password"/
+  );
+  assert.throws(
+    () => parse([base({ dimensions: ["planName"], allowDimensions: ["planName"], match: { userId: 1 } })]),
+    /metrics\.0\.match: field "userId"/
+  );
+  assert.throws(() => parse([base({ allowDimensions: ["a b"] })]), /metrics\.0\.allowDimensions\.0/);
+  assert.throws(
+    () => parse([base({ allowDimensions: ["a", "b", "c", "d", "e", "f"] })]),
+    /metrics\.0\.allowDimensions/
+  );
+});
+
+test("overriddenDimensions lists only the allowed fields that the denylist would have refused", () => {
+  const [metric] = parse([
+    base({ dimensions: ["planName", "country", "paid"], allowDimensions: ["planName", "country", "paid"] }),
+  ]);
+  assert.deepEqual(overriddenDimensions(metric), ["planName", "paid"]);
+  assert.deepEqual(overriddenDimensions(parse([base()])[0]), []);
 });
