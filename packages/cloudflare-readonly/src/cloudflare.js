@@ -1,0 +1,86 @@
+import { CloudflareApiError, isAuthError } from "./client.js";
+import { messageOf, monthWindows } from "./util.js";
+
+export const TRAFFIC_QUERY = `query ZoneTraffic($zoneTag: string, $from: string, $to: string) {
+  viewer {
+    zones(filter: { zoneTag: $zoneTag }) {
+      httpRequests1dGroups(limit: 10000, orderBy: [date_ASC], filter: { date_geq: $from, date_leq: $to }) {
+        dimensions { date }
+        sum { requests cachedRequests pageViews bytes threats }
+        uniq { uniques }
+      }
+    }
+  }
+}`;
+
+export const TRAFFIC_METRICS = [
+  { metric: "requests", field: "requests", unit: "requests" },
+  { metric: "cached_requests", field: "cachedRequests", unit: "requests" },
+  { metric: "page_views", field: "pageViews", unit: "pageviews" },
+  { metric: "unique_visitors_daily_sum", field: "uniques", unit: "visitors" },
+  { metric: "threats", field: "threats", unit: "threats" },
+  { metric: "bytes", field: "bytes", unit: "bytes" },
+];
+
+function numberOf(value) {
+  return Number.isFinite(value) ? value : 0;
+}
+
+function toDay(row) {
+  return {
+    date: row.dimensions?.date ?? null,
+    requests: numberOf(row.sum?.requests),
+    cachedRequests: numberOf(row.sum?.cachedRequests),
+    pageViews: numberOf(row.sum?.pageViews),
+    uniques: numberOf(row.uniq?.uniques),
+    threats: numberOf(row.sum?.threats),
+    bytes: numberOf(row.sum?.bytes),
+  };
+}
+
+export async function fetchZone(client, zoneTag) {
+  const zone = await client.get(`/zones/${encodeURIComponent(zoneTag)}`);
+  return {
+    zoneTag,
+    name: zone?.name ?? null,
+    status: zone?.status ?? null,
+    plan: zone?.plan?.name ?? null,
+  };
+}
+
+export async function fetchTraffic(client, zoneTag, from, to) {
+  const windows = monthWindows(from, to);
+  const days = [];
+  const failed = [];
+  const loaded = [];
+  for (let index = 0; index < windows.length; index++) {
+    const window = windows[index];
+    try {
+      const data = await client.graphql(TRAFFIC_QUERY, { zoneTag, from: window.from, to: window.to });
+      const zone = data?.viewer?.zones?.[0];
+      if (!zone) {
+        throw new CloudflareApiError("zone not returned by the analytics API: unknown zone or token without access");
+      }
+      const rows = (zone.httpRequests1dGroups ?? []).filter((row) => typeof row.dimensions?.date === "string");
+      days.push(...rows.map(toDay));
+      loaded.push({ ...window, rowCount: rows.length });
+    } catch (error) {
+      const message = messageOf(error);
+      if (isAuthError(error)) {
+        for (const rest of windows.slice(index)) failed.push({ ...rest, message });
+        break;
+      }
+      failed.push({ ...window, message });
+    }
+  }
+  days.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  return { windows, days, loaded, failed };
+}
+
+export function sumDays(days) {
+  const totals = { requests: 0, cachedRequests: 0, pageViews: 0, uniques: 0, threats: 0, bytes: 0 };
+  for (const day of days) {
+    for (const key of Object.keys(totals)) totals[key] += day[key];
+  }
+  return totals;
+}
