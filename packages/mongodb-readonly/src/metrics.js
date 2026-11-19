@@ -236,9 +236,23 @@ function inspectPart(metric, part) {
   return { fields, problem };
 }
 
-function sameShape(a, b) {
-  const dimensions = (metric) => JSON.stringify([...metric.dimensions].sort());
-  return dimensions(a) === dimensions(b) && a.minGroupSize === b.minGroupSize;
+const SHARED_COLLECTION_FIELDS = [
+  "dimensions",
+  "minGroupSize",
+  "match",
+  "granularity",
+  "dateField",
+  "maxDistinct",
+  "allowDimensions",
+  "project",
+];
+
+function shapeDifference(a, b) {
+  const comparable = (metric, field) => {
+    const value = metric[field];
+    return JSON.stringify(Array.isArray(value) ? [...value].sort() : value ?? null);
+  };
+  return SHARED_COLLECTION_FIELDS.find((field) => comparable(a, field) !== comparable(b, field)) ?? null;
 }
 
 export function metricKey(metric) {
@@ -294,11 +308,12 @@ export function parseMetricsDefinition(raw, envName) {
     }
     const collection = `${metric.database}.${metric.collection}`;
     const owner = collections.get(collection);
-    if (owner && !sameShape(owner, metric)) {
+    const difference = owner ? shapeDifference(owner, metric) : null;
+    if (difference) {
       fail(
         index,
         "collection",
-        `collection "${collection}" is already used by metric "${metricKey(owner)}"; metrics on the same collection need identical dimensions and minGroupSize`
+        `metrics "${metricKey(owner)}" and "${metricKey(metric)}" both use collection "${collection}" but differ in ${difference}; metrics on the same collection may differ only in name, unit and valueExpr`
       );
     }
     if (!owner) collections.set(collection, metric);

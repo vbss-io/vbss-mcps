@@ -88,7 +88,7 @@ test("parseMetricsDefinition reports a non-object root", () => {
 test("parseMetricsDefinition rejects duplicates and script operators", () => {
   assert.throws(() => parse([base(), base()]), /metrics\.1: duplicate metric "orders"/);
   assert.throws(() => parse([base({ project: "a" }), base({ project: "a" })]), /duplicate metric "orders@a"/);
-  assert.equal(parse([base({ project: "a" }), base({ project: "b" })]).length, 2);
+  assert.equal(parse([base({ project: "a" }), base({ project: "b", collection: "refunds" })]).length, 2);
   assert.throws(() => parse([base({ dimensions: ["plan", "plan"] })]), /duplicate dimension/);
   assert.throws(
     () => parse([base({ match: { $where: "this.a > 1" } })]),

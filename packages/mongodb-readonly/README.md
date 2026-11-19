@@ -143,7 +143,7 @@ Campos de cada métrica:
 - `allowDimensions`: lista explícita, escrita pelo operador (nunca por agente), de campos de `dimensions` que passam pela lista de recusa (veja abaixo). Cada campo precisa estar em `dimensions`.
 - `project`: id do projeto; vai em `dimensions.project` da série.
 - `name` + `project` é único em todas as orgs. `project` é nome de dimensão reservado (qualquer caixa): declarar `project` em `dimensions` derruba o servidor na inicialização.
-- Uma collection (`database` + `collection`) só pode ser usada por mais de uma métrica da mesma org se todas tiverem as mesmas `dimensions` (em qualquer ordem) e o mesmo `minGroupSize`; senão a inicialização falha citando a collection e a métrica que já a usa. Isso impede subtrair o total de uma métrica da soma por dimensão de outra para isolar um grupo pequeno.
+- Uma collection (`database` + `collection`) só pode ser usada por mais de uma métrica da mesma org se elas diferirem apenas em `name`, `unit` e `valueExpr`: `dimensions` (em qualquer ordem), `minGroupSize`, `match`, `granularity`, `dateField`, `maxDistinct`, `allowDimensions` e `project` precisam ser idênticos. Senão a inicialização falha citando as duas métricas, a collection e o campo que difere. Isso impede subtrair uma métrica de outra (total menos soma por dimensão, filtro mais largo menos filtro mais estreito, mês menos dias emitidos) para isolar um grupo pequeno.
 
 Lista branca de operadores (`valueExpr` e `match`):
 

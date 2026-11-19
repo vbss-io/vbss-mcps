@@ -398,30 +398,50 @@ test("B: every field path goes through the denylist, dateField included", () => 
   assert.equal(parse([base({ dateField: "paymentDate" })])[0].dateField, "paymentDate");
 });
 
-test("C: a collection is used by at most one metric shape per organization", () => {
+test("C: metrics sharing a collection may differ only in name, unit and valueExpr", () => {
+  const refused = [
+    [{ dimensions: ["plan"] }, "dimensions"],
+    [{ minGroupSize: 10 }, "minGroupSize"],
+    [{ match: { status: "refunded" } }, "match"],
+    [{ granularity: "day" }, "granularity"],
+    [{ dateField: "paymentDate" }, "dateField"],
+    [{ maxDistinct: 10 }, "maxDistinct"],
+    [{ project: "other" }, "project"],
+  ];
+  const first = base({ name: "paid_total", match: { status: "paid" }, project: "store" });
+  for (const [overrides, field] of refused) {
+    const second = base({ name: "second", match: { status: "paid" }, project: "store", ...overrides });
+    assert.throws(
+      () => parse([first, second]),
+      (error) => {
+        assert.match(error.message, /metrics\.1\.collection: /);
+        assert.ok(
+          error.message.includes(`metrics "paid_total@store" and "${second.project ? `second@${second.project}` : "second"}"`),
+          error.message
+        );
+        assert.ok(error.message.includes(`both use collection "shop.orders" but differ in ${field}`), error.message);
+        assert.match(error.message, /may differ only in name, unit and valueExpr/);
+        return true;
+      },
+      field
+    );
+  }
   assert.throws(
-    () => parse([base({ name: "total" }), base({ name: "by_plan", dimensions: ["plan"] })]),
-    (error) => {
-      assert.match(error.message, /metrics\.1\.collection: collection "shop\.orders" is already used by metric "total"/);
-      assert.match(error.message, /identical dimensions and minGroupSize/);
-      return true;
-    }
+    () => parse([base({ name: "a" }), base({ name: "b", match: { status: "paid" } })]),
+    /metrics "a" and "b" both use collection "shop\.orders" but differ in match/
   );
   assert.throws(
-    () => parse([base({ name: "a", dimensions: ["plan"] }), base({ name: "b", dimensions: ["plan"], minGroupSize: 10 })]),
-    /metrics\.1\.collection: collection "shop\.orders" is already used by metric "a"/
-  );
-  assert.throws(
-    () => parse([base({ name: "a", project: "x" }), base({ name: "b", dimensions: ["region"] })]),
-    /already used by metric "a@x"/
+    () => parse([base({ name: "a", dimensions: ["plan"], allowDimensions: [] }), base({ name: "b", dimensions: ["planName"], allowDimensions: ["planName"] })]),
+    /differ in dimensions/
   );
   const shared = parse([
-    base({ name: "revenue", valueExpr: "$amount", dimensions: ["plan", "region"] }),
-    base({ name: "orders", dimensions: ["region", "plan"] }),
+    base({ name: "revenue", unit: "BRL", valueExpr: "$amount", match: { status: "paid" }, dimensions: ["plan", "region"] }),
+    base({ name: "orders", unit: "count", match: { status: "paid" }, dimensions: ["region", "plan"] }),
+    base({ name: "average_base", unit: "BRL", valueExpr: { $divide: ["$amount", 100] }, match: { status: "paid" }, dimensions: ["plan", "region"] }),
     base({ name: "other_db", database: "archive", dimensions: ["status"] }),
-    base({ name: "other_collection", collection: "refunds", minGroupSize: 20 }),
+    base({ name: "other_collection", collection: "refunds", granularity: "day", minGroupSize: 20 }),
   ]);
-  assert.equal(shared.length, 4);
+  assert.equal(shared.length, 5);
 });
 
 test("C: the snapshot emits only value, never the internal document count", async () => {
