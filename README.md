@@ -10,6 +10,11 @@ Public, reusable MCP (Model Context Protocol) servers by VBSS. Each server is pu
 | [`@vbss-ai/mcp-mongodb-readonly`](packages/mongodb-readonly) | Read-only multi-org MongoDB / Cosmos Mongo API | 20+ |
 | [`@vbss-ai/mcp-mysql-readonly`](packages/mysql-readonly) | Read-only multi-org MySQL reports/KPIs | 20+ |
 | [`@vbss-ai/mcp-postgres-readonly`](packages/postgres-readonly) | Read-only multi-org PostgreSQL reports/KPIs | 20+ |
+| [`@vbss-ai/mcp-local-data-readonly`](packages/local-data-readonly) | Read-only datasets from a local folder of CSV/JSON exports | 22+ |
+| [`@vbss-ai/mcp-cloudflare-readonly`](packages/cloudflare-readonly) | Read-only Cloudflare zone traffic analytics | 22+ |
+| [`@vbss-ai/mcp-vercel-readonly`](packages/vercel-readonly) | Read-only Vercel projects and deployments | 22+ |
+| [`@vbss-ai/mcp-google-analytics-readonly`](packages/google-analytics-readonly) | Read-only GA4 Data API reports | 22+ |
+| [`@vbss-ai/mcp-search-console-readonly`](packages/search-console-readonly) | Read-only Google Search Console search analytics | 22+ |
 
 ## Usage
 
