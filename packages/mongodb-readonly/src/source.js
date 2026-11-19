@@ -20,6 +20,7 @@ const DIMENSION_TEXT_LIMIT = 64;
 const OTHER_GROUP = "(other)";
 const REAL_OTHER = "(other: value)";
 const WITHHELD_NOTE = "current month withheld until it closes";
+const NO_DATA_NOTE = "no publishable data for this period";
 const AUTH_FAILURE_PATTERN = /authentication failed|AuthenticationFailed/i;
 
 function messageOf(error) {
@@ -218,7 +219,7 @@ function readRows(metric, documents, windows, maxRows, notes) {
     notes.push(`${label}: more than ${maxRows} groups returned, the result was truncated and totals may be incomplete`);
   }
   const rows = [];
-  let ignored = 0;
+  let ignored = false;
   for (const doc of docs) {
     const period = doc._id?.period;
     const value = toNumber(doc.value);
@@ -231,7 +232,7 @@ function readRows(metric, documents, windows, maxRows, notes) {
       !Number.isInteger(count) ||
       count < 0
     ) {
-      ignored += 1;
+      ignored = true;
       continue;
     }
     const raw = metric.dimensions.map((_, index) => doc._id[`d${index}`]);
@@ -240,9 +241,7 @@ function readRows(metric, documents, windows, maxRows, notes) {
     const identity = raw.map((item, index) => (tuple[index] === null ? { raw: item } : tuple[index]));
     rows.push({ period, tuple, scalar, key: JSON.stringify(identity), value, count });
   }
-  if (ignored > 0) {
-    notes.push(`${label}: ${ignored} group(s) ignored because the date, the value or the count could not be read`);
-  }
+  if (ignored) notes.push(`${label}: groups ignored because the date, the value or the count could not be read`);
   return rows;
 }
 
@@ -261,16 +260,11 @@ function mergeRows(rows) {
   return [...groups.values()];
 }
 
-function seriesFor(metric, rows, view, notes) {
-  const label = metricKey(metric);
-  if (rows.length === 0) {
-    notes.push(`${label}: no data returned for the period`);
-    return { series: [failedSeries(metric, view)], emitted: [], suppressed: 0 };
-  }
+function seriesFor(metric, rows, view) {
+  if (rows.length === 0) return { series: [failedSeries(metric, view)], emitted: [] };
   const minSize = metric.minGroupSize;
   const kept = new Map();
   const others = new Map();
-  let suppressed = 0;
   for (const group of mergeRows(rows)) {
     if (group.scalar && group.count >= minSize) {
       const id = JSON.stringify(group.tuple);
@@ -279,7 +273,6 @@ function seriesFor(metric, rows, view, notes) {
       values.set(group.period, (values.get(group.period) ?? 0) + group.value);
       continue;
     }
-    suppressed += 1;
     if (metric.dimensions.length === 0) continue;
     const other = others.get(group.period) ?? { value: 0, count: 0 };
     other.value += group.value;
@@ -294,14 +287,8 @@ function seriesFor(metric, rows, view, notes) {
   if (otherValues.size > 0) {
     groups.push({ tuple: metric.dimensions.map(() => OTHER_GROUP), values: otherValues });
   }
-  if (suppressed > 0) {
-    const merged = otherValues.size > 0 ? `; merged into ${OTHER_GROUP}` : "";
-    notes.push(
-      `${label}: ${suppressed} group(s) suppressed because they have fewer than ${minSize} documents or non-scalar dimension values${merged}`
-    );
-  }
   if (groups.length === 0 && metric.dimensions.length === 0) groups.push({ tuple: [], values: new Map() });
-  if (groups.length === 0) return { series: [failedSeries(metric, view)], emitted: [], suppressed };
+  if (groups.length === 0) return { series: [failedSeries(metric, view)], emitted: [] };
   const emitted = [];
   const series = groups.map((group) => {
     for (const [period, value] of group.values) emitted.push({ tuple: group.tuple, period, value });
@@ -312,7 +299,12 @@ function seriesFor(metric, rows, view, notes) {
       points: pointsFor(view.windows, group.values, view.today, view.withheld),
     };
   });
-  return { series, emitted, suppressed };
+  return { series, emitted };
+}
+
+function hasUnpublishedPoint(series, queried) {
+  const starts = new Set(queried.map((window) => window.from));
+  return series.some((item) => item.points.some((point) => point.value === null && starts.has(point.from)));
 }
 
 function failedSeries(metric, view) {
@@ -360,7 +352,6 @@ export async function collectSourceSnapshot(
   const evidence = [];
   const failed = [];
   const granular = [];
-  const suppressedCounts = [];
   let periodFrom = range.fromDay;
   let periodTo = range.toDay;
   let planned = false;
@@ -394,9 +385,9 @@ export async function collectSourceSnapshot(
           series.push(failedSeries(metric, view));
           continue;
         }
-        const built = seriesFor(metric, rows, view, notes);
+        const built = seriesFor(metric, rows, view);
         series.push(...built.series);
-        if (built.suppressed > 0) suppressedCounts.push([label, built.suppressed]);
+        if (hasUnpublishedPoint(built.series, queried)) notes.push(`${metricKey(metric)}: ${NO_DATA_NOTE}`);
         for (const row of built.emitted) {
           evidence.push([key, metric.name, metric.project ?? null, metric.unit, row.tuple, row.period, row.value]);
         }
@@ -422,7 +413,6 @@ export async function collectSourceSnapshot(
         rows: evidence,
         failed: failed.sort(),
         granular: granular.sort(),
-        suppressed: suppressedCounts.sort(),
       })
     )
     .digest("hex");

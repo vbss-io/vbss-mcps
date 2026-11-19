@@ -755,3 +755,58 @@ test("G: short denylist tokens are refused at the start or end of a segment, not
   assert.throws(() => parse([base({ dateField: "pixAt" })]), /metrics\.0\.dateField/);
   assert.throws(() => parse([base({ valueExpr: "$amountssn" })]), /metrics\.0\.valueExpr/);
 });
+
+async function rowsSnapshot(metrics, rows, range = { from: "2026-09-01", to: "2026-10-31" }) {
+  const { manager } = makeManager([org("demo", "shop", { metrics: parse(metrics) })], { aggregateResult: () => rows });
+  return collectSourceSnapshot(manager, range, { now: CLOSED });
+}
+
+const NO_DATA = "orders: no publishable data for this period";
+
+test("H: a period with no documents and one with 1..k-1 documents produce the same snapshot and note", async () => {
+  const plain = [base()];
+  const october = { _id: { period: "2026-10" }, value: 50, count: 5 };
+  const empty = await rowsSnapshot(plain, [october]);
+  for (const small of [1, 2, 4]) {
+    const suppressed = await rowsSnapshot(plain, [{ _id: { period: "2026-09" }, value: 7 * small, count: small }, october]);
+    assert.deepEqual(suppressed, empty, `count ${small}`);
+  }
+  assert.deepEqual(empty.notes, [NO_DATA]);
+
+  const dimensioned = [base({ dimensions: ["plan"] })];
+  const pro = (period) => ({ _id: { period, d0: "pro" }, value: 100, count: 10 });
+  const baseline = await rowsSnapshot(dimensioned, [pro("2026-10")]);
+  const variants = [
+    [pro("2026-10"), { _id: { period: "2026-09", d0: "free" }, value: 3, count: 1 }],
+    [pro("2026-10"), { _id: { period: "2026-09", d0: "free" }, value: 3, count: 2 }, { _id: { period: "2026-09", d0: "gold" }, value: 9, count: 2 }],
+    [pro("2026-10"), { _id: { period: "2026-10", d0: "tiny" }, value: 1, count: 1 }],
+  ];
+  for (const rows of variants) assert.deepEqual(await rowsSnapshot(dimensioned, rows), baseline, JSON.stringify(rows));
+  assert.deepEqual(baseline.notes, [NO_DATA]);
+
+  const nothing = await rowsSnapshot(dimensioned, []);
+  const allSmall = await rowsSnapshot(dimensioned, [
+    { _id: { period: "2026-09", d0: "a" }, value: 1, count: 1 },
+    { _id: { period: "2026-10", d0: "b" }, value: 2, count: 3 },
+  ]);
+  assert.deepEqual(allSmall, nothing);
+  assert.deepEqual(nothing.notes, [NO_DATA]);
+});
+
+test("H: notes never carry a count of suppressed groups and stay silent when every point is published", async () => {
+  const dimensioned = [base({ dimensions: ["plan"] })];
+  const rows = [
+    { _id: { period: "2026-09", d0: "pro" }, value: 100, count: 10 },
+    { _id: { period: "2026-10", d0: "pro" }, value: 100, count: 10 },
+    { _id: { period: "2026-10", d0: "rare" }, value: 1, count: 1 },
+  ];
+  const snapshot = await rowsSnapshot(dimensioned, rows);
+  assert.deepEqual(snapshot.notes, []);
+  const many = await rowsSnapshot(dimensioned, [
+    ...rows,
+    ...["a", "b", "c", "d", "e"].map((plan) => ({ _id: { period: "2026-09", d0: plan }, value: 1, count: 1 })),
+  ]);
+  assert.deepEqual(many.series.map((series) => series.dimensions.plan), ["(other)", "pro"]);
+  assert.deepEqual(many.notes, [NO_DATA]);
+  for (const note of many.notes) assert.doesNotMatch(note, /\d|suppress|group/);
+});

@@ -149,7 +149,7 @@ test("source_snapshot output follows the contract: aggregates, completeness, nul
   assert.deepEqual(snapshot.period, { from: "2026-09-01", to: "2026-11-30" });
   assert.equal(snapshot.generatedAt, NOW.toISOString());
   assert.equal(snapshot.rawRef, null);
-  assert.deepEqual(snapshot.notes, [WITHHELD]);
+  assert.deepEqual(snapshot.notes, [WITHHELD, "orders_revenue@storefront: no publishable data for this period", "signups: no publishable data for this period"]);
   assert.deepEqual(Object.keys(snapshot).sort(), [
     "contractVersion",
     "generatedAt",
@@ -223,15 +223,15 @@ test("source_snapshot reports empty metrics as unknown with a note", async () =>
   assert.deepEqual(snapshot.series[0].points, [
     { from: "2026-11-01", to: "2026-11-30", value: null, completeness: "partial" },
   ]);
-  assert.deepEqual(snapshot.notes, [WITHHELD, "signups: no data returned for the period"]);
+  assert.deepEqual(snapshot.notes, [WITHHELD, "signups: no publishable data for this period"]);
 
   const closed = parseText(await server.call("source_snapshot", { from: "2026-10-01", to: "2026-10-31" }));
   assert.deepEqual(closed.series[0].points, [
     { from: "2026-10-01", to: "2026-10-31", value: null, completeness: "unknown" },
   ]);
   assert.deepEqual(closed.notes, [
-    "orders_revenue@storefront: no data returned for the period",
-    "signups: no data returned for the period",
+    "orders_revenue@storefront: no publishable data for this period",
+    "signups: no publishable data for this period",
   ]);
 });
 
@@ -246,7 +246,7 @@ test("source_snapshot ignores unreadable groups and truncates oversized results"
   const { server } = setup({ managerOptions: { rows: { orders: rows, users: [] } }, maxDocs: 4 });
   const snapshot = parseText(await server.call("source_snapshot", { from: "2026-10-01", to: "2026-10-31" }));
   assert.match(snapshot.notes.join("|"), /orders_revenue@storefront: more than 4 groups returned, the result was truncated/);
-  assert.match(snapshot.notes.join("|"), /orders_revenue@storefront: 3 group\(s\) ignored because the date, the value or the count could not be read/);
+  assert.match(snapshot.notes.join("|"), /orders_revenue@storefront: groups ignored because the date, the value or the count could not be read/);
   const pro = snapshot.series.find((series) => series.dimensions.plan === "pro");
   assert.deepEqual(pro.points, [{ from: "2026-10-01", to: "2026-10-31", value: 5, completeness: "complete" }]);
 });
@@ -266,7 +266,11 @@ test("source_snapshot never queries a metric outside the allowlist and reports i
   const snapshot = parseText(await server.call("source_snapshot", { from: "2026-09-01", to: "2026-11-18" }));
   assert.deepEqual(calls.filter((entry) => entry.startsWith("aggregate:")), ["aggregate:shop.orders"]);
   assert.equal(pipelines.length, 1);
-  assert.deepEqual(snapshot.notes, [WITHHELD, 'demo/signups: Collection "shop.users" is not allowed by MONGO_DEMO_ALLOW']);
+  assert.deepEqual(snapshot.notes, [
+    WITHHELD,
+    "orders_revenue@storefront: no publishable data for this period",
+    'demo/signups: Collection "shop.users" is not allowed by MONGO_DEMO_ALLOW',
+  ]);
   const signups = snapshot.series.find((series) => series.metric === "signups");
   assert.equal(signups.points.every((point) => point.value === null && point.completeness === "unknown"), true);
   const revisionWith = snapshot.revision;
@@ -286,7 +290,7 @@ test("source_snapshot turns a failing aggregation into a note and an unknown ser
     managerOptions: { aggregateError: (pipeline, db, collection) => (collection === "users" ? new Error("boom") : null) },
   });
   const snapshot = parseText(await server.call("source_snapshot", { from: "2026-09-01", to: "2026-11-18" }));
-  assert.deepEqual(snapshot.notes, [WITHHELD, "demo/signups: boom"]);
+  assert.deepEqual(snapshot.notes, [WITHHELD, "orders_revenue@storefront: no publishable data for this period", "demo/signups: boom"]);
   assert.equal(snapshot.series.find((series) => series.metric === "signups").points[0].value, null);
 });
 
@@ -406,6 +410,7 @@ test("source tools default to the system clock", async () => {
 });
 
 const FULL = { from: "2026-09-01", to: "2026-10-31" };
+const NO_DATA = "orders: no publishable data for this period";
 
 async function snapshotWith({ metrics, rows, orgKey = "demo", range = FULL, maxDocs = 1000 }) {
   const { manager } = makeManager([org(orgKey, "shop", { metrics })], {
@@ -446,7 +451,7 @@ test("source_snapshot allows exactly maxDistinct dimension combinations and refu
     allowed.series.map((series) => series.dimensions.plan),
     ["plan-0", "plan-1", "plan-2"]
   );
-  assert.deepEqual(allowed.notes, []);
+  assert.deepEqual(allowed.notes, [NO_DATA]);
 
   const refused = await snapshotWith({ metrics, rows: { orders: planRows(4) } });
   assert.equal(refused.series.length, 1);
@@ -639,9 +644,7 @@ test("source_snapshot never emits one person's data for innocently named daily d
   assert.equal(snapshot.series.length, 1);
   assert.deepEqual(snapshot.series[0].dimensions, { label: "*", ref: "*" });
   assert.equal(snapshot.series[0].points.every((point) => point.value === null && point.completeness === "unknown"), true);
-  assert.deepEqual(snapshot.notes, [
-    "orders: 1 group(s) suppressed because they have fewer than 5 documents or non-scalar dimension values",
-  ]);
+  assert.deepEqual(snapshot.notes, [NO_DATA]);
 });
 
 test("source_snapshot emits a group at exactly minGroupSize documents and suppresses one fewer", async () => {
@@ -653,19 +656,18 @@ test("source_snapshot emits a group at exactly minGroupSize documents and suppre
   assert.deepEqual(snapshot.series.map((series) => series.dimensions.plan), ["pro"]);
   assert.equal(snapshot.series[0].points.find((point) => point.from === "2026-10-01").value, 50);
   assert.equal(allText(snapshot).includes("free"), false);
-  assert.equal(snapshot.notes.length, 1);
-  assert.match(snapshot.notes[0], /1 group\(s\) suppressed because they have fewer than 5 documents/);
+  assert.deepEqual(snapshot.notes, [NO_DATA]);
 
   const custom = await snapshotWith({ metrics: define({ minGroupSize: 3 }), rows: { orders: rows } });
   assert.deepEqual(custom.series.map((series) => series.dimensions.plan), ["free", "pro"]);
-  assert.deepEqual(custom.notes, []);
+  assert.deepEqual(custom.notes, [NO_DATA]);
 
   const one = await snapshotWith({
     metrics: define({ minGroupSize: 1 }),
     rows: { orders: [{ _id: { period: "2026-10", d0: "solo" }, value: 1, count: 1 }] },
   });
   assert.deepEqual(one.series.map((series) => series.dimensions.plan), ["solo"]);
-  assert.deepEqual(one.notes, []);
+  assert.deepEqual(one.notes, [NO_DATA]);
 });
 
 test("source_snapshot merges suppressed groups of a period into one (other) combination", async () => {
@@ -687,9 +689,7 @@ test("source_snapshot merges suppressed groups of a period into one (other) comb
   ]);
   const text = allText(snapshot);
   for (const hidden of ['"b"', '"c"', '"d"', '"z"']) assert.equal(text.includes(hidden), false);
-  assert.deepEqual(snapshot.notes, [
-    "orders: 4 group(s) suppressed because they have fewer than 5 documents or non-scalar dimension values; merged into (other)",
-  ]);
+  assert.deepEqual(snapshot.notes, [NO_DATA]);
 });
 
 test("source_snapshot nulls the (other) point when the merged groups are still below minGroupSize", async () => {
@@ -701,8 +701,7 @@ test("source_snapshot nulls the (other) point when the merged groups are still b
   const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
   assert.deepEqual(snapshot.series.map((series) => series.dimensions.plan), ["a"]);
   assert.equal(allText(snapshot).includes("(other)"), false);
-  assert.match(snapshot.notes[0], /2 group\(s\) suppressed/);
-  assert.equal(snapshot.notes[0].includes("merged"), false);
+  assert.deepEqual(snapshot.notes, [NO_DATA]);
 });
 
 test("source_snapshot applies minGroupSize to each period of a metric without dimensions", async () => {
@@ -718,9 +717,7 @@ test("source_snapshot applies minGroupSize to each period of a metric without di
     { from: "2026-09-01", to: "2026-09-30", value: null, completeness: "unknown" },
     { from: "2026-10-01", to: "2026-10-31", value: 50, completeness: "complete" },
   ]);
-  assert.deepEqual(snapshot.notes, [
-    "orders: 1 group(s) suppressed because they have fewer than 5 documents or non-scalar dimension values",
-  ]);
+  assert.deepEqual(snapshot.notes, [NO_DATA]);
 
   const allSmall = await snapshotWith({
     metrics,
@@ -745,10 +742,7 @@ test("source_snapshot suppresses arrays, objects and dates used as dimension val
   assert.equal(text.includes("2026-10-02T"), false);
   assert.deepEqual(snapshot.series.map((series) => series.dimensions.plan), ["(other)", "pro"]);
   assert.equal(snapshot.series[0].points.find((point) => point.from === "2026-10-01").value, 12);
-  assert.match(
-    snapshot.notes[0],
-    /3 group\(s\) suppressed because they have fewer than 5 documents or non-scalar dimension values; merged into \(other\)/
-  );
+  assert.deepEqual(snapshot.notes, [NO_DATA]);
 
   const alone = await snapshotWith({
     metrics: define({ minGroupSize: 1 }),
@@ -756,7 +750,7 @@ test("source_snapshot suppresses arrays, objects and dates used as dimension val
   });
   assert.equal(allText(alone).includes("1,2"), false);
   assert.equal(alone.series[0].dimensions.plan, "(other)");
-  assert.match(alone.notes[0], /1 group\(s\) suppressed/);
+  assert.deepEqual(alone.notes, [NO_DATA]);
 });
 
 test("source_snapshot keeps scalar dimension values: strings, numbers, booleans and null", async () => {
@@ -768,7 +762,7 @@ test("source_snapshot keeps scalar dimension values: strings, numbers, booleans 
   ];
   const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
   assert.deepEqual(snapshot.series.map((series) => series.dimensions.plan).sort(), ["7", "false", "pro", "unknown"]);
-  assert.deepEqual(snapshot.notes, []);
+  assert.deepEqual(snapshot.notes, [NO_DATA]);
 });
 
 test("source_snapshot sums counts of groups that collide after truncation before checking minGroupSize", async () => {
@@ -780,7 +774,7 @@ test("source_snapshot sums counts of groups that collide after truncation before
   assert.equal(snapshot.series.length, 1);
   assert.equal(snapshot.series[0].dimensions.plan, "z".repeat(64));
   assert.equal(snapshot.series[0].points.find((point) => point.from === "2026-10-01").value, 3);
-  assert.deepEqual(snapshot.notes, []);
+  assert.deepEqual(snapshot.notes, [NO_DATA]);
 });
 
 test("source_snapshot ignores groups whose count is missing or not a non-negative integer", async () => {
@@ -794,7 +788,7 @@ test("source_snapshot ignores groups whose count is missing or not a non-negativ
   ];
   const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
   assert.deepEqual(snapshot.series.map((series) => series.dimensions.plan), ["long", "ok"]);
-  assert.match(snapshot.notes.join("|"), /4 group\(s\) ignored because the date, the value or the count could not be read/);
+  assert.match(snapshot.notes.join("|"), /orders: groups ignored because the date, the value or the count could not be read/);
 });
 
 test("source_snapshot still refuses too many distinct combinations when the groups are small", async () => {
@@ -809,14 +803,15 @@ test("source_snapshot still refuses too many distinct combinations when the grou
   assert.equal(allText(snapshot).includes("person-"), false);
 });
 
-test("source_snapshot revision ignores suppressed values but reflects suppressed counts", async () => {
+test("source_snapshot revision ignores suppressed values and suppressed counts", async () => {
   const keep = { _id: { period: "2026-10", d0: "pro" }, value: 50, count: 6 };
   const small = (value) => ({ _id: { period: "2026-10", d0: "tiny" }, value, count: 1 });
   const first = await snapshotWith({ metrics: define(), rows: { orders: [keep, small(1)] } });
   const sameShape = await snapshotWith({ metrics: define(), rows: { orders: [keep, small(999)] } });
   const without = await snapshotWith({ metrics: define(), rows: { orders: [keep] } });
   assert.equal(first.revision, sameShape.revision);
-  assert.notEqual(first.revision, without.revision);
+  assert.equal(first.revision, without.revision);
+  assert.deepEqual(first, without);
 });
 
 test("an allowDimensions override still applies minGroupSize and maxDistinct", async () => {
