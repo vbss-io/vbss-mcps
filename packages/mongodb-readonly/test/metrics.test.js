@@ -7,7 +7,9 @@ import {
   buildMetricPipeline,
   buildLatestPipeline,
   buildDistinctPipeline,
+  buildNonDatePipeline,
   buildRangeCondition,
+  NON_DATE_LIMIT,
   guardMetric,
   metricKey,
   overriddenDimensions,
@@ -147,10 +149,7 @@ test("buildMetricPipeline without match, valueExpr or dimensions counts document
   assert.deepEqual(pipeline, [
     {
       $match: {
-        $or: [
-          { createdAt: { $gte: new Date("2026-09-01T00:00:00Z"), $lt: new Date("2026-11-19T00:00:00Z") } },
-          { createdAt: { $gte: "2026-09-01", $lt: "2026-11-19" } },
-        ],
+        createdAt: { $type: "date", $gte: new Date("2026-09-01T00:00:00Z"), $lt: new Date("2026-11-19T00:00:00Z") },
       },
     },
     {
@@ -159,9 +158,8 @@ test("buildMetricPipeline without match, valueExpr or dimensions counts document
           period: {
             $dateToString: {
               format: "%Y-%m",
-              date: { $convert: { input: "$createdAt", to: "date", onError: null, onNull: null } },
+              date: "$createdAt",
               timezone: "UTC",
-              onNull: null,
             },
           },
         },
@@ -185,7 +183,8 @@ test("buildMetricPipeline combines match, valueExpr, dimensions and the zone", (
   ]);
   const pipeline = buildMetricPipeline(metric, { fromDay: "2026-11-01", toDay: "2026-11-02" }, "America/Sao_Paulo", 5);
   assert.deepEqual(pipeline[0].$match.$and[1], { $or: [{ a: 1 }, { b: 2 }] });
-  assert.deepEqual(pipeline[0].$match.$and[0].$or[0].createdAt, {
+  assert.deepEqual(pipeline[0].$match.$and[0].createdAt, {
+    $type: "date",
     $gte: new Date("2026-11-01T03:00:00Z"),
     $lt: new Date("2026-11-03T03:00:00Z"),
   });
@@ -199,24 +198,26 @@ test("buildMetricPipeline combines match, valueExpr, dimensions and the zone", (
   assert.equal(pipeline[3].$limit, 6);
 });
 
-test("buildMetricPipeline compares ISO strings by local date prefix in the configured zone", () => {
-  const [metric] = parse([base({ granularity: "day" })]);
-  const pipeline = buildMetricPipeline(metric, { fromDay: "2026-11-01", toDay: "2026-11-02" }, "America/Sao_Paulo", 5);
-  assert.deepEqual(pipeline[0].$match.$or[1], { createdAt: { $gte: "2026-11-01", $lt: "2026-11-03" } });
-  assert.deepEqual(pipeline[0].$match.$or[0].createdAt, {
-    $gte: new Date("2026-11-01T03:00:00Z"),
-    $lt: new Date("2026-11-03T03:00:00Z"),
+test("buildRangeCondition matches only BSON dates between the zone's local midnights", () => {
+  assert.deepEqual(buildRangeCondition("createdAt", { fromDay: "2026-11-01", toDay: "2026-11-02" }, "America/Sao_Paulo"), {
+    createdAt: { $type: "date", $gte: new Date("2026-11-01T03:00:00Z"), $lt: new Date("2026-11-03T03:00:00Z") },
   });
-  const condition = buildRangeCondition("createdAt", { fromDay: "2026-12-30", toDay: "2026-12-31" }, "UTC");
-  assert.deepEqual(condition.$or[1], { createdAt: { $gte: "2026-12-30", $lt: "2027-01-01" } });
-  const lower = "2026-11-01";
-  const upper = "2026-11-03";
-  const inRange = (text) => text >= lower && text < upper;
-  assert.equal(inRange("2026-11-01"), true);
-  assert.equal(inRange("2026-11-01T00:00:00.000Z"), true);
-  assert.equal(inRange("2026-11-02T23:59:59.999Z"), true);
-  assert.equal(inRange("2026-11-03T00:00:00.000Z"), false);
-  assert.equal(inRange("2026-10-31T23:59:59.999Z"), false);
+  assert.deepEqual(buildRangeCondition("createdAt", { fromDay: "2026-12-30", toDay: "2026-12-31" }, "UTC"), {
+    createdAt: { $type: "date", $gte: new Date("2026-12-30T00:00:00Z"), $lt: new Date("2027-01-01T00:00:00Z") },
+  });
+});
+
+test("buildNonDatePipeline counts string dates in the window with the metric match and a cap", () => {
+  const [metric] = parse([base({ match: { status: "paid" } })]);
+  assert.deepEqual(buildNonDatePipeline(metric, { fromDay: "2026-08-20", toDay: "2026-11-19" }), [
+    { $match: { $and: [{ createdAt: { $type: "string", $gte: "2026-08-20", $lt: "2026-11-20" } }, { status: "paid" }] } },
+    { $limit: NON_DATE_LIMIT + 1 },
+    { $count: "nonDate" },
+  ]);
+  const [plain] = parse([base()]);
+  assert.deepEqual(buildNonDatePipeline(plain, { fromDay: "2026-12-01", toDay: "2026-12-31" })[0], {
+    $match: { createdAt: { $type: "string", $gte: "2026-12-01", $lt: "2027-01-01" } },
+  });
 });
 
 test("buildMetricPipeline keeps a literal zero valueExpr", () => {
@@ -233,7 +234,7 @@ test("buildLatestPipeline matches a bounded date window before sorting and proje
     { $limit: 1 },
     { $project: { _id: 0, value: "$createdAt" } },
   ]);
-  assert.deepEqual(pipeline[0].$match.$or[1], { createdAt: { $gte: "2026-08-20", $lt: "2026-11-20" } });
+  assert.deepEqual(pipeline[0].$match.createdAt.$type, "date");
 });
 
 test("buildDistinctPipeline counts dimension combinations in the window up to the cap", () => {

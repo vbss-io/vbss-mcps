@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { collectSourceHealth, collectSourceSnapshot } from "../src/source.js";
 import { parseMetricsDefinition } from "../src/metrics.js";
+import { todayIn } from "../src/period.js";
 import { makeManager, org } from "./helpers.js";
 
 const ENV = "MONGO_DEMO_METRICS_FILE";
@@ -40,23 +41,55 @@ const PAYMENTS = [
   ...[1, 1, 1, 1, 1].map(() => payment("2026-10-14", "pro", 10)),
 ];
 
+function comparable(value, argument) {
+  if (argument instanceof Date) return value instanceof Date;
+  return typeof value === typeof argument && !(value instanceof Date);
+}
+
+function conditionHolds(value, operator, argument) {
+  if (operator === "$type") return argument === "date" ? value instanceof Date : typeof value === argument;
+  if (!comparable(value, argument)) return false;
+  if (operator === "$gte") return value >= argument;
+  if (operator === "$lt") return value < argument;
+  throw new Error(`simulator does not support ${operator}`);
+}
+
+function matches(doc, query) {
+  return Object.entries(query).every(([key, condition]) => {
+    if (key === "$and") return condition.every((item) => matches(doc, item));
+    if (key === "$or") return condition.some((item) => matches(doc, item));
+    const value = doc[key];
+    if (typeof condition !== "object" || condition === null || condition instanceof Date) return value === condition;
+    return Object.entries(condition).every(([operator, argument]) => conditionHolds(value, operator, argument));
+  });
+}
+
+function periodOf(doc, spec) {
+  const input = typeof spec.date === "string" ? spec.date : spec.date.$convert.input;
+  const raw = doc[input.slice(1)];
+  const at = raw instanceof Date ? raw : new Date(raw);
+  if (Number.isNaN(at.getTime())) return null;
+  const local = todayIn(at, spec.timezone);
+  return spec.format === "%Y-%m" ? local.slice(0, 7) : local;
+}
+
 function simulate(docs) {
   return (pipeline) => {
+    const selected = docs.filter((doc) => matches(doc, pipeline[0].$match));
+    const counter = pipeline.find((stage) => "$count" in stage)?.$count;
     const group = pipeline.find((stage) => "$group" in stage)?.$group;
-    if (!group) return [];
-    const match = pipeline[0].$match;
-    const condition = match.$or ? match : match.$and[0];
-    const field = Object.keys(condition.$or[0])[0];
-    const { $gte: lower, $lt: upper } = condition.$or[0][field];
-    const format = group._id.period.$dateToString.format;
+    if (counter && !group) return selected.length === 0 ? [] : [{ [counter]: selected.length }];
+    if (!group) {
+      const project = pipeline.find((stage) => "$project" in stage).$project;
+      const field = project.value.slice(1);
+      const latest = [...selected].sort((a, b) => b[field] - a[field])[0];
+      return latest ? [{ value: latest[field] }] : [];
+    }
     const dimensionKeys = Object.keys(group._id).filter((key) => key !== "period");
-    const sum = group.value.$sum;
+    const sum = group.value?.$sum;
     const groups = new Map();
-    for (const doc of docs) {
-      const at = doc[field];
-      if (!(at >= lower && at < upper)) continue;
-      const iso = at.toISOString();
-      const id = { period: format === "%Y-%m" ? iso.slice(0, 7) : iso.slice(0, 10) };
+    for (const doc of selected) {
+      const id = group._id.period ? { period: periodOf(doc, group._id.period.$dateToString) } : {};
       for (const key of dimensionKeys) id[key] = doc[group._id[key].slice(1)];
       const identity = JSON.stringify(id);
       const entry = groups.get(identity) ?? { _id: id, value: 0, count: 0 };
@@ -64,7 +97,8 @@ function simulate(docs) {
       entry.count += 1;
       groups.set(identity, entry);
     }
-    return [...groups.values()].sort((a, b) => (JSON.stringify(a._id) < JSON.stringify(b._id) ? -1 : 1));
+    const rows = [...groups.values()].sort((a, b) => (JSON.stringify(a._id) < JSON.stringify(b._id) ? -1 : 1));
+    return counter ? (rows.length === 0 ? [] : [{ [counter]: rows.length }]) : rows;
   };
 }
 
@@ -160,7 +194,8 @@ test("A: a closed month is emitted, the open one withheld, in the same request",
     { from: "2026-10-01", to: "2026-10-31", value: null, completeness: "partial" },
   ]);
   const monthly = pipelines.find((pipeline) => pipeline[1].$group._id.period.$dateToString.format === "%Y-%m");
-  assert.deepEqual(monthly[0].$match.$or[0].createdAt, {
+  assert.deepEqual(monthly[0].$match.createdAt, {
+    $type: "date",
     $gte: new Date("2026-09-01T00:00:00Z"),
     $lt: new Date("2026-10-01T00:00:00Z"),
   });
@@ -171,7 +206,8 @@ test("A: month windows snap to whole months in the zone and the period reports t
     DIFFERENCING_METRICS[0],
   ]);
   assert.deepEqual(snapshot.period, { from: "2026-10-01", to: "2026-10-31" });
-  assert.deepEqual(pipelines[0][0].$match.$or[0].createdAt, {
+  assert.deepEqual(pipelines[0][0].$match.createdAt, {
+    $type: "date",
     $gte: new Date("2026-10-01T00:00:00Z"),
     $lt: new Date("2026-11-01T00:00:00Z"),
   });
@@ -189,7 +225,7 @@ test("A: day metrics stop at yesterday and apply minGroupSize to every day bucke
   ];
   const { snapshot, pipelines } = await snapshotAt(CLOSED, { from: "2026-11-15", to: "2026-11-30" }, docs, [daily]);
   assert.deepEqual(snapshot.period, { from: "2026-11-15", to: "2026-11-17" });
-  assert.deepEqual(pipelines[0][0].$match.$or[0].createdAt.$lt, new Date("2026-11-18T00:00:00Z"));
+  assert.deepEqual(pipelines[0][0].$match.createdAt.$lt, new Date("2026-11-18T00:00:00Z"));
   assert.deepEqual(
     snapshot.series[0].points.map((point) => [point.from, point.value]),
     [
@@ -474,7 +510,7 @@ function healthManager(metrics, latest = "2026-11-17T10:00:00.000Z") {
   return makeManager([org("demo", "shop", { metrics })], {
     aggregateResult: (pipeline) => {
       if (pipeline.some((stage) => "$count" in stage)) return [{ distinct: 1 }];
-      return [{ value: latest }];
+      return [{ value: new Date(latest) }];
     },
   }).manager;
 }
@@ -537,4 +573,131 @@ test("E: the denylist refuses cep, rg, dob, login, ssn, pix and remote address f
   for (const field of accepted) {
     assert.deepEqual(parse([base({ dimensions: [field] })])[0].dimensions, [field]);
   }
+});
+
+const ZONE = "America/Sao_Paulo";
+
+async function zonedSnapshot(now, range, docs, metrics) {
+  const { manager, pipelines } = makeManager([org("demo", "shop", { metrics: parse(metrics) })], {
+    aggregateResult: simulate(docs),
+  });
+  const snapshot = await collectSourceSnapshot(manager, range, { now, timezone: ZONE });
+  return { snapshot, pipelines };
+}
+
+function pointValues(snapshot) {
+  const values = {};
+  for (const series of snapshot.series) {
+    for (const point of series.points) values[`${series.metric}|${JSON.stringify(series.dimensions)}|${point.from}`] = point.value;
+  }
+  return values;
+}
+
+const STRING_DATE_DOCS = [
+  ...[2, 9, 16, 23, 30].map((dayOfMonth) => ({ createdAt: new Date(`2026-10-${String(dayOfMonth).padStart(2, "0")}T15:00:00Z`), amount: 100 })),
+  ...[3, 10, 17, 24, 29].map((dayOfMonth) => ({ createdAt: new Date(`2026-11-${String(dayOfMonth).padStart(2, "0")}T15:00:00Z`), amount: 100 })),
+];
+const STRING_DATES = [
+  { createdAt: "2026-11-01T01:00:00Z", amount: 4999 },
+  { createdAt: "2026-10-15", amount: 777 },
+  { createdAt: "2026-11-12T10:00:00-03:00", amount: 333 },
+];
+const STRING_METRICS = [
+  base({ name: "total", collection: "ledger", valueExpr: "$amount", minGroupSize: 1 }),
+  base({ name: "daily", collection: "daily", valueExpr: "$amount", granularity: "day", minGroupSize: 1 }),
+];
+
+test("F: the exact repro, a string date never changes any bucket across requested ranges", async () => {
+  const now = new Date("2026-12-10T12:00:00Z");
+  const docs = [...STRING_DATE_DOCS, ...STRING_DATES];
+  const october = (await zonedSnapshot(now, { from: "2026-10-01", to: "2026-10-31" }, docs, STRING_METRICS)).snapshot;
+  const both = (await zonedSnapshot(now, { from: "2026-10-01", to: "2026-11-30" }, docs, STRING_METRICS)).snapshot;
+  const total = (snapshot, from) => snapshot.series.find((series) => series.metric === "total").points.find((point) => point.from === from).value;
+  assert.equal(total(october, "2026-10-01"), 500);
+  assert.equal(total(both, "2026-10-01"), 500);
+  assert.equal(total(both, "2026-11-01"), 500);
+  const ranges = [];
+  for (const from of ["2026-09-20", "2026-10-01", "2026-10-15", "2026-10-31", "2026-11-01"]) {
+    for (const to of ["2026-10-14", "2026-10-31", "2026-11-01", "2026-11-15", "2026-11-30", "2026-12-09"]) {
+      if (to >= from) ranges.push({ from, to });
+    }
+  }
+  for (const range of ranges) {
+    const withStrings = (await zonedSnapshot(now, range, docs, STRING_METRICS)).snapshot;
+    const dateOnly = (await zonedSnapshot(now, range, STRING_DATE_DOCS, STRING_METRICS)).snapshot;
+    assert.deepEqual(pointValues(withStrings), pointValues(dateOnly), JSON.stringify(range));
+    assert.equal(withStrings.revision, dateOnly.revision, JSON.stringify(range));
+    const text = JSON.stringify(withStrings);
+    for (const leaked of ["4999", "777", "333"]) assert.equal(text.includes(leaked), false);
+  }
+});
+
+test("F: the window matches only BSON dates in the fixed snapped zone window", async () => {
+  const now = new Date("2026-12-10T12:00:00Z");
+  const { pipelines } = await zonedSnapshot(now, { from: "2026-10-15", to: "2026-10-20" }, STRING_DATE_DOCS, STRING_METRICS);
+  assert.deepEqual(pipelines[0][0].$match, {
+    createdAt: { $type: "date", $gte: new Date("2026-10-01T03:00:00Z"), $lt: new Date("2026-11-01T03:00:00Z") },
+  });
+  assert.deepEqual(pipelines[1][0].$match, {
+    createdAt: { $type: "date", $gte: new Date("2026-10-15T03:00:00Z"), $lt: new Date("2026-10-21T03:00:00Z") },
+  });
+  assert.equal(JSON.stringify(pipelines).includes("$convert"), false);
+  assert.equal(JSON.stringify(pipelines).includes("$or"), false);
+});
+
+test("F: Date documents at local month and year boundaries land in the right bucket in America/Sao_Paulo", async () => {
+  const at = (iso, amount) => ({ createdAt: new Date(iso), amount });
+  const docs = [
+    at("2026-10-01T02:59:59.999Z", 1),
+    at("2026-10-01T03:00:00.000Z", 10),
+    at("2026-11-01T02:59:59.999Z", 100),
+    at("2026-11-01T03:00:00.000Z", 1000),
+    at("2027-01-01T02:59:59.999Z", 10000),
+    at("2027-01-01T03:00:00.000Z", 100000),
+  ];
+  const now = new Date("2027-02-10T12:00:00Z");
+  const run = async (range) => pointValues((await zonedSnapshot(now, range, docs, STRING_METRICS)).snapshot);
+  const all = await run({ from: "2026-09-01", to: "2027-01-31" });
+  assert.equal(all['total|{}|2026-09-01'], 1);
+  assert.equal(all['total|{}|2026-10-01'], 110);
+  assert.equal(all['total|{}|2026-11-01'], 1000);
+  assert.equal(all['total|{}|2026-12-01'], 10000);
+  assert.equal(all['total|{}|2027-01-01'], 100000);
+  assert.equal(all['daily|{}|2026-09-30'], 1);
+  assert.equal(all['daily|{}|2026-10-01'], 10);
+  assert.equal(all['daily|{}|2026-10-31'], 100);
+  assert.equal(all['daily|{}|2026-12-31'], 10000);
+  assert.equal(all['daily|{}|2027-01-01'], 100000);
+  const december = await run({ from: "2026-12-31", to: "2026-12-31" });
+  assert.equal(december['total|{}|2026-12-01'], 10000);
+  assert.equal(december['daily|{}|2026-12-31'], 10000);
+  assert.equal(Object.values(december).includes(100000), false);
+  const { pipelines } = await zonedSnapshot(now, { from: "2026-12-31", to: "2026-12-31" }, docs, STRING_METRICS);
+  assert.deepEqual(pipelines[0][0].$match.createdAt, {
+    $type: "date",
+    $gte: new Date("2026-12-01T03:00:00Z"),
+    $lt: new Date("2027-01-01T03:00:00Z"),
+  });
+});
+
+test("F: source_health reports string dates in the 90-day window as a problem without exposing values", async () => {
+  const metrics = parse([base({ name: "total", collection: "ledger", valueExpr: "$amount", minGroupSize: 1 })]);
+  const docs = [...STRING_DATE_DOCS, ...STRING_DATES, { createdAt: "2026-01-02T00:00:00Z", amount: 1 }];
+  const { manager, aggregateOptions } = makeManager([org("demo", "shop", { metrics })], { aggregateResult: simulate(docs) });
+  const health = await collectSourceHealth(manager, CLOSED, ZONE);
+  assert.equal(health.ok, false);
+  assert.deepEqual(health.problems, ["demo/total: dateField is not stored as a date in 3 documents; those are ignored"]);
+  assert.equal(health.details["demo.total.nonDateDocuments"], 3);
+  assert.equal(health.details["demo.total.latestDataAt"], "2026-11");
+  const text = JSON.stringify(health);
+  for (const leaked of ["2026-11-01T01", "2026-10-15", "2026-11-12T10", "4999"]) assert.equal(text.includes(leaked), false);
+  assert.equal(aggregateOptions.every((options) => Number.isInteger(options.maxTimeMS) && options.maxTimeMS > 0), true);
+
+  const clean = makeManager([org("demo", "shop", { metrics })], { aggregateResult: simulate(STRING_DATE_DOCS) });
+  const cleanHealth = await collectSourceHealth(clean.manager, CLOSED, ZONE);
+  assert.deepEqual(cleanHealth.problems, []);
+  assert.equal(cleanHealth.details["demo.total.nonDateDocuments"], 0);
+  const counter = clean.pipelines.find((pipeline) => pipeline.some((stage) => stage.$count === "nonDate"));
+  assert.deepEqual(counter[0].$match, { createdAt: { $type: "string", $gte: "2026-08-20", $lt: "2026-11-20" } });
+  assert.equal(counter.some((stage) => "$limit" in stage), true);
 });

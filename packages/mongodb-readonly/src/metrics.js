@@ -8,6 +8,7 @@ const FIELD_PATH = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/;
 const VALUE_PATH = /^\$[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/;
 const PERIOD_FORMATS = { month: "%Y-%m", day: "%Y-%m-%d" };
 const RESERVED_DIMENSION = "project";
+export const NON_DATE_LIMIT = 10000;
 const ALLOWED_OPERATORS = new Set([
   "$add",
   "$subtract",
@@ -346,20 +347,21 @@ export function assertUniqueAcrossOrganizations(organizations) {
 }
 
 export function buildRangeCondition(field, range, timezone) {
-  const from = startOfDay(range.fromDay, timezone);
-  const nextDay = addDays(range.toDay, 1);
-  const toExclusive = startOfDay(nextDay, timezone);
   return {
-    $or: [
-      { [field]: { $gte: from, $lt: toExclusive } },
-      { [field]: { $gte: range.fromDay, $lt: nextDay } },
-    ],
+    [field]: {
+      $type: "date",
+      $gte: startOfDay(range.fromDay, timezone),
+      $lt: startOfDay(addDays(range.toDay, 1), timezone),
+    },
   };
 }
 
-function windowMatch(metric, range, timezone) {
-  const condition = buildRangeCondition(metric.dateField, range, timezone);
+function withMetricMatch(metric, condition) {
   return metric.match ? { $and: [condition, metric.match] } : condition;
+}
+
+function windowMatch(metric, range, timezone) {
+  return withMetricMatch(metric, buildRangeCondition(metric.dateField, range, timezone));
 }
 
 function dimensionId(metric) {
@@ -375,9 +377,8 @@ export function buildMetricPipeline(metric, range, timezone, maxRows) {
     period: {
       $dateToString: {
         format: PERIOD_FORMATS[metric.granularity],
-        date: { $convert: { input: `$${metric.dateField}`, to: "date", onError: null, onNull: null } },
+        date: `$${metric.dateField}`,
         timezone,
-        onNull: null,
       },
     },
     ...dimensionId(metric),
@@ -410,6 +411,11 @@ export function buildDistinctPipeline(metric, range, timezone) {
     { $limit: metric.maxDistinct + 1 },
     { $count: "distinct" },
   ];
+}
+
+export function buildNonDatePipeline(metric, range) {
+  const condition = { [metric.dateField]: { $type: "string", $gte: range.fromDay, $lt: addDays(range.toDay, 1) } };
+  return [{ $match: withMetricMatch(metric, condition) }, { $limit: NON_DATE_LIMIT + 1 }, { $count: "nonDate" }];
 }
 
 export function guardMetric(config, metric, pipeline) {

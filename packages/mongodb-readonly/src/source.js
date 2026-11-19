@@ -3,7 +3,9 @@ import {
   buildDistinctPipeline,
   buildLatestPipeline,
   buildMetricPipeline,
+  buildNonDatePipeline,
   guardMetric,
+  NON_DATE_LIMIT,
   metricKey,
   overriddenDimensions,
 } from "./metrics.js";
@@ -37,12 +39,7 @@ async function runAggregate(clientManager, org, metric, pipeline, maxTimeMS = MA
 }
 
 function toIso(value) {
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
-  if (typeof value === "string") {
-    const time = Date.parse(value);
-    return Number.isNaN(time) ? null : new Date(time).toISOString();
-  }
-  return null;
+  return value instanceof Date && !Number.isNaN(value.getTime()) ? value.toISOString() : null;
 }
 
 function toNumber(value) {
@@ -66,6 +63,18 @@ async function distinctCombinations(clientManager, orgKey, config, metric, windo
   return rows.length === 0 ? 0 : Number(rows[0].distinct);
 }
 
+async function nonDateDocuments(clientManager, orgKey, config, metric, window) {
+  const pipeline = buildNonDatePipeline(metric, window);
+  guardMetric(config, metric, pipeline);
+  const rows = await runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS);
+  return rows.length === 0 ? 0 : (toNumber(rows[0].nonDate) ?? 0);
+}
+
+function nonDateProblem(count) {
+  const amount = count > NON_DATE_LIMIT ? `more than ${NON_DATE_LIMIT}` : String(count);
+  return `dateField is not stored as a date in ${amount} documents; those are ignored`;
+}
+
 function granularNote(metric) {
   return `dimension too granular (more than ${metric.maxDistinct} distinct values of ${metric.dimensions.join(", ")}`;
 }
@@ -86,6 +95,9 @@ async function checkMetric(clientManager, orgKey, config, metric, window, timezo
         );
       }
     }
+    const nonDate = await nonDateDocuments(clientManager, orgKey, config, metric, window);
+    facts[`${prefix}.nonDateDocuments`] = Math.min(nonDate, NON_DATE_LIMIT + 1);
+    if (nonDate > 0) problems.push(`${orgKey}/${metricKey(metric)}: ${nonDateProblem(nonDate)}`);
     facts[`${prefix}.ok`] = true;
     facts[`${prefix}.earliestDataAt`] = null;
     facts[`${prefix}.latestDataAt`] = latest;

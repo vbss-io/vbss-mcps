@@ -57,6 +57,9 @@ function withCount(rows) {
 
 function result(options = {}) {
   return (pipeline, db, collection) => {
+    if (pipeline.some((stage) => stage.$count === "nonDate")) {
+      return options.nonDate ? options.nonDate(collection) : [];
+    }
     if (pipeline.some((stage) => "$count" in stage)) {
       return options.distinct ? options.distinct(collection) : [{ distinct: 3 }];
     }
@@ -65,7 +68,7 @@ function result(options = {}) {
       return withCount(collection === "orders" ? ORDER_ROWS : USER_ROWS);
     }
     if (options.boundary) return options.boundary(collection);
-    return [{ value: "2026-11-17T10:00:00.000Z" }];
+    return [{ value: new Date("2026-11-17T10:00:00.000Z") }];
   };
 }
 
@@ -100,18 +103,21 @@ test("source_snapshot sends one aggregation per metric with the expected pipelin
   assert.equal(pipelines.length, 2);
   const [orders, users] = pipelines;
   assert.deepEqual(orders[0].$match.$and[1], { status: "paid" });
-  assert.deepEqual(orders[0].$match.$and[0].$or[0].createdAt, {
+  assert.deepEqual(orders[0].$match.$and[0].createdAt, {
+    $type: "date",
     $gte: new Date("2026-09-01T00:00:00Z"),
     $lt: new Date("2026-11-01T00:00:00Z"),
   });
-  assert.deepEqual(orders[0].$match.$and[0].$or[1].createdAt, { $gte: "2026-09-01", $lt: "2026-11-01" });
-  assert.deepEqual(users[0].$match.$or[1].createdAt, { $gte: "2026-09-01", $lt: "2026-11-18" });
+  assert.deepEqual(users[0].$match.createdAt, {
+    $type: "date",
+    $gte: new Date("2026-09-01T00:00:00Z"),
+    $lt: new Date("2026-11-18T00:00:00Z"),
+  });
   assert.equal(orders[1].$group._id.period.$dateToString.format, "%Y-%m");
   assert.equal(orders[1].$group._id.period.$dateToString.timezone, "UTC");
   assert.deepEqual(orders[1].$group._id.d0, "$plan");
   assert.deepEqual(orders[1].$group.value, { $sum: "$total" });
   assert.equal(orders[3].$limit, 1001);
-  assert.equal(users[0].$match.$or.length, 2);
   assert.equal(users[1].$group._id.period.$dateToString.format, "%Y-%m-%d");
   assert.deepEqual(users[1].$group.value, { $sum: 1 });
   assert.equal(
@@ -127,9 +133,9 @@ test("source_snapshot honours MONGO_TIMEZONE for the day boundaries and for toda
   });
   const snapshot = parseText(await server.call("source_snapshot", { from: "2026-10-01", to: "2026-11-18" }));
   assert.equal(pipelines[0][1].$group._id.period.$dateToString.timezone, "America/Sao_Paulo");
-  assert.deepEqual(pipelines[0][0].$match.$and[0].$or[0].createdAt.$gte, new Date("2026-10-01T03:00:00Z"));
-  assert.deepEqual(pipelines[0][0].$match.$and[0].$or[0].createdAt.$lt, new Date("2026-11-01T03:00:00Z"));
-  assert.deepEqual(pipelines[1][0].$match.$or[0].createdAt.$lt, new Date("2026-11-18T03:00:00Z"));
+  assert.deepEqual(pipelines[0][0].$match.$and[0].createdAt.$gte, new Date("2026-10-01T03:00:00Z"));
+  assert.deepEqual(pipelines[0][0].$match.$and[0].createdAt.$lt, new Date("2026-11-01T03:00:00Z"));
+  assert.deepEqual(pipelines[1][0].$match.createdAt.$lt, new Date("2026-11-18T03:00:00Z"));
   const signups = snapshot.series.find((series) => series.metric === "signups");
   const day = signups.points.find((point) => point.from === "2026-11-17");
   assert.equal(day.completeness, "partial");
@@ -312,7 +318,8 @@ test("source_health reports connectivity, coverage and latest data per metric", 
   assert.equal(health.details["demo.orders_revenue@storefront.ok"], true);
   assert.equal(health.details["demo.signups.latestDataAt"], "2026-11");
   assert.equal(health.details["demo.orders_revenue@storefront.earliestDataAt"], null);
-  assert.equal(pipelines.length, 3);
+  assert.equal(health.details["demo.signups.nonDateDocuments"], 0);
+  assert.equal(pipelines.length, 5);
   assert.equal(pipelines.every((pipeline) => pipeline.some((stage) => "$limit" in stage)), true);
 });
 
@@ -335,7 +342,7 @@ test("source_health flags a metric outside the allowlist as a problem without qu
   assert.equal(health.details["demo.signups.ok"], false);
   assert.equal(health.details["demo.orders_revenue@storefront.ok"], true);
   assert.equal(calls.filter((entry) => entry === "aggregate:shop.users").length, 0);
-  assert.equal(calls.filter((entry) => entry === "aggregate:shop.orders").length, 2);
+  assert.equal(calls.filter((entry) => entry === "aggregate:shop.orders").length, 3);
 });
 
 test("source_health reports a failing connection as unknown and skips the queries", async () => {
@@ -543,18 +550,24 @@ test("source_snapshot revision changes when a metric becomes too granular", asyn
 test("source_health sends only bounded queries: a date window before any sort, a limit and maxTimeMS", async () => {
   const { server, pipelines, aggregateOptions } = setup();
   await server.call("source_health");
-  assert.equal(pipelines.length, 3);
+  assert.equal(pipelines.length, 5);
   for (const pipeline of pipelines) {
     const first = pipeline[0];
     assert.equal("$match" in first, true);
     assert.equal(JSON.stringify(first).includes("$ne"), false);
-    const condition = first.$match.$or ?? first.$match.$and[0].$or;
-    assert.deepEqual(condition[1].createdAt, { $gte: "2026-08-20", $lt: "2026-11-20" });
+    const condition = first.$match.$and ? first.$match.$and[0] : first.$match;
+    const nonDate = pipeline.some((stage) => stage.$count === "nonDate");
+    assert.deepEqual(
+      condition.createdAt,
+      nonDate
+        ? { $type: "string", $gte: "2026-08-20", $lt: "2026-11-20" }
+        : { $type: "date", $gte: new Date("2026-08-20T00:00:00Z"), $lt: new Date("2026-11-20T00:00:00Z") }
+    );
     const sortIndex = pipeline.findIndex((stage) => "$sort" in stage);
     assert.equal(sortIndex === -1 || sortIndex > 0, true);
     assert.equal(pipeline.some((stage) => "$limit" in stage), true);
   }
-  assert.equal(aggregateOptions.length, 3);
+  assert.equal(aggregateOptions.length, 5);
   assert.equal(aggregateOptions.every((options) => Number.isInteger(options.maxTimeMS) && options.maxTimeMS > 0), true);
 });
 
@@ -564,7 +577,7 @@ test("source_health honours the zone for the date window", async () => {
   });
   await server.call("source_health");
   const latest = pipelines.find((pipeline) => pipeline.some((stage) => "$sort" in stage));
-  assert.deepEqual(latest[0].$match.$or[0].createdAt.$gte, new Date("2026-08-20T03:00:00Z"));
+  assert.deepEqual(latest[0].$match.createdAt.$gte, new Date("2026-08-20T03:00:00Z"));
 });
 
 test("source_health flags a metric whose dimensions exceed maxDistinct as a problem", async () => {
@@ -578,7 +591,7 @@ test("source_health flags a metric whose dimensions exceed maxDistinct as a prob
     "demo/orders: dimension too granular (more than 3 distinct values of plan in the last 90 days, maxDistinct is 3)",
   ]);
   assert.equal(health.details["demo.orders.dimensionsOk"], false);
-  assert.equal(pipelines.length, 2);
+  assert.equal(pipelines.length, 3);
 
   const exact = makeManager([org("demo", "shop", { metrics })], {
     aggregateResult: result({ distinct: () => [{ distinct: 3 }] }),
@@ -594,7 +607,7 @@ test("source_health flags a metric whose dimensions exceed maxDistinct as a prob
     aggregateResult: result(),
   });
   await collectSourceHealth(without.manager, NOW);
-  assert.equal(without.pipelines.length, 1);
+  assert.equal(without.pipelines.length, 2);
 });
 
 test("source_health flags metrics without an allowlist but still runs them", async () => {
@@ -604,7 +617,7 @@ test("source_health flags metrics without an allowlist but still runs them", asy
   assert.deepEqual(health.problems, ["demo: no allowlist: metrics may read any database"]);
   assert.equal(health.details["demo.allowlistActive"], false);
   assert.equal(health.details["demo.signups.ok"], true);
-  assert.equal(pipelines.length, 3);
+  assert.equal(pipelines.length, 5);
 
   const withList = parseText(await setup().server.call("source_health"));
   assert.equal(withList.details["demo.allowlistActive"], true);
@@ -840,4 +853,19 @@ test("source_health lists the dimension fields overridden by allowDimensions", a
   });
   const downHealth = await collectSourceHealth(down.manager, NOW);
   assert.equal(downHealth.details["demo.orders.overriddenDimensions"], "planName");
+});
+
+test("source_health caps the count of documents whose dateField is not a date", async () => {
+  const capped = setup({ managerOptions: { nonDate: (collection) => (collection === "users" ? [{ nonDate: 10001 }] : [{ nonDate: null }]) } });
+  const health = parseText(await capped.server.call("source_health"));
+  assert.equal(health.ok, false);
+  assert.deepEqual(health.problems, [
+    "demo/signups: dateField is not stored as a date in more than 10000 documents; those are ignored",
+  ]);
+  assert.equal(health.details["demo.signups.nonDateDocuments"], 10001);
+  assert.equal(health.details["demo.orders_revenue@storefront.nonDateDocuments"], 0);
+  assert.equal(health.details["demo.signups.ok"], true);
+  const counters = capped.pipelines.filter((pipeline) => pipeline.some((stage) => stage.$count === "nonDate"));
+  assert.equal(counters.length, 2);
+  assert.equal(counters.every((pipeline) => pipeline.some((stage) => stage.$limit === 10001)), true);
 });
