@@ -131,7 +131,6 @@ test("credential.state is always one of valid, expiring, expired, unknown", asyn
 
 test("source_snapshot builds daily series with unknown for days without history", async () => {
   const ctx = makeContext();
-  ctx.clock.set("2026-11-18T03:00:00Z");
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-15", to: "2026-11-18" }, ctx.clock.now());
   assertSnapshotShape(snapshot);
   const sessions = snapshot.series.find(
@@ -140,7 +139,7 @@ test("source_snapshot builds daily series with unknown for days without history"
   assert.deepEqual(sessions.points, [
     { from: "2026-11-15", to: "2026-11-15", value: null, completeness: "unknown" },
     { from: "2026-11-16", to: "2026-11-16", value: null, completeness: "unknown" },
-    { from: "2026-11-17", to: "2026-11-17", value: 1200, completeness: "complete" },
+    { from: "2026-11-17", to: "2026-11-17", value: 1200, completeness: "partial" },
     { from: "2026-11-18", to: "2026-11-18", value: null, completeness: "unknown" },
   ]);
   assert.equal(sessions.dimensions.project, "alpha");
@@ -160,41 +159,17 @@ test("source_snapshot builds daily series with unknown for days without history"
   assert.equal(ctx.calls.length, 4);
 });
 
-test("a window collected after the first 6 local hours is partial, within them complete", async () => {
-  const late = makeContext();
-  const lateSnapshot = await collectSourceSnapshot(late, { from: "2026-11-17", to: "2026-11-17" }, late.clock.now());
-  assert.ok(lateSnapshot.series.every((series) => series.points[0].completeness === "partial" || series.points[0].completeness === "unknown"));
-  assert.ok(lateSnapshot.series.some((series) => series.points[0].completeness === "partial"));
-  const early = makeContext();
-  early.clock.set("2026-11-18T05:59:00Z");
-  const earlySnapshot = await collectSourceSnapshot(early, { from: "2026-11-17", to: "2026-11-17" }, early.clock.now());
-  assert.ok(earlySnapshot.series.some((series) => series.points[0].completeness === "complete"));
-  const edge = makeContext();
-  edge.clock.set("2026-11-18T06:00:00Z");
-  const edgeSnapshot = await collectSourceSnapshot(edge, { from: "2026-11-17", to: "2026-11-17" }, edge.clock.now());
-  assert.ok(edgeSnapshot.series.every((series) => series.points[0].completeness !== "complete"));
-});
-
-test("the 6 hour rule uses the configured timezone", async () => {
-  const ctx = makeContext({ config: makeConfig({ timezone: "America/Sao_Paulo" }) });
-  ctx.clock.set("2026-11-18T10:00:00Z");
-  const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-17", to: "2026-11-17" }, ctx.clock.now());
-  assert.ok(snapshot.series.every((series) => series.points[0].completeness !== "complete"));
-  const early = makeContext({ config: makeConfig({ timezone: "America/Sao_Paulo" }) });
-  early.clock.set("2026-11-18T07:00:00Z");
-  const earlySnapshot = await collectSourceSnapshot(early, { from: "2026-11-17", to: "2026-11-17" }, early.clock.now());
-  assert.ok(earlySnapshot.series.some((series) => series.points[0].completeness === "complete"));
-});
-
-test("entries without a usable collection time are never complete", async () => {
-  const fs = seed({
-    indigo: { lastCollectedDay: "2026-11-18", history: { "2026-11-16": { totals: { sessions: 3 }, devices: null } } },
-    "ridge-line": { lastCollectedDay: "2026-11-18" },
-  });
-  const ctx = makeContext({ fs });
-  const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-16", to: "2026-11-16" }, ctx.clock.now());
-  const sessions = snapshot.series.find((series) => series.metric === "sessions" && series.dimensions.clarityProject === "indigo");
-  assert.equal(sessions.points[0].completeness, "partial");
+test("rolling windows never match a calendar day, so every known point is partial", async () => {
+  for (const hour of ["2026-11-18T01:00:00Z", "2026-11-18T12:00:00Z"]) {
+    const ctx = makeContext({ config: makeConfig({ timezone: "America/Sao_Paulo" }) });
+    ctx.clock.set(hour);
+    const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-16", to: "2026-11-18" }, ctx.clock.now());
+    const completeness = new Set(snapshot.series.flatMap((series) => series.points.map((point) => point.completeness)));
+    assert.ok(!completeness.has("complete"));
+    assert.ok(completeness.has("partial"));
+    assert.ok(completeness.has("unknown"));
+    assert.match(snapshot.notes.join(" "), /every point is partial/);
+  }
 });
 
 test("source_snapshot exposes the device breakdown as a dimension", async () => {
@@ -236,7 +211,7 @@ test("a device row that failed to parse is unknown, a device absent from a parse
   const series = (device) =>
     snapshot.series.find((item) => item.dimensions.device === device && item.dimensions.clarityProject === "indigo");
   assert.deepEqual(series("Mobile").points.map((point) => point.value), [null, 0]);
-  assert.deepEqual(series("Mobile").points.map((point) => point.completeness), ["unknown", "complete"]);
+  assert.deepEqual(series("Mobile").points.map((point) => point.completeness), ["unknown", "partial"]);
   assert.deepEqual(series("PC").points.map((point) => point.value), [10, 5]);
 });
 
@@ -248,7 +223,7 @@ test("today's entry is partial and null metrics stay unknown", async () => {
   const ctx = makeContext({ fs });
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-17", to: "2026-11-18" }, ctx.clock.now());
   const find = (metric) => snapshot.series.find((series) => series.metric === metric && series.dimensions.clarityProject === "indigo" && !series.dimensions.device);
-  assert.deepEqual(find("sessions").points.map((point) => point.completeness), ["complete", "partial"]);
+  assert.deepEqual(find("sessions").points.map((point) => point.completeness), ["partial", "partial"]);
   assert.deepEqual(find("dead_clicks").points.map((point) => point.value), [null, null]);
   assert.deepEqual(find("dead_clicks").points.map((point) => point.completeness), ["unknown", "unknown"]);
   assert.equal(ctx.calls.length, 0);

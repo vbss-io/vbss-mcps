@@ -4,6 +4,8 @@ import { MAX_CACHE_ENTRIES, MAX_HISTORY_DAYS, projectOf } from "./store.js";
 import { addDays, localDay, messageOf, utcDay } from "./util.js";
 
 export const CLAIM_TTL_MS = 300000;
+export const FAILURE_BACKOFF_MS = 3 * 3600000;
+export const MAX_FAILED_COLLECTIONS_PER_DAY = 2;
 
 export class BudgetExceededError extends Error {
   constructor(message) {
@@ -82,21 +84,35 @@ export function createService({ config, store, clients, now = () => new Date() }
   async function claimCollection(entry, today) {
     return store.update((state) => {
       const ps = projectOf(state, entry.key);
-      if (ps.lastCollectedDay === today) return "already_collected";
+      if (ps.lastCollectedDay === today) return { state: "already_collected" };
+      const failures = ps.failures;
+      if (failures) {
+        const lastAt = Date.parse(failures.lastAt);
+        if (failures.day === today && failures.count >= MAX_FAILED_COLLECTIONS_PER_DAY) {
+          return { state: "backoff", reason: `${failures.count} failed collection attempts today, next try on the next local day` };
+        }
+        if (now().getTime() - lastAt < FAILURE_BACKOFF_MS) {
+          return { state: "backoff", reason: `last failed attempt at ${failures.lastAt}, next try after ${new Date(lastAt + FAILURE_BACKOFF_MS).toISOString()}` };
+        }
+      }
       const claim = ps.collection;
       if (claim && claim.day === today && now().getTime() - Date.parse(claim.startedAt) < CLAIM_TTL_MS) {
-        return "in_progress";
+        return { state: "in_progress" };
       }
       ps.collection = { day: today, startedAt: now().toISOString() };
-      return "claimed";
+      return { state: "claimed" };
     });
   }
 
-  async function releaseClaim(entry, today) {
+  async function settleClaim(entry, today, failed) {
     try {
       await store.update((state) => {
         const ps = projectOf(state, entry.key);
         if (ps.collection?.day === today) ps.collection = null;
+        if (failed) {
+          const sameDay = ps.failures?.day === today;
+          ps.failures = { day: today, count: sameDay ? ps.failures.count + 1 : 1, lastAt: now().toISOString() };
+        }
       });
     } catch {
       return;
@@ -132,6 +148,7 @@ export function createService({ config, store, clients, now = () => new Date() }
         trimHistory(ps.history);
         ps.lastCollectedDay = today;
         ps.collection = null;
+        ps.failures = null;
       });
     } catch (error) {
       return { status: "failed", error: messageOf(error, secrets) };
@@ -147,10 +164,11 @@ export function createService({ config, store, clients, now = () => new Date() }
     } catch (error) {
       return { status: "failed", error: messageOf(error, secrets) };
     }
-    if (claim === "already_collected") return { status: "already_collected", day: today };
-    if (claim === "in_progress") return { status: "in_progress", day: today };
+    if (claim.state === "already_collected") return { status: "already_collected", day: today };
+    if (claim.state === "in_progress") return { status: "in_progress", day: today };
+    if (claim.state === "backoff") return { status: "backoff", day: today, reason: claim.reason };
     const result = await runCollection(entry, today);
-    if (result.status !== "collected") await releaseClaim(entry, today);
+    if (result.status !== "collected") await settleClaim(entry, today, result.status === "failed");
     return result;
   }
 

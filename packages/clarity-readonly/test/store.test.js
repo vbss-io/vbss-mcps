@@ -33,10 +33,9 @@ test("a missing state file starts empty and is written atomically under the lock
   const kinds = fs.operations.map((operation) => operation[0]);
   assert.deepEqual(kinds, ["open", "write", "rename", "unlink"]);
   assert.deepEqual(fs.operations[0], ["open", LOCK_FILE, "wx"]);
-  assert.deepEqual(fs.operations[1], ["write", `${STATE_FILE}.tmp`]);
+  assert.match(fs.operations[1][1], /^\/state\/clarity\.json\.4242\.[0-9a-f]{8}\.tmp$/);
   assert.equal(JSON.parse(fs.files.get(STATE_FILE)).projects.a.ledger.count, 2);
-  assert.equal(fs.files.has(`${STATE_FILE}.tmp`), false);
-  assert.equal(fs.files.has(LOCK_FILE), false);
+  assert.deepEqual([...fs.files.keys()], [STATE_FILE]);
 });
 
 test("nothing is written when the task changes nothing", async () => {
@@ -103,6 +102,7 @@ test("an existing state file is normalized on load", async () => {
     ledger: { day: null, count: 0 },
     lastCollectedDay: null,
     collection: null,
+    failures: null,
     lastAttempt: null,
     history: {},
     cache: {},
@@ -242,52 +242,175 @@ test("a lock with unreadable content falls back to the file modification time", 
   await assert.rejects(quick.update(() => null), /timed out/);
 });
 
-test("lock takeover is abandoned when the lock changed or vanished meanwhile", async () => {
+test("a live lock that replaced the stale one while parking is restored", async () => {
   const fs = makeFs();
   const clock = makeClock();
   const old = new Date(clock.now().getTime() - 120000).toISOString();
   fs.files.set(LOCK_FILE, JSON.stringify({ at: old, token: "one" }));
-  const realRead = fs.readFile;
-  let reads = 0;
-  fs.readFile = async (file, encoding) => {
-    if (file === LOCK_FILE && ++reads === 2) {
-      fs.files.set(LOCK_FILE, JSON.stringify({ at: clock.now().toISOString(), token: "fresh" }));
-    }
-    if (file === LOCK_FILE && reads === 5) fs.files.delete(LOCK_FILE);
-    return realRead(file, encoding);
+  const fresh = JSON.stringify({ at: clock.now().toISOString(), token: "fresh" });
+  const realRename = fs.rename;
+  fs.rename = async (from, to) => {
+    if (from === LOCK_FILE && fs.files.get(LOCK_FILE).includes('"one"')) fs.files.set(LOCK_FILE, fresh);
+    return realRename(from, to);
   };
-  const { store } = makeStore(fs, { clock, options: { lockTimeoutMs: 100000 } });
-  await store.update((state) => {
-    projectOf(state, "a").lastCollectedDay = "ok";
-  });
-  assert.equal(fs.files.has(LOCK_FILE), false);
+  const { store } = makeStore(fs, { clock, options: { lockTimeoutMs: 100 } });
+  await assert.rejects(store.update(() => null), /timed out/);
+  assert.equal(fs.files.get(LOCK_FILE), fresh);
+  assert.deepEqual([...fs.files.keys()].filter((name) => name.includes(".stale.")), []);
 });
 
-test("a vanished lock during takeover and a failing unlink do not break acquisition", async () => {
+test("takeover renames the stale lock to a unique name and only one contender wins", async () => {
   const fs = makeFs();
   const clock = makeClock();
   const old = new Date(clock.now().getTime() - 120000).toISOString();
   fs.files.set(LOCK_FILE, JSON.stringify({ at: old, token: "one" }));
-  const realUnlink = fs.unlink;
-  let failed = false;
-  fs.unlink = async (file) => {
-    if (file === LOCK_FILE && !failed) {
-      failed = true;
-      throw Object.assign(new Error("denied"), { code: "EPERM" });
+  const first = makeStore(fs, { clock, options: { pid: 1 } }).store;
+  const second = makeStore(fs, { clock, options: { pid: 2 } }).store;
+  await Promise.all([
+    first.update((state) => {
+      projectOf(state, "a").history.first = {};
+    }),
+    second.update((state) => {
+      projectOf(state, "a").history.second = {};
+    }),
+  ]);
+  const parked = fs.operations.filter((operation) => operation[0] === "rename" && operation[1] === LOCK_FILE);
+  assert.ok(parked.length >= 1);
+  assert.match(parked[0][2], /^\/state\/clarity\.json\.lock\.stale\.[12]\.[0-9a-f]{8}$/);
+  assert.deepEqual(Object.keys(JSON.parse(fs.files.get(STATE_FILE)).projects.a.history).sort(), ["first", "second"]);
+  assert.deepEqual([...fs.files.keys()], [STATE_FILE]);
+});
+
+test("losing the takeover race, an unlinkable parked file or an unreadable one do not break acquisition", async () => {
+  const fs = makeFs();
+  const clock = makeClock();
+  const old = new Date(clock.now().getTime() - 120000).toISOString();
+  fs.files.set(LOCK_FILE, JSON.stringify({ at: old, token: "one" }));
+  const realRename = fs.rename;
+  fs.rename = async (from, to) => {
+    if (from === LOCK_FILE) {
+      fs.files.delete(LOCK_FILE);
+      fs.rename = realRename;
     }
+    return realRename(from, to);
+  };
+  const { store } = makeStore(fs, { clock });
+  await store.update((state) => {
+    projectOf(state, "a").lastCollectedDay = "won-by-other";
+  });
+  assert.equal(JSON.parse(fs.files.get(STATE_FILE)).projects.a.lastCollectedDay, "won-by-other");
+
+  fs.files.set(LOCK_FILE, JSON.stringify({ at: old, token: "two" }));
+  const realUnlink = fs.unlink;
+  const realRead = fs.readFile;
+  fs.unlink = async (file) => {
+    if (file.includes(".stale.")) throw Object.assign(new Error("denied"), { code: "EPERM" });
     return realUnlink(file);
   };
-  const { store } = makeStore(fs, { clock, options: { lockTimeoutMs: 100000 } });
-  fs.files.set(LOCK_FILE, JSON.stringify({ at: old, token: "one" }));
-  const realRead = fs.readFile;
   fs.readFile = async (file, encoding) => {
-    if (file === LOCK_FILE && failed) fs.files.delete(LOCK_FILE);
+    if (file.includes(".stale.")) throw Object.assign(new Error("denied"), { code: "EPERM" });
     return realRead(file, encoding);
   };
+  await store.update((state) => {
+    projectOf(state, "a").lastCollectedDay = "with-leftovers";
+  });
+  assert.equal(JSON.parse(fs.files.get(STATE_FILE)).projects.a.lastCollectedDay, "with-leftovers");
+});
+
+test("a rename that fails for another reason leaves the lock alone", async () => {
+  const fs = makeFs();
+  const clock = makeClock();
+  const old = new Date(clock.now().getTime() - 120000).toISOString();
+  fs.files.set(LOCK_FILE, JSON.stringify({ at: old, token: "one" }));
+  const realRename = fs.rename;
+  fs.rename = async (from, to) => {
+    if (from === LOCK_FILE) throw Object.assign(new Error("denied"), { code: "EPERM" });
+    return realRename(from, to);
+  };
+  const { store } = makeStore(fs, { clock, options: { lockTimeoutMs: 100 } });
+  await assert.rejects(store.update(() => null), /timed out/);
+  assert.ok(fs.files.has(LOCK_FILE));
+});
+
+test("a lock with garbage content that disappears while checking its age is simply retried", async () => {
+  const fs = makeFs();
+  fs.files.set(LOCK_FILE, "garbage");
+  fs.stat = async (target) => {
+    if (target === LOCK_FILE) {
+      fs.files.delete(LOCK_FILE);
+      throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    }
+    return { mtimeMs: 0 };
+  };
+  const { store } = makeStore(fs);
   await store.update((state) => {
     projectOf(state, "a").lastCollectedDay = "ok";
   });
   assert.equal(JSON.parse(fs.files.get(STATE_FILE)).projects.a.lastCollectedDay, "ok");
+  fs.files.set(LOCK_FILE, "garbage");
+  fs.stat = async (target) => {
+    if (target === LOCK_FILE) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return { mtimeMs: 0 };
+  };
+  await assert.rejects(makeStore(fs, { options: { lockTimeoutMs: 100 } }).store.update(() => null), /timed out/);
+});
+
+test("a write whose lock was lost is aborted and the whole transaction retried", async () => {
+  const fs = makeFs();
+  const { store } = makeStore(fs);
+  let runs = 0;
+  const result = await store.update((state) => {
+    runs += 1;
+    if (runs === 1) fs.files.delete(LOCK_FILE);
+    projectOf(state, "a").ledger = { day: "2026-11-18", count: runs };
+    return runs;
+  });
+  assert.equal(result, 2);
+  assert.equal(JSON.parse(fs.files.get(STATE_FILE)).projects.a.ledger.count, 2);
+  assert.deepEqual([...fs.files.keys()], [STATE_FILE]);
+  assert.equal(fs.operations.filter((operation) => operation[0] === "rename").length, 1);
+});
+
+test("a lock taken over by someone else also aborts the write", async () => {
+  const fs = makeFs();
+  const { store } = makeStore(fs);
+  let runs = 0;
+  await store.update((state) => {
+    runs += 1;
+    if (runs === 1) fs.files.set(LOCK_FILE, JSON.stringify({ at: "2020-01-01T00:00:00.000Z", token: "thief" }));
+    projectOf(state, "a").lastCollectedDay = `run-${runs}`;
+  });
+  assert.equal(runs, 2);
+  assert.equal(JSON.parse(fs.files.get(STATE_FILE)).projects.a.lastCollectedDay, "run-2");
+});
+
+test("a lock that keeps getting lost makes the update give up without writing", async () => {
+  const fs = makeFs();
+  const { store } = makeStore(fs);
+  await assert.rejects(
+    store.update((state) => {
+      fs.files.delete(LOCK_FILE);
+      projectOf(state, "a").lastCollectedDay = "never";
+    }),
+    /lost repeatedly/
+  );
+  assert.equal(fs.files.has(STATE_FILE), false);
+  assert.deepEqual([...fs.files.keys()], []);
+});
+
+test("a failing final rename removes the temporary file", async () => {
+  const fs = makeFs();
+  fs.rename = async () => {
+    throw Object.assign(new Error("disk"), { code: "ENOSPC" });
+  };
+  const { store } = makeStore(fs);
+  await assert.rejects(
+    store.update((state) => {
+      projectOf(state, "a").lastCollectedDay = "x";
+    }),
+    /disk/
+  );
+  assert.deepEqual([...fs.files.keys()], []);
 });
 
 test("only the owner removes its lock", async () => {

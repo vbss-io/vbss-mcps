@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { json, makeConfig, makeContext, PROJECTS, savedState, TOKEN_A, totalsPayload } from "./helpers.js";
+import { collectSourceHealth, collectSourceSnapshot } from "../src/source.js";
+import { devicePayload, json, makeConfig, makeContext, PROJECTS, savedState, TOKEN_A, totalsPayload } from "./helpers.js";
 
 const ENTRY = PROJECTS[0];
 
@@ -62,14 +63,73 @@ test("budget left for only one call stores totals without devices", async () => 
   assert.equal((await ctx.service.history(ENTRY))["2026-11-17"].devices, null);
 });
 
-test("a failing totals call is reported, retried next time and bounded by the budget", async () => {
-  const ctx = makeContext({ config: makeConfig({ dailyBudget: 2 }), route: () => json({ message: "nope" }, { status: 500 }) });
+test("a failed collection backs off for 3 hours and at most 2 failures per local day", async () => {
+  const ctx = makeContext({ route: () => json({ message: "nope" }, { status: 500 }) });
   const first = await ctx.service.collectDaily(ENTRY);
   assert.equal(first.status, "failed");
   assert.match(first.error, /HTTP 500: nope/);
+  assert.equal(ctx.calls.length, 1);
+  const waiting = await ctx.service.collectDaily(ENTRY);
+  assert.equal(waiting.status, "backoff");
+  assert.match(waiting.reason, /next try after 2026-11-18T15:00:00.000Z/);
+  ctx.clock.advanceHours(2.9);
+  assert.equal((await ctx.service.collectDaily(ENTRY)).status, "backoff");
+  assert.equal(ctx.calls.length, 1);
+  ctx.clock.advanceHours(0.2);
   assert.equal((await ctx.service.collectDaily(ENTRY)).status, "failed");
-  assert.equal((await ctx.service.collectDaily(ENTRY)).status, "budget_exhausted");
   assert.equal(ctx.calls.length, 2);
+  ctx.clock.advanceHours(3.1);
+  const capped = await ctx.service.collectDaily(ENTRY);
+  assert.equal(capped.status, "backoff");
+  assert.match(capped.reason, /2 failed collection attempts today/);
+  assert.equal(ctx.calls.length, 2);
+  assert.deepEqual(savedState(ctx.fs).projects.indigo.failures, { day: "2026-11-18", count: 2, lastAt: "2026-11-18T15:06:00.000Z" });
+  ctx.clock.set("2026-11-19T00:30:00Z");
+  assert.equal((await ctx.service.collectDaily(ENTRY)).status, "failed");
+  assert.equal(ctx.calls.length, 3);
+  assert.equal(savedState(ctx.fs).projects.indigo.failures.count, 1);
+});
+
+test("auth and network failures also trigger the backoff, and a success clears it", async () => {
+  let mode = "401";
+  const ctx = makeContext({
+    route: (call) => {
+      if (mode === "401") return json({ message: "denied" }, { status: 401 });
+      if (mode === "network") throw new Error("socket hang up");
+      return call.query.dimension1 === "Device" ? json(devicePayload()) : json(totalsPayload());
+    },
+  });
+  assert.equal((await ctx.service.collectDaily(ENTRY)).status, "failed");
+  assert.equal((await ctx.service.collectDaily(ENTRY)).status, "backoff");
+  mode = "network";
+  ctx.clock.advanceHours(3.01);
+  const network = await ctx.service.collectDaily(ENTRY);
+  assert.equal(network.status, "failed");
+  assert.match(network.error, /socket hang up/);
+  mode = "ok";
+  ctx.clock.set("2026-11-19T12:00:00Z");
+  assert.equal((await ctx.service.collectDaily(ENTRY)).status, "collected");
+  assert.equal(savedState(ctx.fs).projects.indigo.failures, null);
+});
+
+test("while backing off, source tools answer from the stored history and say why", async () => {
+  const ctx = makeContext({ route: () => json({ message: "nope" }, { status: 500 }) });
+  await ctx.service.collectDaily(ENTRY);
+  const health = await collectSourceHealth(ctx, ctx.clock.now());
+  assert.equal(health.ok, false);
+  assert.match(health.problems[0], /indigo\/alpha: collection is failing, last failed attempt at/);
+  assert.equal(health.details["project.indigo.collection"], "backoff");
+  assert.match(health.details["project.indigo.lastError"], /HTTP 500/);
+  const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-17", to: "2026-11-18" }, ctx.clock.now());
+  assert.ok(snapshot.notes.some((note) => /collection is failing/.test(note)));
+  assert.equal(ctx.calls.length, 2);
+});
+
+test("budget exhaustion is not counted as a failed collection", async () => {
+  const ctx = makeContext({ config: makeConfig({ dailyBudget: 1 }) });
+  await ctx.service.fetchInsights(ENTRY, { numOfDays: 1, dimensions: [] });
+  assert.equal((await ctx.service.collectDaily(ENTRY)).status, "budget_exhausted");
+  assert.equal(savedState(ctx.fs).projects.indigo.failures, null);
 });
 
 test("a failing device call keeps the totals entry", async () => {

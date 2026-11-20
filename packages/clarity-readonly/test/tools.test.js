@@ -64,7 +64,7 @@ test("live_insights strips query strings and fragments from every dimension valu
       {
         metricName: "Traffic",
         information: [
-          { totalSessionCount: "3", Source: "a.test/p?token=zz", Campaign: "x/y#frag", URL: "https://s.test/a?b=1", Browser: "Chrome 119.0" },
+          { totalSessionCount: "3", Source: "a.test/p?token=zz", Campaign: "x/y#frag", Medium: "pricing?email=a@b.co", URL: "https://s.test/a?b=1", Browser: "Chrome 119.0" },
         ],
       },
     ]);
@@ -74,10 +74,11 @@ test("live_insights strips query strings and fragments from every dimension valu
     totalSessionCount: 3,
     Source: "a.test/p",
     Campaign: "x/y",
+    Medium: "pricing",
     URL: "https://s.test/a",
     Browser: "Chrome 119.0",
   });
-  assert.doesNotMatch(JSON.stringify(result), /token=zz|frag|b=1/);
+  assert.doesNotMatch(JSON.stringify(result), /token=zz|frag|b=1|email/);
 });
 
 test("live_insights resolves a project by label and rejects unknown, duplicate dimensions", async () => {

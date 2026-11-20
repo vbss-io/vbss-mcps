@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 
 export const STATE_VERSION = 1;
@@ -10,13 +11,18 @@ const TRANSIENT_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const TRANSIENT_ATTEMPTS = 4;
 const LOCK_BUSY_CODES = new Set(["EEXIST", "EPERM", "EBUSY"]);
 const MAX_LOCK_DELAY_MS = 250;
+const MAX_TRANSACTION_ATTEMPTS = 5;
+
+function randomSuffix() {
+  return randomBytes(4).toString("hex");
+}
 
 function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function emptyProject() {
-  return { ledger: { day: null, count: 0 }, lastCollectedDay: null, collection: null, lastAttempt: null, history: {}, cache: {} };
+  return { ledger: { day: null, count: 0 }, lastCollectedDay: null, collection: null, failures: null, lastAttempt: null, history: {}, cache: {} };
 }
 
 function normalizeProject(raw) {
@@ -29,6 +35,7 @@ function normalizeProject(raw) {
     },
     lastCollectedDay: typeof raw.lastCollectedDay === "string" ? raw.lastCollectedDay : null,
     collection: raw.collection && typeof raw.collection === "object" ? raw.collection : null,
+    failures: raw.failures && typeof raw.failures === "object" ? raw.failures : null,
     lastAttempt: raw.lastAttempt && typeof raw.lastAttempt === "object" ? raw.lastAttempt : null,
     history: raw.history && typeof raw.history === "object" ? raw.history : {},
     cache: raw.cache && typeof raw.cache === "object" ? raw.cache : {},
@@ -85,10 +92,28 @@ export function createStore({
     return state;
   }
 
-  async function writeState(state) {
-    const temp = `${file}.tmp`;
+  async function holdsLock(token) {
+    try {
+      return JSON.parse(await fs.readFile(lockFile, "utf8")).token === token;
+    } catch {
+      return false;
+    }
+  }
+
+  async function writeFenced(state, token) {
+    const temp = `${file}.${pid}.${randomSuffix()}.tmp`;
     await fs.writeFile(temp, JSON.stringify(state, null, 2), "utf8");
-    await withTransientRetry(() => fs.rename(temp, file));
+    try {
+      if (!(await holdsLock(token))) {
+        await fs.unlink(temp).catch(() => {});
+        return false;
+      }
+      await withTransientRetry(() => fs.rename(temp, file));
+      return true;
+    } catch (error) {
+      await fs.unlink(temp).catch(() => {});
+      throw error;
+    }
   }
 
   async function exists(target) {
@@ -130,18 +155,40 @@ export function createStore({
     }
     try {
       if (Number.isNaN(lockedAt)) lockedAt = (await fs.stat(lockFile)).mtimeMs;
-      if (now().getTime() - lockedAt <= staleMs) return false;
-      if ((await fs.readFile(lockFile, "utf8")) !== text) return false;
-      await fs.unlink(lockFile);
-      return true;
     } catch (error) {
       return error?.code === "ENOENT";
+    }
+    if (now().getTime() - lockedAt <= staleMs) return false;
+    const parked = `${lockFile}.stale.${pid}.${randomSuffix()}`;
+    try {
+      await fs.rename(lockFile, parked);
+    } catch (error) {
+      return error?.code === "ENOENT";
+    }
+    let parkedText = null;
+    try {
+      parkedText = await fs.readFile(parked, "utf8");
+    } catch {
+      parkedText = null;
+    }
+    await fs.unlink(parked).catch(() => {});
+    if (parkedText !== null && parkedText !== text) await restoreLock(parkedText);
+    return true;
+  }
+
+  async function restoreLock(text) {
+    try {
+      const handle = await fs.open(lockFile, "wx");
+      await handle.writeFile(text);
+      await handle.close();
+    } catch {
+      return;
     }
   }
 
   async function acquire() {
     sequence += 1;
-    const token = `${pid}-${sequence}`;
+    const token = `${pid}-${sequence}-${randomSuffix()}`;
     const deadline = now().getTime() + lockTimeoutMs;
     let delay = 20;
     for (;;) {
@@ -182,15 +229,20 @@ export function createStore({
 
   async function update(task) {
     await ensureDirectory();
-    const token = await acquire();
-    try {
-      const state = await readState();
-      const before = JSON.stringify(state);
-      const result = await task(state);
-      if (JSON.stringify(state) !== before) await writeState(state);
-      return result;
-    } finally {
-      await release(token);
+    for (let attempt = 1; ; attempt++) {
+      const token = await acquire();
+      try {
+        const state = await readState();
+        const before = JSON.stringify(state);
+        const result = await task(state);
+        if (JSON.stringify(state) === before) return result;
+        if (await writeFenced(state, token)) return result;
+      } finally {
+        await release(token);
+      }
+      if (attempt >= MAX_TRANSACTION_ATTEMPTS) {
+        throw new Error(`the state lock ${lockFile} was lost repeatedly, giving up`);
+      }
     }
   }
 

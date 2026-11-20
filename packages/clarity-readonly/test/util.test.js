@@ -5,7 +5,6 @@ import {
   daysBetween,
   errorResult,
   localDay,
-  localHour,
   messageOf,
   normalizeDay,
   parseRange,
@@ -111,36 +110,35 @@ test("sanitizeRow converts numbers, strips URLs, drops titles", () => {
   assert.deepEqual(sanitizeRow(null), {});
 });
 
-test("sanitizeRow strips query and fragment from any host-like or path-like value", () => {
+test("sanitizeRow strips query and fragment from every string except enum-like dimensions", () => {
   const row = sanitizeRow({
     Source: "a.test/p?token=zz",
-    Campaign: "landing/page#section",
-    Medium: "/checkout?order=1",
-    Referrer: "?utm=1",
+    Campaign: "localhost:3000?token=abc",
+    Medium: "pricing?email=a@b.co",
     Channel: "#top",
-    Browser: "Chrome 119.0",
+    Referrer: "?utm=1",
+    Other: "name.with.dots?x=1#y",
+    Free: "what? really",
+    Browser: "Chrome?119",
     OS: "Windows 10?",
     Device: "what? really",
-    Other: "name.with.dots?x=1#y",
+    "Country/Region": "Brazil?",
+    Country: "BR#1",
   });
   assert.deepEqual(row, {
     Source: "a.test/p",
-    Campaign: "landing/page",
-    Medium: "/checkout",
-    Referrer: "",
+    Campaign: "localhost:3000",
+    Medium: "pricing",
     Channel: "",
-    Browser: "Chrome 119.0",
+    Referrer: "",
+    Other: "name.with.dots",
+    Free: "what",
+    Browser: "Chrome?119",
     OS: "Windows 10?",
     Device: "what? really",
-    Other: "name.with.dots",
+    "Country/Region": "Brazil?",
+    Country: "BR#1",
   });
-});
-
-test("localHour follows the timezone", () => {
-  const date = new Date("2026-11-18T05:30:00Z");
-  assert.equal(localHour(date, "UTC"), 5);
-  assert.equal(localHour(date, "America/Sao_Paulo"), 2);
-  assert.equal(localHour(new Date("2026-11-18T00:10:00Z"), "UTC"), 0);
 });
 
 test("pick is case-insensitive and tolerates missing rows", () => {

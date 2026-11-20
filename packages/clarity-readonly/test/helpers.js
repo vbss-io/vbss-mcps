@@ -60,6 +60,7 @@ export function makeFs(initial = {}, { dirs = ["/", "/state"] } = {}) {
     },
     async rename(from, to) {
       operations.push(["rename", from, to]);
+      if (!files.has(from)) throw fsError("ENOENT");
       files.set(to, files.get(from));
       files.delete(from);
     },
