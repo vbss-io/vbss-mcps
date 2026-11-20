@@ -25,7 +25,7 @@ Adicione no `.mcp.json` do projeto (ou no `~/.claude.json`):
         "TIKTOK_CLIENT_SECRET": "your-client-secret",
         "TIKTOK_REDIRECT_URI": "https://example.net/",
         "TIKTOK_ACCOUNTS": "ridgeline:project-id-1,indigo:project-id-2",
-        "TIKTOK_STATE_FILE": "/caminho/absoluto/tiktok-state.json",
+        "TIKTOK_STATE_DIR": "/caminho/absoluto/tiktok-state",
         "TIKTOK_TIMEZONE": "America/Sao_Paulo"
       }
     }
@@ -41,8 +41,8 @@ No Windows, use `"command": "cmd"` e `"args": ["/c", "npx", "-y", "@vbss-ai/mcp-
 - `TIKTOK_CLIENT_SECRET` (obrigatória): client secret do app. Nunca aparece em log, resposta de tool nem mensagem de erro (vira `[REDACTED]`).
 - `TIKTOK_REDIRECT_URI` (obrigatória): a mesma URL registrada no Login Kit do app. Tem de ser `https`, sem query string e sem fragmento.
 - `TIKTOK_ACCOUNTS` (obrigatória): lista separada por vírgula de `chave:projeto`. A chave é um apelido seu para a conta (letras, números, `_`, `.`, `-`); o projeto é o id do projeto no Hub a que a conta pertence e vira a dimensão `project` do snapshot. Só as contas listadas são consultadas.
-- `TIKTOK_STATE_FILE` (obrigatória): caminho absoluto do arquivo de estado (tokens e histórico diário). Veja "Arquivo de estado".
-- `TIKTOK_<CHAVE>_REFRESH_TOKEN` (opcional): semente de refresh token de uma conta, usada só enquanto o arquivo de estado não tiver um. `<CHAVE>` é a chave em maiúsculas com tudo que não for letra ou número trocado por `_` (`ridge-line` vira `TIKTOK_RIDGE_LINE_REFRESH_TOKEN`).
+- `TIKTOK_STATE_DIR` (obrigatória): caminho absoluto do diretório de estado (tokens e histórico diário). O servidor cria só esse último nível, nunca os pais. Sem ela o servidor encerra na partida. Veja "Diretório de estado".
+- `TIKTOK_<CHAVE>_REFRESH_TOKEN` (opcional): semente de refresh token de uma conta, adotada uma única vez, na primeira vez que o servidor a vê. `<CHAVE>` é a chave em maiúsculas com tudo que não for letra ou número trocado por `_` (`ridge-line` vira `TIKTOK_RIDGE_LINE_REFRESH_TOKEN`).
 - `TIKTOK_TIMEZONE` (opcional): fuso IANA para fechar dias e meses (padrão `UTC`, inválido derruba a partida).
 - `TIKTOK_PKCE` (opcional): `true` liga PKCE no auxiliar de autorização (padrão desligado). Veja "Pendências de confirmação".
 
@@ -62,30 +62,42 @@ Sem as variáveis obrigatórias válidas o servidor encerra na partida dizendo q
 `source_health`:
 
 - `credential.state` é o pior estado entre as contas, sempre um de `expired`, `unknown`, `expiring` ou `valid` (os valores aceitos pelo Hub). `expiresAt` é o vencimento mais próximo do refresh token entre as contas que o conhecem.
-- Por conta: `unknown` (sem token no estado nem semente, ou arquivo de estado ilegível; o problema diz "credential missing" ou o erro do arquivo); `expired` (refresh token vencido pela data ou recusado pelo TikTok com `invalid_grant`); `expiring` (faltam menos de 30 dias); `valid`. Em todos os casos de problema, `problems` manda rodar o auxiliar de autorização (`node src/auth.js <chave>`).
+- Por conta: `unknown` (sem token no estado nem semente, ou diretório de estado ilegível; o problema diz "credential missing" ou o erro do arquivo); `expired` (refresh token vencido pela data ou recusado pelo TikTok com `invalid_grant`); `expiring` (faltam menos de 30 dias); `valid`. Em todos os casos de problema, `problems` manda rodar o auxiliar de autorização (`node src/auth.js <chave>`).
 - `ok` é `true` só com todas as contas `valid` ou `expiring` e alcançáveis (`expiring` gera aviso em `problems`, mas não derruba `ok`).
 - `latestDataAt` é o instante da leitura bem-sucedida; sem nenhuma leitura, o último dia do histórico. `coverage` vai do primeiro ao último dia do histórico.
-- `details` traz só escalares: `account.<chave>.credential`, `reachable`, `followers`, `likes`, `videos`, `refreshExpiresAt`, `error`.
+- `details` traz só escalares: `account.<chave>.credential`, `reachable`, `followers`, `likes`, `videos`, `refreshExpiresAt`, `error`, e `refreshDiscarded` quando uma renovação foi descartada porque o auxiliar de autorização gravou um token mais novo no meio dela.
 
 `source_snapshot`:
 
 - `period`, `generatedAt`, `rawRef: null`, `revision` (hash do período e das séries, estável quando nada mudou) e `notes`, no mesmo formato dos demais pacotes.
 - Dimensões de toda série: `{ project, account }`.
-- Séries diárias, uma por dia local do intervalo, lidas do histórico do arquivo de estado: `followers`, `likes_total`, `videos`. O dia de hoje é `partial`; dia sem leitura no histórico é `null` com `unknown`; dia futuro é `unknown`. O valor de um dia é a última leitura feita naquele dia.
+- Séries diárias, uma por dia local do intervalo, lidas do histórico do diretório de estado: `followers`, `likes_total`, `videos`. O dia de hoje é `partial`; dia sem leitura no histórico é `null` com `unknown`; dia futuro é `unknown`. O valor de um dia é a última leitura feita naquele dia.
 - Séries mensais de conteúdo, uma por mês do intervalo: `videos_published` e, somando os vídeos publicados naquele mês, `video_views`, `video_likes`, `video_comments`, `video_shares`. Os contadores são o acumulado de toda a vida do vídeo até o momento da leitura, não o que aconteceu dentro do mês (há uma nota explicando isso).
 - Mês `partial`: o mês corrente, o recortado por `from`/`to` e qualquer mês com vídeo publicado há menos de 7 dias. Mês sem vídeos, com a lista completa, vale 0 (contagem de eventos). Vídeo sem algum contador torna a soma daquele mês `null` com `unknown`.
 - Falha de consulta vira `null` com `unknown` e uma nota. Nunca 0 para dado ausente.
 
-## Arquivo de estado
+## Diretório de estado
 
-`TIKTOK_STATE_FILE` guarda, por conta: access token, refresh token, vencimentos, escopos e o histórico diário dos totais (um registro por dia local, no máximo 1000 dias por conta).
+Vários processos compartilham o mesmo diretório (uma sessão do Claude por `.mcp.json`, o coletor do Hub, testes, o auxiliar de autorização) sem nenhum lock: a correção só depende de criação exclusiva (`wx`) e de arquivos pequenos por chave. Não existe arquivo de estado único nem `TIKTOK_STATE_FILE`.
 
-- Escrita atômica: grava `<arquivo>.tmp` (permissão 0600 em sistemas POSIX) e renomeia, repetindo o rename até 5 vezes com espera crescente em EPERM, EBUSY e EACCES (comum no Windows). Se o rename nunca passar, o `.tmp` é mantido com o estado novo (inclusive o refresh token rotacionado), o erro informa o caminho e a próxima escrita aplica o `.tmp` antes de seguir. Só o processo do MCP e o auxiliar de autorização escrevem no arquivo; o servidor recria o diretório pai apenas quando ele não existe e nunca cria outros.
-- Vários processos podem compartilhar o mesmo arquivo (uma sessão por `.mcp.json`, o coletor do Hub, o auxiliar). Toda escrita é ler-alterar-gravar sob um lock `<arquivo>.lock` (criado com `wx`, com pid e horário; espera até 15 s com espera crescente; lock com mais de 60 s é tomado). A renovação de token roda dentro do lock: relê o arquivo e, se outro processo já renovou, usa o token dele sem chamar o TikTok; senão renova e grava antes de soltar o lock. Só a conta e o dia alterados são mesclados, nunca uma cópia velha do arquivo. Se um processo morrer segurando o lock, ele é tomado após 60 s; se nenhum processo estiver rodando, pode apagar o `.lock` à mão.
-- Arquivo corrompido ou com formato inesperado nunca é sobrescrito: o servidor reporta o erro.
-- O servidor relê o arquivo antes de cada operação, então um login novo feito pelo auxiliar com o MCP rodando é aproveitado sem reiniciar.
-- Mantenha o arquivo fora do repositório (por exemplo em `<workspace>/.local/`). Ele contém tokens em texto: trate como segredo.
+- `tokens/<conta>/<seq de 6 dígitos>.json`: cadeia de tokens, criada só com `wx` e nunca reescrita. Cada entrada guarda access token e vencimento, refresh token e vencimento, `obtainedAt`, `source` (`auth`, `seed` ou `refresh`) e `fromSeq`. O token vigente é a maior seq legível.
+- `refresh/<conta>/<N>`, `<N>.retry<n>` e `<N>.failed`: claims de renovação e a última falha.
+- `invalid/<conta>/<K>` e `rejected/<conta>/<K>`: refresh token recusado com `invalid_grant` e access token recusado pela API, por seq. Nunca afetam seqs mais novas.
+- `seeds/<conta>/<hash>`: sementes de `TIKTOK_<CHAVE>_REFRESH_TOKEN` já vistas (criação exclusiva) e a seq que cada uma gerou.
+- `history/<conta>/<AAAA-MM-DD>.json`: totais do dia (seguidores, curtidas, vídeos), um arquivo por dia, regravado no mesmo dia (último escritor vence, dados equivalentes), teto de 1000 dias. Totais iguais aos já gravados não geram escrita.
+- Todo arquivo regravável é escrito em `<arquivo>.<pid>.<aleatório>.tmp` e renomeado. EPERM, EBUSY e EACCES na criação exclusiva, na leitura e no rename são transitórios (nova tentativa com espera crescente, número limitado, comum no Windows); EEXIST significa nome já tomado.
+- O diretório contém tokens em texto: trate como segredo e mantenha fora do repositório (por exemplo em `<workspace>/.local/`). Os arquivos são criados com modo 0600 onde o sistema suporta.
+- Diretório inutilizável (por exemplo pasta pai inexistente): `source_health` devolve `ok: false` com o problema e `credential.state` `unknown`, e `source_snapshot` devolve notas, sem lançar erro.
 - O histórico só existe a partir da primeira chamada de `source_health` ou `source_snapshot`; o TikTok não devolve série histórica de seguidores. Para ter um registro por dia, algo precisa chamar uma delas todo dia.
+
+### Como o token é renovado
+
+- Há renovação quando o access token da seq vigente `N` tem menos de 10 minutos de vida (ou foi recusado pela API). O processo cria `refresh/<conta>/N` com `wx`; só quem ganha chama o endpoint de token, uma única vez (sem repetição interna, timeout de 30 s). Depois de ganhar, ele relê a cadeia e desiste, sem chamar a API, se `N` já não for a maior seq.
+- O resultado vira exatamente a seq `N+1`, criada com `wx`. Se `N+1` já existe (o auxiliar gravou uma cadeia mais nova no meio), o resultado da renovação é descartado e a seq mais nova vence (`refreshDiscarded` no health).
+- Quem perde o claim usa o access token de `N` enquanto ele ainda valer; se já venceu, espera `N+1` por até 45 s e, sem ela, responde com um problema temporário claro, sem chamar o TikTok.
+- Falha que não seja `invalid_grant` (429, 5xx, rede, timeout) grava `refresh/<conta>/N.failed`; nova tentativa só depois de 5 minutos, pelo claim numerado `N.retry<n>` (n de 1 a 5). Claim sem `N+1` e com mais de 3 minutos é considerado morto e resgatado do mesmo jeito. Se o vencedor original já tinha consumido o refresh token, a nova tentativa recebe `invalid_grant`, grava `invalid/<conta>/N` e o health passa a `expired` com a instrução de rodar o auxiliar.
+- O auxiliar de autorização grava o token novo como a próxima seq livre (`wx` em laço), então sempre termina como vigente.
+- Semente (`TIKTOK_<CHAVE>_REFRESH_TOKEN`): adotada só na primeira vez que é vista (`seeds/<conta>/<hash>` com `wx`) como a próxima seq livre, sem access token, e usada na primeira renovação. Marcador vazio ou órfão é resgatado depois de 2 minutos por `.retry<n>`, e uma semente igual a um refresh token já presente na cadeia nunca é adotada de novo.
 
 ## Configurar a credencial, passo a passo
 
@@ -95,7 +107,7 @@ Sem as variáveis obrigatórias válidas o servidor encerra na partida dizendo q
 4. Em escopos, habilite `user.info.basic`, `user.info.stats` e `video.list`. Nada de `video.publish`, `video.upload` ou outros de escrita.
 5. Troque o app para **Sandbox** (toggle ao lado do nome do app, **Create Sandbox**), refaça a configuração dos produtos, redirect URI e escopos na sandbox e clique em **Apply changes**. Na sandbox, em **Target users**, use **Add account** para cadastrar as duas contas (`@ridgeline.example.org` e `@indigo.create`); a documentação diz que podem levar até 1 hora para aparecer. Cada conta precisa ser sua.
 6. Copie o **Client key** e o **Client secret** da sandbox para `TIKTOK_CLIENT_KEY` e `TIKTOK_CLIENT_SECRET`.
-7. Defina `TIKTOK_ACCOUNTS`, `TIKTOK_REDIRECT_URI`, `TIKTOK_STATE_FILE` e `TIKTOK_TIMEZONE` (num arquivo `.env` ou no ambiente).
+7. Defina `TIKTOK_ACCOUNTS`, `TIKTOK_REDIRECT_URI`, `TIKTOK_STATE_DIR` e `TIKTOK_TIMEZONE` (num arquivo `.env` ou no ambiente).
 8. Rode o auxiliar de autorização uma vez por conta:
 
 ```bash
@@ -105,10 +117,10 @@ node src/auth.js indigo --env-file /caminho/tiktok.env
 
    O auxiliar aceita `--env-file` do próprio Node ou a sua opção `--env-file <caminho>` depois do script (lida sem dependências; variáveis já presentes no ambiente têm prioridade). Com o pacote instalado, o binário é `vbss-mcp-tiktok-auth`.
 
-9. O auxiliar imprime a URL de autorização. Abra num navegador logado na conta TikTok correta e aprove. O TikTok redireciona para a Redirect URI; copie o endereço completo da barra de endereço (ou só o `code`) e cole no terminal. O auxiliar confere o `state` (recusa se não bater), troca o código por tokens e grava no arquivo de estado. Nenhum token é impresso.
+9. O auxiliar imprime a URL de autorização. Abra num navegador logado na conta TikTok correta e aprove. O TikTok redireciona para a Redirect URI; copie o endereço completo da barra de endereço (ou só o `code`) e cole no terminal. O auxiliar confere o `state` (recusa se não bater), troca o código por tokens e grava como a próxima seq da cadeia no diretório de estado. Nenhum token é impresso.
 10. Confira com `source_health`: as duas contas devem vir `valid`.
 
-O servidor renova sozinho o access token quando ele vence ou está a menos de 10 minutos de vencer e grava o refresh token novo, já que o TikTok rotaciona o refresh token a cada renovação e invalida o anterior. Se o refresh token vencer ou for invalidado, `source_health` passa a `expired` e é preciso repetir o passo 8 para a conta.
+O servidor renova sozinho o access token quando ele vence ou está a menos de 10 minutos de vencer e grava o refresh token novo como a próxima seq da cadeia, já que o TikTok rotaciona o refresh token a cada renovação e invalida o anterior (veja "Como o token é renovado"). Se o refresh token vencer ou for invalidado, `source_health` passa a `expired` e é preciso repetir o passo 8 para a conta.
 
 ## Limites
 
@@ -154,7 +166,7 @@ npm install
         "TIKTOK_CLIENT_SECRET": "your-client-secret",
         "TIKTOK_REDIRECT_URI": "https://example.net/",
         "TIKTOK_ACCOUNTS": "ridgeline:project-id-1",
-        "TIKTOK_STATE_FILE": "/caminho/absoluto/tiktok-state.json"
+        "TIKTOK_STATE_DIR": "/caminho/absoluto/tiktok-state"
       }
     }
   }
@@ -168,7 +180,7 @@ npm test -w @vbss-ai/mcp-tiktok-readonly
 npm run test:coverage -w @vbss-ai/mcp-tiktok-readonly
 ```
 
-Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados; nenhuma chamada real é feita. A cobertura mínima é 90% de linhas e funções e 80% de branches.
+Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados, mais um teste com processos reais (8 filhos mais o auxiliar de autorização, tokens de renovação de uso único) em diretórios temporários criados e removidos pelo próprio teste fora da árvore do git (`TIKTOK_TEST_TMP`, o `.local/.tmp` do workspace ou o diretório temporário do sistema); nenhuma chamada real é feita. A cobertura mínima é 90% de linhas e funções e 80% de branches.
 
 ## Fontes
 

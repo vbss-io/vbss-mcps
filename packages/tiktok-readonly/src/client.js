@@ -37,7 +37,7 @@ function errorDetailOf(payload, fallback) {
 }
 
 export function createClient({ secrets = [], fetchImpl = globalThis.fetch, baseUrl = BASE_URL, sleep = defaultSleep, timeoutMs = 30000 }) {
-  async function send(method, path, { query, headers = {}, form, json, secrets: extraSecrets = [], retryServerErrors = true } = {}) {
+  async function send(method, path, { query, headers = {}, form, json, secrets: extraSecrets = [] } = {}) {
     if (!ALLOWED.has(`${method} ${path}`)) {
       throw new TiktokApiError(`Request ${method} ${path} is not allowed: this client only performs the documented read-only calls`);
     }
@@ -81,7 +81,7 @@ export function createClient({ secrets = [], fetchImpl = globalThis.fetch, baseU
       throw new TiktokApiError(`HTTP ${status}: ${redact(errorDetailOf(payload, response.statusText || "request failed"), known)}`, {
         status,
         code,
-        retryable: status === 429 || (retryServerErrors && status >= 500),
+        retryable: status === 429 || status >= 500,
         retryAfterMs: parseRetryAfter(response.headers?.get?.("retry-after")),
       });
     }
@@ -91,7 +91,8 @@ export function createClient({ secrets = [], fetchImpl = globalThis.fetch, baseU
     return payload;
   }
 
-  function request(method, path, options = {}) {
+  function request(method, path, { retry = true, ...options } = {}) {
+    if (!retry) return send(method, path, options);
     return withRetry(() => send(method, path, options), { sleep });
   }
 

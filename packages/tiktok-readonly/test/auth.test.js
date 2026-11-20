@@ -12,10 +12,14 @@ import {
   NOW,
   REDIRECT_URI,
   ROTATED,
-  STATE_PATH,
-  stateOf,
+  at,
+  chain,
+  row,
+  sha,
+  STATE_DIR,
   tokenFail,
   tokenOk,
+  viewOf,
 } from "./helpers.js";
 
 const ENV = {
@@ -23,7 +27,7 @@ const ENV = {
   TIKTOK_CLIENT_SECRET: CLIENT_SECRET,
   TIKTOK_REDIRECT_URI: REDIRECT_URI,
   TIKTOK_ACCOUNTS: "retro:proj-retro,imag:proj-imag",
-  TIKTOK_STATE_FILE: STATE_PATH,
+  TIKTOK_STATE_DIR: STATE_DIR,
 };
 
 const STATE = "0123456789abcdef0123456789abcdef";
@@ -124,45 +128,53 @@ test("the full flow prints the url, exchanges the pasted code and persists the t
     grant_type: "authorization_code",
     redirect_uri: REDIRECT_URI,
   });
-  const saved = stateOf(ctx.fs).accounts.retro;
+  const saved = viewOf(ctx).current;
+  assert.equal(saved.seq, 1);
   assert.equal(saved.accessToken, ACCESS);
   assert.equal(saved.refreshToken, ROTATED);
+  assert.equal(saved.refreshHash, sha(ROTATED));
+  assert.equal(saved.source, "auth");
   assert.equal(saved.accessExpiresAt, "2026-11-19T12:00:00.000Z");
   assert.equal(saved.refreshExpiresAt, "2027-11-18T12:00:00.000Z");
-  assert.ok(!ctx.fs.files.has(`${STATE_PATH}.tmp`));
-  assert.deepEqual(ctx.fs.ops.filter((op) => ["write", "rename"].includes(op[0])).map((op) => op[0]), ["write", "rename"]);
+  assert.deepEqual(viewOf(ctx).leftovers, []);
+  assert.equal(ctx.fs.ops.filter((op) => op[0] === "open")[0][2], "wx");
   const output = ctx.lines.join("\n");
   assert.ok(!output.includes(ACCESS) && !output.includes(ROTATED) && !output.includes(CLIENT_SECRET));
   assert.match(output, /Credentials saved for retro/);
   assert.ok(!output.includes("Warning"));
 });
 
-test("the helper takes the same state file lock as the server around its write", async () => {
-  const ctx = setup({ answer: (lines) => redirectFor(lines) });
+test("the helper writes the next free seq with an exclusive create, on top of what other processes wrote", async () => {
+  const fs = makeFs(chain("retro", row(), row({ source: "refresh", fromSeq: 1 })));
+  const ctx = setup({ answer: (lines) => redirectFor(lines), fs });
   assert.equal(await ctx.run(), 0);
-  const kinds = ctx.fs.ops.map((op) => op[0]).filter((kind) => ["lock", "write", "rename", "unlock"].includes(kind));
-  assert.deepEqual(kinds, ["lock", "write", "rename", "unlock"]);
-  assert.equal(ctx.fs.ops.find((op) => op[0] === "lock")[1], `${STATE_PATH}.lock`);
-  assert.ok(!ctx.fs.files.has(`${STATE_PATH}.lock`));
+  const view = viewOf({ fs });
+  assert.equal(view.tokens.length, 3);
+  assert.equal(view.current.source, "auth");
+  assert.equal(view.current.refreshToken, ROTATED);
+  assert.ok(fs.files.has(at("tokens", "retro", "000003.json")));
+  assert.ok([...fs.files.keys()].every((name) => !name.endsWith(".lock")));
 });
 
 test("a state mismatch is refused before any network call or write", async () => {
   const ctx = setup({ answer: () => `${REDIRECT_URI}?code=abc&state=forged` });
   assert.equal(await ctx.run(), 1);
   assert.equal(ctx.calls.length, 0);
-  assert.equal(ctx.fs.ops.filter((op) => op[0] === "write").length, 0);
+  assert.equal(ctx.fs.ops.filter((op) => op[0] === "open").length, 0);
   assert.match(ctx.lines.at(-1), /state mismatch/);
 });
 
 test("a bare code is accepted with a warning, the rest of the account history is preserved", async () => {
-  const fs = makeFs({ [STATE_PATH]: JSON.stringify({ version: 1, accounts: { retro: { history: { "2026-11-17": { followers: 1, likes: 2, videos: 3 } } }, imag: { refreshToken: "rft.keepkeepkeep" } } }) });
+  const fs = makeFs({
+    [at("history", "retro", "2026-11-17.json")]: JSON.stringify({ followers: 1, likes: 2, videos: 3 }),
+    ...chain("imag", row({ refreshToken: "rft.keepkeepkeep" })),
+  });
   const ctx = setup({ answer: () => "justthecode", fs });
   assert.equal(await ctx.run(), 0);
   assert.ok(ctx.lines.some((line) => line.includes("state could not be checked")));
-  const state = stateOf(fs);
-  assert.deepEqual(state.accounts.retro.history["2026-11-17"], { followers: 1, likes: 2, videos: 3 });
-  assert.equal(state.accounts.retro.refreshToken, ROTATED);
-  assert.equal(state.accounts.imag.refreshToken, "rft.keepkeepkeep");
+  assert.deepEqual(viewOf({ fs }).history["2026-11-17"], { followers: 1, likes: 2, videos: 3 });
+  assert.equal(viewOf({ fs }).current.refreshToken, ROTATED);
+  assert.equal(viewOf({ fs }, "imag").current.refreshToken, "rft.keepkeepkeep");
 });
 
 test("PKCE sends a verifier and the hex sha256 challenge when requested by flag or env", async () => {
@@ -179,7 +191,7 @@ test("PKCE sends a verifier and the hex sha256 challenge when requested by flag 
 });
 
 test("the env file is read without extra dependencies and the process environment wins", async () => {
-  const files = { "creds.env": `TIKTOK_CLIENT_KEY=fromfile\nTIKTOK_CLIENT_SECRET="${CLIENT_SECRET}"\nTIKTOK_REDIRECT_URI=${REDIRECT_URI}\nTIKTOK_ACCOUNTS=retro:proj-retro\nTIKTOK_STATE_FILE=${STATE_PATH}\n` };
+  const files = { "creds.env": `TIKTOK_CLIENT_KEY=fromfile\nTIKTOK_CLIENT_SECRET="${CLIENT_SECRET}"\nTIKTOK_REDIRECT_URI=${REDIRECT_URI}\nTIKTOK_ACCOUNTS=retro:proj-retro\nTIKTOK_STATE_DIR=${STATE_DIR}\n` };
   const ctx = setup({ env: { TIKTOK_CLIENT_KEY: "fromenv" }, argv: ["--env-file", "creds.env", "retro"], files, answer: (lines) => redirectFor(lines) });
   assert.equal(await ctx.run(), 0);
   assert.equal(new URL(authorizeLine(ctx.lines)).searchParams.get("client_key"), "fromenv");
@@ -230,16 +242,14 @@ function json200(body) {
   return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 }
 
-test("a state write that cannot replace the file is reported, the old state survives and the new tokens stay in the tmp file", async () => {
-  const fs = makeFs({ [STATE_PATH]: JSON.stringify({ version: 1, accounts: { retro: { refreshToken: "rft.oldoldoldold" } } }) });
-  fs.failOn = "rename";
+test("a state directory that cannot be written is reported without leaking tokens", async () => {
+  const fs = makeFs(chain("retro", row({ refreshToken: "rft.oldoldoldold" })));
+  fs.inject("open", "EIO");
   const ctx = setup({ answer: (lines) => redirectFor(lines), fs });
   assert.equal(await ctx.run(), 1);
-  assert.match(ctx.lines.at(-1), /failed to replace the state file/);
-  assert.ok(ctx.lines.at(-1).includes(`${STATE_PATH}.tmp`));
+  assert.match(ctx.lines.at(-1), /state file could not be created: EIO/);
   assert.ok(!ctx.lines.join("\n").includes(ROTATED));
-  assert.equal(stateOf(fs).accounts.retro.refreshToken, "rft.oldoldoldold");
-  assert.equal(JSON.parse(fs.files.get(`${STATE_PATH}.tmp`)).accounts.retro.refreshToken, ROTATED);
+  assert.equal(viewOf({ fs }).tokens.length, 1);
 });
 
 test("isMain recognizes the entry script, including through links, and rejects others", () => {

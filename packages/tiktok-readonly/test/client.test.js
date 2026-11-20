@@ -32,7 +32,7 @@ test("form and json bodies are encoded with the right content type", async () =>
   assert.deepEqual(calls[1].json, { max_count: 20 });
 });
 
-test("429 and 5xx are retried honoring Retry-After, token calls only retry 429", async () => {
+test("429 and 5xx are retried honoring Retry-After, calls with retry disabled make exactly one attempt", async () => {
   let attempts = 0;
   const { client, delays } = build(() => {
     attempts += 1;
@@ -49,7 +49,7 @@ test("429 and 5xx are retried honoring Retry-After, token calls only retry 429",
     tokenAttempts += 1;
     return tokenFail(500, "server_error", "boom");
   });
-  await assert.rejects(token.client.request("POST", "/v2/oauth/token/", { form: {}, retryServerErrors: false }), /HTTP 500/);
+  await assert.rejects(token.client.request("POST", "/v2/oauth/token/", { form: {}, retry: false }), /HTTP 500/);
   assert.equal(tokenAttempts, 1);
 
   let limited = 0;
@@ -57,8 +57,8 @@ test("429 and 5xx are retried honoring Retry-After, token calls only retry 429",
     limited += 1;
     return apiFail(429, "rate_limit_exceeded", "slow");
   });
-  await assert.rejects(throttled.client.request("POST", "/v2/oauth/token/", { form: {}, retryServerErrors: false }), /HTTP 429/);
-  assert.equal(limited, 3);
+  await assert.rejects(throttled.client.request("POST", "/v2/oauth/token/", { form: {}, retry: false }), /HTTP 429/);
+  assert.equal(limited, 1);
 });
 
 test("errors carry status and code and never include secrets", async () => {

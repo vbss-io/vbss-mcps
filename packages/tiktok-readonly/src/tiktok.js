@@ -4,8 +4,6 @@ export const USER_FIELDS = ["follower_count", "following_count", "likes_count", 
 export const VIDEO_FIELDS = ["id", "create_time", "duration", "view_count", "like_count", "comment_count", "share_count"];
 export const MAX_PAGE_SIZE = 20;
 export const MAX_PAGES = 10;
-export const REFRESH_MARGIN_MS = 10 * 60 * 1000;
-export const EXPIRING_DAYS = 30;
 export const SCOPES = ["user.info.basic", "user.info.stats", "video.list"];
 
 const DEFAULT_ACCESS_SECONDS = 7200;
@@ -17,23 +15,6 @@ function finiteOrNull(value) {
 
 function isoAfter(nowMs, seconds) {
   return new Date(nowMs + seconds * 1000).toISOString();
-}
-
-function validIso(value) {
-  if (typeof value !== "string") return null;
-  const parsed = Date.parse(value);
-  return Number.isNaN(parsed) ? null : new Date(parsed).toISOString();
-}
-
-export function assessCredential(entry, seed, nowMs) {
-  const refreshToken = entry?.refreshToken ?? seed ?? null;
-  if (!refreshToken) return { state: "unknown", expiresAt: null };
-  const expiresAt = validIso(entry?.refreshExpiresAt);
-  if (expiresAt === null) return { state: "valid", expiresAt: null };
-  const remainingMs = Date.parse(expiresAt) - nowMs;
-  if (remainingMs <= 0) return { state: "expired", expiresAt };
-  if (remainingMs < EXPIRING_DAYS * 86400000) return { state: "expiring", expiresAt };
-  return { state: "valid", expiresAt };
 }
 
 export function tokenRecord(response, nowMs, previous = {}) {
@@ -62,7 +43,7 @@ export function exchangeAuthorizationCode(client, config, { code, codeVerifier =
     redirect_uri: config.redirectUri,
   };
   if (codeVerifier !== null) form.code_verifier = codeVerifier;
-  return client.request("POST", TOKEN_PATH, { form, secrets: [code, codeVerifier].filter(Boolean), retryServerErrors: false });
+  return client.request("POST", TOKEN_PATH, { form, secrets: [code, codeVerifier].filter(Boolean), retry: false });
 }
 
 export function refreshAccessToken(client, config, refreshToken) {
@@ -72,7 +53,7 @@ export function refreshAccessToken(client, config, refreshToken) {
     grant_type: "refresh_token",
     refresh_token: refreshToken,
   };
-  return client.request("POST", TOKEN_PATH, { form, secrets: [refreshToken], retryServerErrors: false });
+  return client.request("POST", TOKEN_PATH, { form, secrets: [refreshToken], retry: false });
 }
 
 function normalizeVideo(raw) {
@@ -90,48 +71,15 @@ function normalizeVideo(raw) {
   };
 }
 
-export function createTiktokApi({ config, store, client, now = () => new Date() }) {
+export function createTiktokApi({ config, tokens, client }) {
   function accountOf(key) {
     const account = config.accounts.find((item) => item.key === key);
     if (!account) throw new Error(`Account "${key}" is not configured`);
     return account;
   }
 
-  function ensureAccessToken(key, { rejected = null } = {}) {
-    const account = accountOf(key);
-    const usable = (entry) =>
-      Boolean(entry?.accessToken) &&
-      entry.accessToken !== rejected &&
-      Date.parse(entry.accessExpiresAt ?? "") - now().getTime() > REFRESH_MARGIN_MS;
-    return store.getAccount(key).then((cached) => {
-      if (usable(cached)) return cached.accessToken;
-      return store.mutate(async (state) => {
-        const entry = state.accounts[key] ?? {};
-        if (usable(entry)) return { changed: false, value: entry.accessToken };
-        const refreshToken = entry.refreshToken ?? account.seedRefreshToken;
-        if (!refreshToken) {
-          throw new TiktokApiError(`no credential for account ${key}: run the auth helper (node src/auth.js ${key})`, { code: "credential_missing" });
-        }
-        const response = await refreshAccessToken(client, config, refreshToken);
-        const record = tokenRecord(response, now().getTime(), { ...entry, refreshToken });
-        state.accounts[key] = { ...entry, ...record };
-        return { changed: true, value: record.accessToken };
-      });
-    });
-  }
-
-  async function authed(key, call) {
-    const token = await ensureAccessToken(key);
-    try {
-      return await call(token);
-    } catch (error) {
-      if (error?.code !== "access_token_invalid") throw error;
-      return call(await ensureAccessToken(key, { rejected: token }));
-    }
-  }
-
   function fetchUserStats(key) {
-    return authed(key, async (token) => {
+    return tokens.withToken(accountOf(key), async (token) => {
       const payload = await client.request("GET", "/v2/user/info/", {
         query: { fields: USER_FIELDS.join(",") },
         headers: { Authorization: `Bearer ${token}` },
@@ -143,6 +91,7 @@ export function createTiktokApi({ config, store, client, now = () => new Date() 
   }
 
   async function fetchVideos(key, { limit = MAX_PAGE_SIZE, cursor = null, maxPages = 1, stopBeforeMs = null } = {}) {
+    const account = accountOf(key);
     const pageSize = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
     const pageLimit = Math.min(Math.max(1, maxPages), MAX_PAGES);
     const videos = [];
@@ -155,7 +104,7 @@ export function createTiktokApi({ config, store, client, now = () => new Date() 
     while (pages < pageLimit) {
       const body = { max_count: pageSize };
       if (next !== null) body.cursor = next;
-      const payload = await authed(key, (token) =>
+      const payload = await tokens.withToken(account, (token) =>
         client.request("POST", "/v2/video/list/", {
           query: { fields: VIDEO_FIELDS.join(",") },
           headers: { Authorization: `Bearer ${token}` },
@@ -193,5 +142,5 @@ export function createTiktokApi({ config, store, client, now = () => new Date() 
     return { videos, nextCursor, hasMore, pages, skipped, boundReached };
   }
 
-  return { ensureAccessToken, fetchUserStats, fetchVideos, accountOf };
+  return { fetchUserStats, fetchVideos, accountOf };
 }

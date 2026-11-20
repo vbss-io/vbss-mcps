@@ -1,14 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseAccounts, loadConfig, parseEnvFile, seedEnvName } from "../src/config.js";
-import { STATE_PATH } from "./helpers.js";
+import { STATE_DIR } from "./helpers.js";
 
 const BASE = {
   TIKTOK_CLIENT_KEY: "key-1",
   TIKTOK_CLIENT_SECRET: "secret-value-1",
   TIKTOK_REDIRECT_URI: "https://example.net/",
   TIKTOK_ACCOUNTS: "retro:proj-a,imag:proj-b",
-  TIKTOK_STATE_FILE: STATE_PATH,
+  TIKTOK_STATE_DIR: STATE_DIR,
 };
 
 test("loadConfig parses a full environment with defaults", () => {
@@ -26,8 +26,16 @@ test("loadConfig parses a full environment with defaults", () => {
   assert.equal(custom.pkce, true);
 });
 
+test("the old TIKTOK_STATE_FILE is not supported: only TIKTOK_STATE_DIR counts", () => {
+  const env = { ...BASE, TIKTOK_STATE_FILE: STATE_DIR };
+  delete env.TIKTOK_STATE_DIR;
+  assert.throws(() => loadConfig(env), /TIKTOK_STATE_DIR environment variable is required/);
+  assert.equal(loadConfig(BASE).stateDir, STATE_DIR);
+  assert.equal("legacyStateFile" in loadConfig(BASE), false);
+});
+
 test("loadConfig names the missing variable without echoing values", () => {
-  for (const name of ["TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET", "TIKTOK_REDIRECT_URI", "TIKTOK_STATE_FILE"]) {
+  for (const name of ["TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET", "TIKTOK_REDIRECT_URI", "TIKTOK_STATE_DIR"]) {
     const env = { ...BASE };
     delete env[name];
     assert.throws(() => loadConfig(env), new RegExp(name));
@@ -40,7 +48,7 @@ test("loadConfig validates the redirect uri, the state path and the time zone", 
   for (const bad of ["http://example.net/", "not a url", "https://example.net/?a=1", "https://example.net/#frag"]) {
     assert.throws(() => loadConfig({ ...BASE, TIKTOK_REDIRECT_URI: bad }), /TIKTOK_REDIRECT_URI/);
   }
-  assert.throws(() => loadConfig({ ...BASE, TIKTOK_STATE_FILE: "relative/state.json" }), /absolute/);
+  assert.throws(() => loadConfig({ ...BASE, TIKTOK_STATE_DIR: "relative/state" }), /absolute/);
   assert.throws(() => loadConfig({ ...BASE, TIKTOK_TIMEZONE: "Nowhere/Land" }), /TIKTOK_TIMEZONE/);
   let message = "";
   try {

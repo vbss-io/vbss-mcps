@@ -5,8 +5,9 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
 import { createClient } from "./client.js";
 import { loadConfig, parseEnvFile } from "./config.js";
-import { createStateStore } from "./state.js";
+import { createStore } from "./store.js";
 import { exchangeAuthorizationCode, SCOPES, tokenRecord } from "./tiktok.js";
+import { createTokenManager } from "./token.js";
 import { messageOf } from "./util.js";
 
 export const AUTHORIZE_URL = "https://www.tiktok.com/v2/auth/authorize/";
@@ -118,12 +119,12 @@ export async function runAuth({
     const client = createClient({ secrets: config.secrets, fetchImpl, sleep });
     const response = await exchangeAuthorizationCode(client, config, { code, codeVerifier });
     const record = tokenRecord(response, now().getTime());
-    if (record.refreshToken === null) throw new Error("TikTok did not return a refresh token");
-    const store = createStateStore({ path: config.stateFile, ...(fs ? { fs } : {}), ...(sleep ? { sleep } : {}) });
-    await store.saveTokens(account.key, record);
+    const store = createStore({ dir: config.stateDir, ...(fs ? { fs } : {}), ...(sleep ? { sleep } : {}), now: () => now().getTime() });
+    const tokens = createTokenManager({ store, client, config, now });
+    await tokens.saveAuthorization(account, response);
     const granted = (record.scope ?? "").split(",").filter(Boolean);
     const missing = SCOPES.filter((scope) => !granted.includes(scope));
-    print(`Credentials saved for ${account.key} in the state file.`);
+    print(`Credentials saved for ${account.key} in the state directory.`);
     print(`Access token expires at ${record.accessExpiresAt}; refresh token expires at ${record.refreshExpiresAt ?? "an unknown time"}.`);
     print(`Granted scopes: ${granted.join(", ") || "none reported"}.`);
     if (missing.length > 0) {

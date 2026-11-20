@@ -19,7 +19,7 @@ import {
 function setup(route, options = {}) {
   const ctx = makeContext(route, options);
   const server = makeFakeServer();
-  registerTools(server, { api: ctx.api, store: ctx.store, config: ctx.config, now: () => NOW });
+  registerTools(server, { api: ctx.api, store: ctx.store, tokens: ctx.tokens, config: ctx.config, now: () => NOW });
   return { ...ctx, server };
 }
 
@@ -103,7 +103,7 @@ test("a thrown error inside source_health becomes a tool error", async () => {
   const ctx = makeContext(healthyRoute);
   const server = makeFakeServer();
   const brokenConfig = { ...ctx.config, accounts: null };
-  registerTools(server, { api: ctx.api, store: ctx.store, config: brokenConfig });
+  registerTools(server, { api: ctx.api, store: ctx.store, tokens: ctx.tokens, config: brokenConfig });
   const health = await server.call("source_health");
   assert.equal(health.isError, true);
 });

@@ -15,10 +15,10 @@ function resolveAccount(config, name) {
   throw new Error(`Account "${name}" is not configured. Configured: ${configured}`);
 }
 
-export function registerTools(server, { api, store, config, now = () => new Date() }) {
+export function registerTools(server, { api, store, tokens, config, now = () => new Date() }) {
   const secrets = config.secrets;
   const failure = (error) => errorResult(messageOf(error, secrets));
-  const ctx = { api, store, config };
+  const ctx = { api, store, tokens, config };
 
   server.tool(
     "list_accounts",
@@ -68,7 +68,7 @@ export function registerTools(server, { api, store, config, now = () => new Date
 
   server.tool(
     "source_health",
-    "Source contract v1 health document: credential state per account (valid, expiring when the refresh token has less than 30 days left, expired, missing), reachability and current totals. Also records today's totals in the state file history.",
+    "Source contract v1 health document: credential state per account (valid, expiring when the refresh token has less than 30 days left, expired, unknown when missing), reachability and current totals. Also records today's totals in the state directory history.",
     {},
     async () => {
       try {
@@ -81,7 +81,7 @@ export function registerTools(server, { api, store, config, now = () => new Date
 
   server.tool(
     "source_snapshot",
-    "Source contract v1 snapshot: daily followers, likes_total and videos from the state file history, and monthly videos_published plus lifetime video_views, video_likes, video_comments, video_shares per configured account. Also records today's totals in the state file history.",
+    "Source contract v1 snapshot: daily followers, likes_total and videos from the state directory history, and monthly videos_published plus lifetime video_views, video_likes, video_comments, video_shares per configured account. Also records today's totals in the state directory history.",
     {
       from: z.string().describe("Start date (ISO, e.g., 2026-08-01)"),
       to: z.string().describe("End date (ISO, e.g., 2026-11-18)"),

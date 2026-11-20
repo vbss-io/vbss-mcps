@@ -75,9 +75,9 @@ export function loadConfig(env = process.env) {
   const clientSecret = required(env, "TIKTOK_CLIENT_SECRET");
   const redirectUri = parseRedirectUri(required(env, "TIKTOK_REDIRECT_URI"));
   const accounts = parseAccounts(env.TIKTOK_ACCOUNTS, env);
-  const stateFile = required(env, "TIKTOK_STATE_FILE");
-  if (!isAbsolute(stateFile)) {
-    throw new Error("TIKTOK_STATE_FILE must be an absolute path");
+  const stateDir = required(env, "TIKTOK_STATE_DIR");
+  if (!isAbsolute(stateDir)) {
+    throw new Error("TIKTOK_STATE_DIR must be an absolute path");
   }
   const timezone = validateTimeZone((env.TIKTOK_TIMEZONE ?? "").trim() || "UTC");
   const secrets = [clientSecret, ...accounts.map((account) => account.seedRefreshToken).filter(Boolean)];
@@ -86,7 +86,7 @@ export function loadConfig(env = process.env) {
     clientSecret,
     redirectUri,
     accounts,
-    stateFile,
+    stateDir,
     timezone,
     pkce: parseFlag(env.TIKTOK_PKCE),
     secrets,

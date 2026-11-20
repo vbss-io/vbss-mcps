@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { isExpiredCredential, isScopeError } from "./client.js";
-import { assessCredential } from "./tiktok.js";
 import { addDays, isPartialWindow, localDay, messageOf, monthWindows, parseRange } from "./util.js";
 
 export const CONTRACT_VERSION = 1;
@@ -11,7 +10,7 @@ const REQUIRED_TOTALS = ["follower_count", "likes_count", "video_count"];
 const CREDENTIAL_RANK = ["expired", "unknown", "expiring", "valid"];
 
 export const LIFETIME_NOTE = "video_views, video_likes, video_comments and video_shares are lifetime-to-date counters read at generation time, summed over the videos published in each month; they are not the views or likes that happened during that month";
-export const HISTORY_NOTE = "followers, likes_total and videos come from the daily history kept in the state file: one reading per local day (the last one taken that day), days before the first reading are unknown";
+export const HISTORY_NOTE = "followers, likes_total and videos come from the daily history kept in the state directory: one reading per local day (the last one taken that day), days before the first reading are unknown";
 
 const DAILY_METRICS = [
   { metric: "followers", unit: "followers", field: "followers" },
@@ -28,7 +27,7 @@ const MONTHLY_METRICS = [
 ];
 
 function isCredentialFailure(error) {
-  return isExpiredCredential(error) || error?.code === "credential_missing";
+  return isExpiredCredential(error) || error?.code === "credential_missing" || error?.code === "credential_expired";
 }
 
 async function readTotals(ctx, account, day) {
@@ -58,13 +57,13 @@ async function checkAccount(ctx, account, now, today) {
   const nowMs = now.getTime();
   let assessment;
   try {
-    assessment = assessCredential(await ctx.store.getAccount(account.key), account.seedRefreshToken, nowMs);
+    assessment = await ctx.tokens.inspect(account);
   } catch (error) {
     const message = messageOf(error, secrets);
     facts[`${prefix}.credential`] = "unknown";
     facts[`${prefix}.reachable`] = false;
     facts[`${prefix}.error`] = message;
-    problems.push(`${label}: state file problem: ${message}`);
+    problems.push(`${label}: state directory problem: ${message}`);
     return { facts, problems, assessment: { state: "unknown", expiresAt: null }, reachable: false };
   }
   facts[`${prefix}.credential`] = assessment.state;
@@ -89,6 +88,8 @@ async function checkAccount(ctx, account, now, today) {
       assessment = { state: "expired", expiresAt: assessment.expiresAt };
       facts[`${prefix}.credential`] = "expired";
       problems.push(`${label}: credential rejected by TikTok: ${authHint(account)}`);
+    } else if (error?.code === "refresh_pending") {
+      problems.push(`${label}: ${message}`);
     } else if (isScopeError(error)) {
       problems.push(`${label}: a required scope is not granted: authorize user.info.stats and video.list again with the auth helper`);
     } else {
@@ -96,9 +97,12 @@ async function checkAccount(ctx, account, now, today) {
     }
     return { facts, problems, assessment, reachable: false };
   }
-  assessment = assessCredential(await ctx.store.getAccount(account.key), account.seedRefreshToken, nowMs);
+  assessment = await ctx.tokens.inspect(account);
+  const event = ctx.tokens.lastEvent(account.key);
   facts[`${prefix}.credential`] = assessment.state;
   facts[`${prefix}.refreshExpiresAt`] = assessment.expiresAt;
+  if (event.discarded) facts[`${prefix}.refreshDiscarded`] = true;
+  if (event.error) facts[`${prefix}.refreshError`] = event.error;
   if (assessment.state === "expiring") {
     problems.push(`${label}: refresh token expires in ${daysLeft(assessment.expiresAt, nowMs)} days: ${authHint(account)}`);
   }
@@ -129,7 +133,7 @@ export async function collectSourceHealth(ctx, now = new Date()) {
   const days = [];
   for (const account of ctx.config.accounts) {
     try {
-      days.push(...Object.keys(await ctx.store.getHistory(account.key)));
+      days.push(...(await ctx.store.historyDays(account.key)));
     } catch {
       allOk = false;
     }
@@ -228,7 +232,8 @@ async function accountSeries(ctx, account, range, windows, days, now, today, not
   }
   let history = {};
   try {
-    history = await ctx.store.getHistory(account.key);
+    const stored = await ctx.store.historyDays(account.key);
+    history = await ctx.store.readHistory(account.key, stored.filter((day) => day >= range.from && day <= range.to));
   } catch (error) {
     notes.push(`${label}: history unavailable: ${messageOf(error, secrets)}`);
   }

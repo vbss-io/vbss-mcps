@@ -1,48 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  assessCredential,
-  exchangeAuthorizationCode,
-  MAX_PAGE_SIZE,
-  refreshAccessToken,
-  tokenRecord,
-  VIDEO_FIELDS,
-} from "../src/tiktok.js";
+import { exchangeAuthorizationCode, MAX_PAGE_SIZE, refreshAccessToken, tokenRecord, VIDEO_FIELDS } from "../src/tiktok.js";
 import { createClient } from "../src/client.js";
-import {
-  ACCESS,
-  apiFail,
-  apiOk,
-  CLIENT_KEY,
-  CLIENT_SECRET,
-  makeContext,
-  makeFetch,
-  NOW,
-  REDIRECT_URI,
-  REFRESH,
-  ROTATED,
-  STATE_PATH,
-  stateOf,
-  tokenFail,
-  tokenOk,
-  validState,
-  video,
-} from "./helpers.js";
+import { ACCESS, apiFail, apiOk, CLIENT_KEY, CLIENT_SECRET, makeContext, makeFetch, NOW, REDIRECT_URI, REFRESH, ROTATED, tokenOk, video } from "./helpers.js";
 
 const NOW_MS = NOW.getTime();
-
-test("assessCredential classifies missing (unknown), valid, expiring and expired refresh tokens", () => {
-  assert.deepEqual(assessCredential(null, null, NOW_MS), { state: "unknown", expiresAt: null });
-  assert.deepEqual(assessCredential({}, null, NOW_MS), { state: "unknown", expiresAt: null });
-  assert.deepEqual(assessCredential(null, "rft.seedseedseed", NOW_MS), { state: "valid", expiresAt: null });
-  assert.equal(assessCredential({ refreshToken: REFRESH, refreshExpiresAt: "garbage" }, null, NOW_MS).state, "valid");
-  assert.equal(assessCredential({ refreshToken: REFRESH, refreshExpiresAt: 5 }, null, NOW_MS).expiresAt, null);
-  assert.equal(assessCredential({ refreshToken: REFRESH, refreshExpiresAt: "2026-11-18T11:59:59Z" }, null, NOW_MS).state, "expired");
-  assert.equal(assessCredential({ refreshToken: REFRESH, refreshExpiresAt: "2026-11-18T12:00:00Z" }, null, NOW_MS).state, "expired");
-  assert.equal(assessCredential({ refreshToken: REFRESH, refreshExpiresAt: "2026-12-17T12:00:00Z" }, null, NOW_MS).state, "expiring");
-  assert.equal(assessCredential({ refreshToken: REFRESH, refreshExpiresAt: "2026-12-18T12:00:00Z" }, null, NOW_MS).state, "valid");
-  assert.equal(assessCredential({ refreshToken: REFRESH, refreshExpiresAt: "2026-12-18T12:00:00Z" }, null, NOW_MS).expiresAt, "2026-12-18T12:00:00.000Z");
-});
 
 test("tokenRecord converts lifetimes with the clock, keeps the previous refresh token and demands an access token", () => {
   const record = tokenRecord(
@@ -67,111 +29,8 @@ test("tokenRecord converts lifetimes with the clock, keeps the previous refresh 
   assert.throws(() => tokenRecord(null, NOW_MS), /access token/);
 });
 
-test("a still valid access token is reused, one inside the 10 minute margin is refreshed", async () => {
-  const ctx = makeContext(() => tokenOk());
-  assert.equal(await ctx.api.ensureAccessToken("retro"), ACCESS);
-  assert.equal(ctx.calls.length, 0);
-
-  ctx.clock.ms = Date.parse("2026-11-19T11:49:00Z");
-  assert.equal(await ctx.api.ensureAccessToken("retro"), ACCESS);
-  assert.equal(ctx.calls.length, 0);
-
-  ctx.clock.ms = Date.parse("2026-11-19T11:50:00Z");
-  await ctx.api.ensureAccessToken("retro");
-  assert.equal(ctx.calls.length, 1);
-});
-
-test("an expired access token is refreshed and the rotated refresh token is persisted and used next", async () => {
-  const issued = [];
-  const ctx = makeContext(
-    (call) => {
-      issued.push(call.form.refresh_token);
-      return tokenOk({ access_token: `act.fresh-${issued.length}-aaaaaaaa`, refresh_token: `rft.rotation-${issued.length}-bbbbbbbb` });
-    },
-    { state: validState({ retro: { accessToken: "act.old", accessExpiresAt: "2026-11-18T11:00:00.000Z", refreshToken: REFRESH, refreshExpiresAt: "2027-05-01T00:00:00.000Z", history: { "2026-11-17": { followers: 1, likes: 2, videos: 3 } } } }) }
-  );
-  const token = await ctx.api.ensureAccessToken("retro");
-  assert.equal(token, "act.fresh-1-aaaaaaaa");
-  const call = ctx.calls[0];
-  assert.equal(call.method, "POST");
-  assert.equal(call.path, "/v2/oauth/token/");
-  assert.equal(call.headers["Content-Type"], "application/x-www-form-urlencoded");
-  assert.deepEqual(call.form, { client_key: CLIENT_KEY, client_secret: CLIENT_SECRET, grant_type: "refresh_token", refresh_token: REFRESH });
-  const saved = stateOf(ctx.fs).accounts.retro;
-  assert.equal(saved.accessToken, "act.fresh-1-aaaaaaaa");
-  assert.equal(saved.refreshToken, "rft.rotation-1-bbbbbbbb");
-  assert.equal(saved.accessExpiresAt, "2026-11-19T12:00:00.000Z");
-  assert.equal(saved.refreshExpiresAt, "2027-11-18T12:00:00.000Z");
-  assert.deepEqual(saved.history["2026-11-17"], { followers: 1, likes: 2, videos: 3 });
-  assert.equal(stateOf(ctx.fs).accounts.imag.refreshToken, REFRESH);
-
-  ctx.clock.ms += 25 * 3600 * 1000;
-  await ctx.api.ensureAccessToken("retro");
-  assert.equal(issued[1], "rft.rotation-1-bbbbbbbb");
-  assert.equal(stateOf(ctx.fs).accounts.retro.refreshToken, "rft.rotation-2-bbbbbbbb");
-});
-
-test("a seed refresh token bootstraps an account without state and is replaced by the persisted one", async () => {
-  const accounts = [{ key: "retro", project: "proj-retro", seedRefreshToken: "rft.seedseedseedseed" }];
-  const used = [];
-  const ctx = makeContext((call) => {
-    used.push(call.form.refresh_token);
-    return tokenOk();
-  }, { state: null, accounts });
-  await ctx.api.ensureAccessToken("retro");
-  assert.equal(used[0], "rft.seedseedseedseed");
-  assert.equal(stateOf(ctx.fs).accounts.retro.refreshToken, ROTATED);
-  await ctx.api.ensureAccessToken("retro", { rejected: ACCESS });
-  assert.equal(used[1], ROTATED);
-});
-
-test("without any credential the error tells to run the auth helper", async () => {
-  const ctx = makeContext(() => tokenOk(), { state: null });
-  const error = await ctx.api.ensureAccessToken("retro").catch((caught) => caught);
-  assert.equal(error.code, "credential_missing");
-  assert.match(error.message, /node src\/auth\.js retro/);
-  assert.equal(ctx.calls.length, 0);
-  assert.throws(() => ctx.api.ensureAccessToken("ghost"), /not configured/);
-});
-
-test("a rejected refresh token surfaces invalid_grant, redacted, and leaves the state untouched", async () => {
-  const ctx = makeContext(() => tokenFail(400, "invalid_grant", `Refresh token ${REFRESH} is invalid`), {
-    state: validState({ retro: { refreshToken: REFRESH, refreshExpiresAt: "2027-05-01T00:00:00.000Z" } }),
-  });
-  const before = ctx.fs.files.get(STATE_PATH);
-  const error = await ctx.api.ensureAccessToken("retro").catch((caught) => caught);
-  assert.equal(error.code, "invalid_grant");
-  assert.ok(!error.message.includes(REFRESH));
-  assert.equal(ctx.fs.files.get(STATE_PATH), before);
-});
-
-test("parallel callers share one refresh so the rotating token is not spent twice", async () => {
-  let refreshes = 0;
-  const ctx = makeContext(
-    async () => {
-      refreshes += 1;
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      return tokenOk();
-    },
-    { state: validState({ retro: { accessToken: "act.old", accessExpiresAt: "2026-11-18T11:00:00.000Z", refreshToken: REFRESH } }) }
-  );
-  const tokens = await Promise.all([ctx.api.ensureAccessToken("retro"), ctx.api.ensureAccessToken("retro"), ctx.api.ensureAccessToken("retro")]);
-  assert.deepEqual(new Set(tokens), new Set([ACCESS]));
-  assert.equal(refreshes, 1);
-});
-
-test("a failed refresh does not poison later calls on the same account", async () => {
-  let attempt = 0;
-  const ctx = makeContext(() => {
-    attempt += 1;
-    return attempt === 1 ? tokenFail(503, "temporarily_unavailable", "later") : tokenOk();
-  }, { state: validState({ retro: { accessToken: "act.old", accessExpiresAt: "2026-11-18T11:00:00.000Z", refreshToken: REFRESH } }) });
-  await assert.rejects(ctx.api.ensureAccessToken("retro"), /HTTP 503/);
-  assert.equal(await ctx.api.ensureAccessToken("retro"), ACCESS);
-});
-
 test("user stats send the documented fields with a bearer token and null what is missing", async () => {
-  const ctx = makeContext((call) => apiOk({ user: { follower_count: 7, likes_count: "x", display_name: "someone", bio_description: "bio" } }));
+  const ctx = makeContext(() => apiOk({ user: { follower_count: 7, likes_count: "x", display_name: "someone", bio_description: "bio" } }));
   const stats = await ctx.api.fetchUserStats("retro");
   assert.deepEqual(stats, { follower_count: 7, following_count: null, likes_count: null, video_count: null });
   const call = ctx.calls[0];
@@ -180,24 +39,10 @@ test("user stats send the documented fields with a bearer token and null what is
   assert.equal(call.headers.Authorization, `Bearer ${ACCESS}`);
   const empty = makeContext(() => apiOk({}));
   assert.equal((await empty.api.fetchUserStats("retro")).follower_count, null);
+  assert.throws(() => empty.api.fetchUserStats("ghost"), /not configured/);
 });
 
-test("an access token rejected by the api is refreshed once and the call retried once", async () => {
-  let userCalls = 0;
-  const ctx = makeContext((call) => {
-    if (call.path === "/v2/oauth/token/") return tokenOk({ access_token: "act.renewed-token-aaaa" });
-    userCalls += 1;
-    if (userCalls === 1) return apiFail(401, "access_token_invalid", "expired");
-    return apiOk({ user: { follower_count: 1, following_count: 2, likes_count: 3, video_count: 4 } });
-  });
-  const stats = await ctx.api.fetchUserStats("retro");
-  assert.equal(stats.video_count, 4);
-  assert.equal(ctx.calls.filter((call) => call.path === "/v2/oauth/token/").length, 1);
-  assert.equal(ctx.calls.at(-1).headers.Authorization, "Bearer act.renewed-token-aaaa");
-
-  const stubborn = makeContext((call) => (call.path === "/v2/oauth/token/" ? tokenOk() : apiFail(401, "access_token_invalid", "expired")));
-  await assert.rejects(stubborn.api.fetchUserStats("retro"), /HTTP 401/);
-  assert.equal(stubborn.calls.length, 3);
+test("scope errors and other API errors pass through the token manager untouched", async () => {
   const scoped = makeContext(() => apiFail(403, "scope_not_authorized", "no scope"));
   const error = await scoped.api.fetchUserStats("retro").catch((caught) => caught);
   assert.equal(error.code, "scope_not_authorized");
@@ -285,7 +130,7 @@ test("video list stops early once a page reaches before the requested bound", as
   assert.equal((await empty.api.fetchVideos("retro", { maxPages: 2, stopBeforeMs: 1 })).pages, 2);
 });
 
-test("the code exchange sends the redirect uri, and the verifier only when PKCE is used", async () => {
+test("the code exchange sends the redirect uri, and the verifier only when PKCE is used, without retries", async () => {
   const { fetchImpl, calls } = makeFetch(() => tokenOk());
   const client = createClient({ secrets: [CLIENT_SECRET], fetchImpl });
   const config = { clientKey: CLIENT_KEY, clientSecret: CLIENT_SECRET, redirectUri: REDIRECT_URI };
@@ -301,4 +146,8 @@ test("the code exchange sends the redirect uri, and the verifier only when PKCE 
   assert.equal(calls[1].form.code_verifier, "verifier-abcdefgh");
   await refreshAccessToken(client, config, REFRESH);
   assert.equal(calls[2].form.grant_type, "refresh_token");
+  const failing = makeFetch(() => apiFail(429, "rate_limit_exceeded", "slow"));
+  const failingClient = createClient({ secrets: [], fetchImpl: failing.fetchImpl, sleep: async () => {} });
+  await assert.rejects(refreshAccessToken(failingClient, config, REFRESH), /HTTP 429/);
+  assert.equal(failing.calls.length, 1);
 });

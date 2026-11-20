@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
+import path from "node:path";
 import { createClient } from "../src/client.js";
-import { createStateStore } from "../src/state.js";
+import { createStore } from "../src/store.js";
 import { createTiktokApi } from "../src/tiktok.js";
+import { createTokenManager } from "../src/token.js";
+import { sha256 } from "../src/util.js";
 
 export const CLIENT_KEY = "aw-client-key-123";
 export const CLIENT_SECRET = "client-secret-value-9876";
 export const REDIRECT_URI = "https://example.test/callback/";
-export const STATE_PATH = resolve("fake-state-dir", "tiktok-state.json");
 export const NOW = new Date("2026-11-18T12:00:00Z");
 export const ACCOUNTS = [
   { key: "retro", project: "proj-retro", seedRefreshToken: null },
@@ -17,6 +18,9 @@ export const ACCOUNTS = [
 export const ACCESS = "act.access-token-aaaaaaaaaaaa";
 export const REFRESH = "rft.refresh-token-bbbbbbbbbbbb";
 export const ROTATED = "rft.rotated-token-cccccccccccc";
+export const STATE_DIR = path.resolve("fake-tiktok-state");
+export const at = (...parts) => path.join(STATE_DIR, ...parts);
+export const sha = sha256;
 
 export function json(body, init = {}) {
   return new Response(JSON.stringify(body), {
@@ -51,57 +55,120 @@ export function tokenOk(overrides = {}) {
   });
 }
 
-export function makeFs(initial = {}) {
-  const files = new Map(Object.entries(initial));
-  const mtimes = new Map();
+export function makeFs(initial = {}, { files = new Map(), dirs = new Set(), clock = { ms: NOW.getTime() } } = {}) {
+  for (const [key, value] of Object.entries(initial)) files.set(key, value);
+  const mtimes = (files.mtimes ??= new Map());
   const ops = [];
-  const missing = (path) => Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
-  const fs = {
+  const queued = new Map();
+  const stamp = (target) => mtimes.set(target, clock.ms);
+  const error = (code, target) => Object.assign(new Error(`${code} ${target}`), { code });
+  const inject = (method, ...errors) => queued.set(method, [...(queued.get(method) ?? []), ...errors]);
+  const maybeFail = (method, target) => {
+    const queue = queued.get(method);
+    if (queue && queue.length > 0) {
+      const next = queue.shift();
+      if (next !== null) throw error(next, target);
+    }
+  };
+  return {
     files,
+    dirs,
     mtimes,
     ops,
-    failOn: null,
-    failCounts: {},
-    async readFile(path) {
-      ops.push(["read", path]);
-      if (!files.has(path)) throw missing(path);
-      return files.get(path);
+    inject,
+    async readFile(target) {
+      ops.push(["readFile", target]);
+      maybeFail("readFile", target);
+      if (!files.has(target)) throw error("ENOENT", target);
+      return files.get(target);
     },
-    async writeFile(path, data, options) {
-      ops.push([path.endsWith(".lock") ? "lock" : "write", path, options?.mode, options?.flag]);
-      if (options?.flag === "wx" && files.has(path)) throw Object.assign(new Error("exists"), { code: "EEXIST" });
-      if (fs.failOn === "write" && !path.endsWith(".lock")) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
-      files.set(path, data);
-      mtimes.set(path, Date.now());
+    async writeFile(target, data) {
+      ops.push(["writeFile", target]);
+      maybeFail("writeFile", target);
+      files.set(target, data);
+      stamp(target);
     },
     async rename(from, to) {
       ops.push(["rename", from, to]);
-      if (fs.failCounts.rename > 0) {
-        fs.failCounts.rename -= 1;
-        throw Object.assign(new Error("busy"), { code: fs.failCode ?? "EPERM" });
-      }
-      if (fs.failOn === "rename") throw Object.assign(new Error("denied"), { code: fs.failCode ?? "EPERM" });
+      maybeFail("rename", from);
+      if (!files.has(from)) throw error("ENOENT", from);
       files.set(to, files.get(from));
       files.delete(from);
+      stamp(to);
     },
-    async stat(path) {
-      if (!files.has(path)) throw missing(path);
-      return { mtimeMs: mtimes.get(path) ?? Date.now() };
+    async mkdir(target) {
+      ops.push(["mkdir", target]);
+      maybeFail("mkdir", target);
+      if (dirs.has(target)) throw error("EEXIST", target);
+      dirs.add(target);
     },
-    async mkdir(path) {
-      ops.push(["mkdir", path]);
-      if (fs.failOn === "mkdir") throw Object.assign(new Error("exists"), { code: "EEXIST" });
+    async rm(target) {
+      ops.push(["rm", target]);
+      files.delete(target);
     },
-    async rm(path) {
-      ops.push([path.endsWith(".lock") ? "unlock" : "rm", path]);
-      files.delete(path);
+    async stat(target) {
+      ops.push(["stat", target]);
+      maybeFail("stat", target);
+      if (!files.has(target)) throw error("ENOENT", target);
+      return { mtimeMs: mtimes.get(target) ?? clock.ms };
+    },
+    async readdir(target) {
+      ops.push(["readdir", target]);
+      maybeFail("readdir", target);
+      const prefix = target + path.sep;
+      const names = new Set();
+      for (const key of [...files.keys(), ...dirs]) {
+        if (key.startsWith(prefix)) names.add(key.slice(prefix.length).split(path.sep)[0]);
+      }
+      if (names.size === 0 && !dirs.has(target)) throw error("ENOENT", target);
+      return [...names];
+    },
+    async open(target, flags) {
+      ops.push(["open", target, flags]);
+      maybeFail("open", target);
+      if (files.has(target)) throw error("EEXIST", target);
+      files.set(target, "");
+      stamp(target);
+      return {
+        async writeFile(data) {
+          maybeFail("handleWrite", target);
+          files.set(target, data);
+        },
+        async close() {},
+      };
     },
   };
-  return fs;
 }
 
-export function stateOf(fs) {
-  return JSON.parse(fs.files.get(STATE_PATH));
+export function iso(ms) {
+  return new Date(ms).toISOString();
+}
+
+export function row(overrides = {}) {
+  return {
+    accessToken: ACCESS,
+    accessExpiresAt: iso(NOW.getTime() + 24 * 3600000),
+    refreshToken: REFRESH,
+    refreshExpiresAt: iso(NOW.getTime() + 180 * 86400000),
+    refreshHash: sha256(REFRESH),
+    scope: "user.info.basic,user.info.stats,video.list",
+    obtainedAt: iso(NOW.getTime() - 3600000),
+    source: "auth",
+    fromSeq: null,
+    ...overrides,
+  };
+}
+
+export function chain(key, ...rows) {
+  const files = {};
+  rows.forEach((value, index) => {
+    files[at("tokens", key, `${String(index + 1).padStart(6, "0")}.json`)] = JSON.stringify(value);
+  });
+  return files;
+}
+
+export function defaultFiles(...overrides) {
+  return Object.assign({}, chain("retro", row()), chain("imag", row()), ...overrides);
 }
 
 export function makeFetch(route) {
@@ -124,65 +191,71 @@ export function makeFetch(route) {
   return { fetchImpl, calls };
 }
 
-export function validState(overrides = {}) {
-  return {
-    version: 1,
-    accounts: {
-      retro: {
-        accessToken: ACCESS,
-        accessExpiresAt: "2026-11-19T12:00:00.000Z",
-        refreshToken: REFRESH,
-        refreshExpiresAt: "2027-05-01T00:00:00.000Z",
-        scope: "user.info.basic,user.info.stats,video.list",
-        history: {},
-      },
-      imag: {
-        accessToken: ACCESS,
-        accessExpiresAt: "2026-11-19T12:00:00.000Z",
-        refreshToken: REFRESH,
-        refreshExpiresAt: "2027-05-01T00:00:00.000Z",
-        scope: "user.info.basic,user.info.stats,video.list",
-        history: {},
-      },
-      ...overrides,
-    },
-  };
-}
-
-export function makeContext(route, { state = validState(), accounts = ACCOUNTS, timezone = "UTC", now = NOW, fsOverride, storeSleep } = {}) {
-  const fs = fsOverride ?? makeFs(state === null ? {} : { [STATE_PATH]: JSON.stringify(state) });
+export function makeContext(
+  route,
+  { files = defaultFiles(), accounts = ACCOUNTS, timezone = "UTC", now = NOW, sharedFiles, sharedDirs, clock = { ms: now.getTime() }, storeOptions = {}, advanceOnSleep = false } = {}
+) {
   const { fetchImpl, calls } = makeFetch(route);
+  const fs = makeFs(files, { files: sharedFiles ?? new Map(), dirs: sharedDirs ?? new Set(), clock });
   const delays = [];
   const sleep = async (ms) => {
     delays.push(ms);
   };
-  const clock = { ms: now.getTime() };
-  const clockNow = () => new Date(clock.ms);
   const config = {
     clientKey: CLIENT_KEY,
     clientSecret: CLIENT_SECRET,
     redirectUri: REDIRECT_URI,
     accounts,
-    stateFile: STATE_PATH,
+    stateDir: STATE_DIR,
     timezone,
     pkce: false,
     secrets: [CLIENT_SECRET],
   };
-  const lockDelays = [];
-  const store = createStateStore({
-    path: STATE_PATH,
-    fs,
-    sleep: storeSleep ?? (async (ms) => {
-      lockDelays.push(ms);
-    }),
-  });
   const client = createClient({ secrets: config.secrets, fetchImpl, sleep });
-  const api = createTiktokApi({ config, store, client, now: clockNow });
-  return { api, store, client, config, fs, calls, delays, lockDelays, clock, now: clockNow };
+  const storeSleep = advanceOnSleep
+    ? async (ms) => {
+        clock.ms += ms;
+      }
+    : async () => {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      };
+  const store = createStore({ dir: STATE_DIR, fs, sleep: storeSleep, now: () => clock.ms, ...storeOptions });
+  const nowDate = () => new Date(clock.ms);
+  const tokens = createTokenManager({ store, client, config, now: nowDate });
+  const api = createTiktokApi({ config, tokens, client });
+  return { api, store, tokens, client, config, fs, calls, delays, clock, now: nowDate };
 }
 
-export function video(iso, extra = {}) {
-  const seconds = Math.floor(Date.parse(iso) / 1000);
+export function viewOf(ctx, key = "retro") {
+  const files = ctx.fs.files;
+  const under = (...parts) => {
+    const prefix = at(...parts) + path.sep;
+    return [...files.keys()].filter((name) => name.startsWith(prefix)).map((name) => [name.slice(prefix.length), files.get(name)]);
+  };
+  const parse = (raw) => {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  };
+  const tokens = under("tokens", key)
+    .map(([name, raw]) => ({ seq: Number(name.slice(0, 6)), ...parse(raw) }))
+    .sort((x, y) => x.seq - y.seq);
+  return {
+    tokens,
+    current: tokens.at(-1) ?? null,
+    invalid: under("invalid", key).map(([name]) => Number(name)).sort((x, y) => x - y),
+    rejected: under("rejected", key).map(([name]) => Number(name)).sort((x, y) => x - y),
+    seeds: under("seeds", key).map(([name]) => name),
+    refresh: under("refresh", key).map(([name]) => name).sort(),
+    history: Object.fromEntries(under("history", key).filter(([name]) => name.endsWith(".json")).map(([name, raw]) => [name.slice(0, 10), parse(raw)])),
+    leftovers: [...files.keys()].filter((name) => name.endsWith(".tmp")),
+  };
+}
+
+export function video(iso8601, extra = {}) {
+  const seconds = Math.floor(Date.parse(iso8601) / 1000);
   return {
     id: `v${seconds}`,
     create_time: seconds,

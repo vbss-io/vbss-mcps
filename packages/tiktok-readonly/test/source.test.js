@@ -11,16 +11,19 @@ import {
   CLIENT_SECRET,
   findSeries,
   healthyRoute,
-  makeContext,
+  makeContext as baseContext,
   NOW,
   REFRESH,
   ROTATED,
-  STATE_PATH,
-  stateOf,
+  at,
+  chain,
+  iso,
+  row,
+  sha,
   tokenFail,
   tokenOk,
-  validState,
   video,
+  viewOf,
 } from "./helpers.js";
 
 const ONE = [ACCOUNTS[0]];
@@ -39,7 +42,35 @@ function route({ stats = STATS, pages = null, videos = [] } = {}) {
 }
 
 function writes(ctx) {
-  return ctx.fs.ops.filter((op) => op[0] === "write").length;
+  return ctx.fs.ops.filter((op) => op[0] === "rename").length;
+}
+
+function validState(overrides = {}) {
+  const entry = { accessToken: ACCESS, accessExpiresAt: iso(NOW.getTime() + 86400000), refreshToken: REFRESH, refreshExpiresAt: row().refreshExpiresAt };
+  return { retro: entry, imag: entry, ...overrides };
+}
+
+function stateFiles(state) {
+  const files = {};
+  for (const [key, entry] of Object.entries(state ?? {})) {
+    const { history = {}, ...tokenFields } = entry;
+    const refreshToken = tokenFields.refreshToken ?? REFRESH;
+    Object.assign(
+      files,
+      chain(key, row({ accessToken: null, accessExpiresAt: null, ...tokenFields, refreshToken, refreshHash: sha(refreshToken) }))
+    );
+    for (const [day, totals] of Object.entries(history)) files[at("history", key, `${day}.json`)] = JSON.stringify(totals);
+  }
+  return files;
+}
+
+function makeContext(route, { state = validState(), ...options } = {}) {
+  const ctx = baseContext(route, { ...options, files: stateFiles(state) });
+  return ctx;
+}
+
+function stateOf(ctx) {
+  return { accounts: { retro: { history: viewOf(ctx).history }, imag: { history: viewOf(ctx, "imag").history } } };
 }
 
 test("source_health with valid credentials reports both accounts, records today's totals and leaks nothing", async () => {
@@ -48,7 +79,7 @@ test("source_health with valid credentials reports both accounts, records today'
   assertHealthShape(health);
   assert.equal(health.ok, true);
   assert.equal(health.checkedAt, "2026-11-18T12:00:00.000Z");
-  assert.deepEqual(health.credential, { state: "valid", expiresAt: "2027-05-01T00:00:00.000Z" });
+  assert.deepEqual(health.credential, { state: "valid", expiresAt: row().refreshExpiresAt });
   assert.equal(health.latestDataAt, "2026-11-18T12:00:00.000Z");
   assert.deepEqual(health.coverage, { from: "2026-11-18T00:00:00.000Z", to: "2026-11-18T00:00:00.000Z" });
   assert.equal(health.details.accountCount, 2);
@@ -58,18 +89,18 @@ test("source_health with valid credentials reports both accounts, records today'
   assert.equal(health.details["account.imag.likes"], 900);
   assert.deepEqual(health.problems, []);
   assert.ok(ctx.calls.every((call) => call.path === "/v2/user/info/" && call.method === "GET"));
-  assert.deepEqual(stateOf(ctx.fs).accounts.retro.history["2026-11-18"], { followers: 120, likes: 900, videos: 12 });
+  assert.deepEqual(stateOf(ctx).accounts.retro.history["2026-11-18"], { followers: 120, likes: 900, videos: 12 });
   const text = JSON.stringify(health);
   for (const secret of [ACCESS, REFRESH, CLIENT_SECRET]) assert.ok(!text.includes(secret));
 });
 
 test("source_health is idempotent for the day: a second call does not rewrite unchanged history", async () => {
-  const ctx = makeContext(healthyRoute);
+  const ctx = makeContext(healthyRoute, { state: validState({ retro: { accessToken: ACCESS, accessExpiresAt: iso(NOW.getTime() + 86400000) }, imag: { accessToken: ACCESS, accessExpiresAt: iso(NOW.getTime() + 86400000) } }) });
   await collectSourceHealth(ctx, NOW);
   const after = writes(ctx);
   await collectSourceHealth(ctx, new Date(NOW.getTime() + 60000));
   assert.equal(writes(ctx), after);
-  assert.equal(Object.keys(stateOf(ctx.fs).accounts.retro.history).length, 1);
+  assert.equal(Object.keys(stateOf(ctx).accounts.retro.history).length, 1);
 });
 
 test("source_health reports missing credentials as unknown without calling the network", async () => {
@@ -84,15 +115,16 @@ test("source_health reports missing credentials as unknown without calling the n
   assert.deepEqual(health.coverage, { from: null, to: null });
   assert.equal(health.problems.length, 2);
   assert.match(health.problems[0], /credential missing: run the auth helper \(node src\/auth\.js retro\)/);
+  assert.equal(health.details["account.retro.credential"], "unknown");
 });
 
 test("source_health flags an expired refresh token by date and an expiring one with the days left", async () => {
-  const expired = makeContext(healthyRoute, { state: validState({ retro: { refreshToken: REFRESH, refreshExpiresAt: "2026-11-01T00:00:00.000Z" } }) });
+  const expired = makeContext(healthyRoute, { state: validState({ retro: { accessToken: ACCESS, accessExpiresAt: "2026-11-19T12:00:00.000Z", refreshExpiresAt: "2026-11-01T00:00:00.000Z" } }) });
   const expiredHealth = await collectSourceHealth(expired, NOW);
   assert.equal(expiredHealth.credential.state, "expired");
   assert.equal(expiredHealth.ok, false);
   assert.match(expiredHealth.problems[0], /credential expired/);
-  assert.equal(expired.calls.filter((call) => call.query.fields).length, 1);
+  assert.equal(expired.calls.length, 1);
 
   const soon = makeContext(healthyRoute, { state: validState({ retro: { accessToken: ACCESS, accessExpiresAt: "2026-11-19T12:00:00.000Z", refreshToken: REFRESH, refreshExpiresAt: "2026-12-08T12:00:00.000Z" } }) });
   const soonHealth = await collectSourceHealth(soon, NOW);
@@ -118,14 +150,13 @@ test("source_health maps a refresh token rejected by TikTok to expired", async (
 
 test("source_health bootstraps from a seed token and then learns the refresh expiry", async () => {
   const accounts = [{ ...ACCOUNTS[0], seedRefreshToken: "rft.seedseedseedseed" }];
-  const ctx = makeContext(healthyRoute.bind(null), { state: null, accounts });
   const tokenCtx = makeContext((call) => (call.path === "/v2/oauth/token/" ? tokenOk() : healthyRoute(call)), { state: null, accounts });
   const health = await collectSourceHealth(tokenCtx, NOW);
   assert.equal(health.ok, true);
   assert.equal(health.credential.state, "valid");
   assert.equal(health.credential.expiresAt, "2027-11-18T12:00:00.000Z");
-  assert.equal(stateOf(tokenCtx.fs).accounts.retro.refreshToken, ROTATED);
-  assert.equal(ctx.calls.length, 0);
+  assert.equal(viewOf(tokenCtx).current.refreshToken, ROTATED);
+  assert.equal(viewOf(tokenCtx).tokens[0].source, "seed");
 });
 
 test("source_health explains scope, stats and server problems per account", async () => {
@@ -150,17 +181,17 @@ test("source_health explains scope, stats and server problems per account", asyn
   assert.equal(rejectedHealth.credential.state, "expired");
 });
 
-test("source_health survives a corrupt state file and failing history reads, and keeps the latest history day", async () => {
-  const corrupt = makeContext(healthyRoute, { state: null, accounts: ONE });
-  corrupt.fs.files.set(STATE_PATH, "{broken");
+test("source_health survives an unusable state directory and failing history reads, and keeps the latest history day", async () => {
+  const corrupt = makeContext(healthyRoute, { state: validState(), accounts: ONE });
+  corrupt.fs.inject("readdir", "EIO");
   const corruptHealth = await collectSourceHealth(corrupt, NOW);
   assertHealthShape(corruptHealth);
   assert.equal(corruptHealth.ok, false);
   assert.equal(corruptHealth.credential.state, "unknown");
-  assert.match(corruptHealth.problems.find((problem) => problem.includes("state file")), /not valid JSON/);
+  assert.match(corruptHealth.problems.find((problem) => problem.includes("state directory")), /could not be read: EIO/);
 
   const flaky = makeContext(healthyRoute, { accounts: ONE });
-  const failing = { ...flaky, store: { ...flaky.store, getHistory: async () => { throw new Error("history boom"); } } };
+  const failing = { ...flaky, store: { ...flaky.store, historyDays: async () => { throw new Error("history boom"); } } };
   assert.equal((await collectSourceHealth(failing, NOW)).ok, false);
 
   const offline = makeContext(() => apiFail(500, "internal_error", "down"), {
@@ -171,11 +202,11 @@ test("source_health survives a corrupt state file and failing history reads, and
   assert.equal(offlineHealth.latestDataAt, "2026-11-16T00:00:00.000Z");
   assert.equal(offlineHealth.coverage.from, "2026-11-10T00:00:00.000Z");
   assert.equal(offlineHealth.credential.state, "valid");
-  assert.equal(offlineHealth.credential.expiresAt, null);
+  assert.equal(offlineHealth.credential.expiresAt, row().refreshExpiresAt);
 });
 
 test("source_health mixes account states into the worst credential", async () => {
-  const ctx = makeContext(healthyRoute, { state: validState({ imag: { refreshToken: REFRESH, refreshExpiresAt: "2026-10-01T00:00:00.000Z" } }) });
+  const ctx = makeContext(healthyRoute, { state: validState({ imag: { accessToken: ACCESS, accessExpiresAt: "2026-11-19T12:00:00.000Z", refreshExpiresAt: "2026-10-01T00:00:00.000Z" } }) });
   const health = await collectSourceHealth(ctx, NOW);
   assert.equal(health.credential.state, "expired");
   assert.equal(health.credential.expiresAt, "2026-10-01T00:00:00.000Z");
@@ -226,7 +257,7 @@ test("source_snapshot writes today's history once and keeps earlier days untouch
   ctx.clock.ms += 86400000;
   const next = new Date(NOW.getTime() + 86400000);
   await collectSourceSnapshot(ctx, { from: "2026-11-01", to: "2026-11-19" }, next);
-  assert.deepEqual(Object.keys(stateOf(ctx.fs).accounts.retro.history), ["2026-11-18", "2026-11-19"]);
+  assert.deepEqual(Object.keys(stateOf(ctx).accounts.retro.history), ["2026-11-18", "2026-11-19"]);
 });
 
 test("source_snapshot sums lifetime counters per publication month and marks the current month partial", async () => {
@@ -317,7 +348,7 @@ test("months and days follow the configured time zone", async () => {
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-10-01", to: "2026-11-17" }, now);
   const published = findSeries(snapshot, "retro", "videos_published").points;
   assert.deepEqual(published.map((point) => point.value), [1, 0]);
-  assert.deepEqual(Object.keys(stateOf(ctx.fs).accounts.retro.history), ["2026-11-17"]);
+  assert.deepEqual(Object.keys(stateOf(ctx).accounts.retro.history), ["2026-11-17"]);
   const followers = findSeries(snapshot, "retro", "followers").points;
   assert.equal(followers.at(-1).completeness, "partial");
   assert.ok(snapshot.notes.some((note) => note.includes("America/Sao_Paulo")));
@@ -338,8 +369,10 @@ test("failures degrade to unknown with a note instead of 0", async () => {
   assert.ok(partial.notes.some((note) => note.includes("stats query failed")));
   assert.ok(findSeries(partial, "retro", "videos_published").points[0].value === 0);
 
-  const unreadable = makeContext(route(), { accounts: ONE, state: null });
-  unreadable.fs.files.set(STATE_PATH, "{broken");
+  const unreadable = makeContext(route(), { accounts: ONE });
+  unreadable.store.historyDays = async () => {
+    throw new Error("state directory could not be read: EIO");
+  };
   const broken = await collectSourceSnapshot(unreadable, { from: "2026-11-17", to: "2026-11-18" }, NOW);
   assert.ok(broken.notes.some((note) => note.includes("history unavailable")));
   assert.ok(findSeries(broken, "retro", "followers").points.every((point) => point.value === null));
@@ -405,11 +438,11 @@ test("credential.state is always one of the four values the Hub parser accepts, 
   const scenarios = [
     { expected: "valid", ctx: makeContext(healthyRoute) },
     { expected: "expiring", ctx: makeContext(healthyRoute, { state: validState({ retro: expiringEntry, imag: expiringEntry }) }) },
-    { expected: "expired", ctx: makeContext(healthyRoute, { state: validState({ retro: { refreshToken: REFRESH, refreshExpiresAt: "2026-01-01T00:00:00.000Z" } }) }) },
+    { expected: "expired", ctx: makeContext(healthyRoute, { state: validState({ retro: { accessToken: ACCESS, accessExpiresAt: "2026-11-19T12:00:00.000Z", refreshExpiresAt: "2026-01-01T00:00:00.000Z" } }) }) },
     { expected: "unknown", ctx: makeContext(healthyRoute, { state: null }) },
   ];
-  const corrupt = makeContext(healthyRoute, { state: null });
-  corrupt.fs.files.set(STATE_PATH, "{broken");
+  const corrupt = makeContext(healthyRoute);
+  corrupt.fs.inject("readdir", "EIO");
   scenarios.push({ expected: "unknown", ctx: corrupt });
   for (const { expected, ctx } of scenarios) {
     const health = await collectSourceHealth(ctx, NOW);
