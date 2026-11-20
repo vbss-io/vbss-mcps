@@ -63,11 +63,15 @@ export function loadConfig(env = process.env) {
   if (missing.length > 0) {
     throw new Error(`Missing project API token environment variable(s): ${missing.join(", ")}`);
   }
-  const stateFile = (env.CLARITY_STATE_FILE ?? "").trim();
-  if (!stateFile) {
-    throw new Error("CLARITY_STATE_FILE environment variable is required (absolute path of the history state file)");
+  const explicitDir = (env.CLARITY_STATE_DIR ?? "").trim();
+  const legacyFile = (env.CLARITY_STATE_FILE ?? "").trim();
+  if (!explicitDir && !legacyFile) {
+    throw new Error("CLARITY_STATE_DIR environment variable is required (absolute path of the state directory; CLARITY_STATE_FILE is still accepted)");
   }
-  if (!path.isAbsolute(stateFile)) {
+  if (explicitDir && !path.isAbsolute(explicitDir)) {
+    throw new Error("CLARITY_STATE_DIR must be an absolute path");
+  }
+  if (legacyFile && !path.isAbsolute(legacyFile)) {
     throw new Error("CLARITY_STATE_FILE must be an absolute path");
   }
   const timezone = (env.CLARITY_TIMEZONE ?? "").trim() || "UTC";
@@ -76,7 +80,8 @@ export function loadConfig(env = process.env) {
   }
   return {
     projects: withTokens,
-    stateFile,
+    stateDir: explicitDir || `${legacyFile}.d`,
+    legacyFile: legacyFile || null,
     timezone,
     dailyBudget: parseBudget(env.CLARITY_DAILY_BUDGET),
     tokens: withTokens.map((entry) => entry.token),

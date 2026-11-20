@@ -82,7 +82,7 @@ export function registerTools(server, { service, config, now = () => new Date() 
 
   server.tool(
     "history",
-    "Daily entries stored by this MCP for a configured project between from and to (totals and device sessions). Reads the state file only, no API request. History starts on the first collection day.",
+    "Daily entries stored by this MCP for a configured project between from and to (totals and device sessions). Reads the state directory only, no API request. History starts on the first collection day.",
     {
       project: z.string().describe("Project key from CLARITY_PROJECTS or its unique project label"),
       from: z.string().describe("Start date (ISO, e.g., 2026-11-01)"),
@@ -92,9 +92,8 @@ export function registerTools(server, { service, config, now = () => new Date() 
       try {
         const entry = resolveProject(config, project);
         const range = parseRange(from, to);
-        const stored = await service.history(entry);
+        const stored = await service.history(entry, range);
         const days = Object.keys(stored)
-          .filter((day) => day >= range.from && day <= range.to)
           .sort()
           .map((day) => ({ day, ...stored[day] }));
         return truncatedResult({ key: entry.key, project: entry.project, from: range.from, to: range.to, count: days.length, days });

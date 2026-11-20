@@ -6,7 +6,7 @@ const BASE = {
   CLARITY_PROJECTS: "indigo:proj-1,ridge-line:proj-2",
   CLARITY_INDIGO_TOKEN: "token-one-1234",
   CLARITY_RIDGE_LINE_TOKEN: "token-two-5678",
-  CLARITY_STATE_FILE: "/state/clarity.json",
+  CLARITY_STATE_DIR: "/state/clarity",
 };
 
 test("tokenVariable uppercases and maps hyphens", () => {
@@ -47,9 +47,25 @@ test("loadConfig names every missing token variable without echoing values", () 
   });
 });
 
-test("loadConfig requires an absolute state file", () => {
-  assert.throws(() => loadConfig({ ...BASE, CLARITY_STATE_FILE: "" }), /CLARITY_STATE_FILE environment variable is required/);
-  assert.throws(() => loadConfig({ ...BASE, CLARITY_STATE_FILE: "relative/state.json" }), /absolute path/);
+test("loadConfig requires an absolute state directory", () => {
+  const { CLARITY_STATE_DIR, ...withoutState } = BASE;
+  assert.ok(CLARITY_STATE_DIR);
+  assert.throws(() => loadConfig(withoutState), /CLARITY_STATE_DIR environment variable is required/);
+  assert.throws(() => loadConfig({ ...BASE, CLARITY_STATE_DIR: "relative/state" }), /CLARITY_STATE_DIR must be an absolute path/);
+  assert.equal(loadConfig(BASE).stateDir, "/state/clarity");
+  assert.equal(loadConfig(BASE).legacyFile, null);
+});
+
+test("loadConfig accepts CLARITY_STATE_FILE for compatibility using <file>.d", () => {
+  const { CLARITY_STATE_DIR, ...withoutState } = BASE;
+  assert.ok(CLARITY_STATE_DIR);
+  const config = loadConfig({ ...withoutState, CLARITY_STATE_FILE: "/state/clarity.json" });
+  assert.equal(config.stateDir, "/state/clarity.json.d");
+  assert.equal(config.legacyFile, "/state/clarity.json");
+  assert.throws(() => loadConfig({ ...withoutState, CLARITY_STATE_FILE: "relative.json" }), /CLARITY_STATE_FILE must be an absolute path/);
+  const both = loadConfig({ ...BASE, CLARITY_STATE_FILE: "/state/old.json" });
+  assert.equal(both.stateDir, "/state/clarity");
+  assert.equal(both.legacyFile, "/state/old.json");
 });
 
 test("loadConfig validates timezone and budget", () => {

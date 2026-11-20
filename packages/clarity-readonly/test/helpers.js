@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { createClient } from "../src/client.js";
 import { createService } from "../src/insights.js";
+import { createState } from "../src/state.js";
 import { createStore } from "../src/store.js";
 
 export const TOKEN_A = "clr-token-alpha-1234567890";
 export const TOKEN_B = "clr-token-beta-0987654321";
-export const STATE_FILE = "/state/clarity.json";
+export const STATE_DIR = "/state/clarity";
 export const START = "2026-11-18T12:00:00Z";
 export const PROJECTS = [
   { key: "indigo", project: "alpha", token: TOKEN_A },
@@ -15,7 +16,8 @@ export const PROJECTS = [
 export function makeConfig(overrides = {}) {
   return {
     projects: PROJECTS,
-    stateFile: STATE_FILE,
+    stateDir: STATE_DIR,
+    legacyFile: null,
     timezone: "UTC",
     dailyBudget: 6,
     tokens: [TOKEN_A, TOKEN_B],
@@ -40,11 +42,27 @@ function fsError(code, message = code) {
   return Object.assign(new Error(message), { code });
 }
 
+function parentOf(target) {
+  return target.slice(0, target.lastIndexOf("/")) || "/";
+}
+
 export function makeFs(initial = {}, { dirs = ["/", "/state"] } = {}) {
-  const files = new Map(Object.entries(initial));
+  const files = new Map();
   const directories = new Set(dirs);
   const mtimes = new Map();
   const operations = [];
+  const addAncestors = (target) => {
+    for (let current = parentOf(target); current !== "/" && !directories.has(current); current = parentOf(current)) {
+      directories.add(current);
+    }
+  };
+  for (const [name, content] of Object.entries(initial)) {
+    addAncestors(name);
+    files.set(name, content);
+  }
+  const requireParent = (target) => {
+    if (!directories.has(parentOf(target))) throw fsError("ENOENT");
+  };
   const fs = {
     files,
     dirs: directories,
@@ -56,27 +74,26 @@ export function makeFs(initial = {}, { dirs = ["/", "/state"] } = {}) {
     },
     async writeFile(file, content) {
       operations.push(["write", file]);
+      requireParent(file);
       files.set(file, content);
     },
     async rename(from, to) {
       operations.push(["rename", from, to]);
       if (!files.has(from)) throw fsError("ENOENT");
+      requireParent(to);
       files.set(to, files.get(from));
       files.delete(from);
     },
     async mkdir(dir, options) {
       operations.push(["mkdir", dir, options?.recursive === true]);
       if (options?.recursive) {
-        let current = dir;
-        while (current !== "/" && current !== ".") {
+        for (let current = dir; current !== "/" && !directories.has(current); current = parentOf(current)) {
           directories.add(current);
-          current = current.slice(0, current.lastIndexOf("/")) || "/";
         }
         return;
       }
       if (directories.has(dir)) throw fsError("EEXIST");
-      const parent = dir.slice(0, dir.lastIndexOf("/")) || "/";
-      if (!directories.has(parent)) throw fsError("ENOENT");
+      if (!directories.has(parentOf(dir))) throw fsError("ENOENT");
       directories.add(dir);
     },
     async stat(target) {
@@ -86,6 +103,7 @@ export function makeFs(initial = {}, { dirs = ["/", "/state"] } = {}) {
     },
     async open(file, flag) {
       operations.push(["open", file, flag]);
+      requireParent(file);
       if (flag === "wx" && files.has(file)) throw fsError("EEXIST");
       files.set(file, "");
       return {
@@ -99,6 +117,20 @@ export function makeFs(initial = {}, { dirs = ["/", "/state"] } = {}) {
       operations.push(["unlink", file]);
       if (!files.has(file)) throw fsError("ENOENT");
       files.delete(file);
+    },
+    async readdir(dir) {
+      if (!directories.has(dir)) throw fsError("ENOENT");
+      const prefix = dir === "/" ? "/" : `${dir}/`;
+      const names = new Set();
+      for (const name of [...files.keys(), ...directories]) {
+        if (name.startsWith(prefix) && name.length > prefix.length) names.add(name.slice(prefix.length).split("/")[0]);
+      }
+      return [...names];
+    },
+    async rm(target) {
+      operations.push(["rm", target]);
+      for (const name of [...files.keys()]) if (name === target || name.startsWith(`${target}/`)) files.delete(name);
+      for (const name of [...directories]) if (name === target || name.startsWith(`${target}/`)) directories.delete(name);
     },
   };
   return fs;
@@ -170,17 +202,52 @@ export function makeFetch(route = defaultRoute) {
 export function makeContext({ route = defaultRoute, config = makeConfig(), fs = makeFs(), clock = makeClock(), pid = 1 } = {}) {
   const { fetchImpl, calls } = makeFetch(route);
   const clients = Object.fromEntries(config.projects.map((entry) => [entry.key, createClient({ token: entry.token, fetchImpl })]));
-  const sleep = async (ms) => {
-    clock.advanceHours(ms / 3600000);
-    await new Promise((resolve) => setImmediate(resolve));
-  };
-  const store = createStore({ file: config.stateFile, fs, now: clock.now, sleep, pid });
-  const service = createService({ config, store, clients, now: clock.now });
-  return { config, fs, clock, calls, service, store, clients };
+  const store = createStore({ dir: config.stateDir, fs, sleep: async () => {}, pid });
+  const state = createState({ store, config, now: clock.now, pid, legacyFile: config.legacyFile });
+  const service = createService({ config, state, clients, now: clock.now });
+  return { config, fs, clock, calls, service, state, store, clients };
 }
 
-export function savedState(fs, file = STATE_FILE) {
-  return JSON.parse(fs.files.get(file));
+export function filesUnder(fs, relative) {
+  const prefix = `${STATE_DIR}/${relative}`;
+  return [...fs.files.keys()].filter((name) => name.startsWith(prefix)).sort();
+}
+
+export function ledgerCount(fs, day, key) {
+  return filesUnder(fs, `ledger/${day}/${key}/slot-`).length;
+}
+
+export function readJsonFile(fs, relative) {
+  const content = fs.files.get(`${STATE_DIR}/${relative}`);
+  return content === undefined ? null : JSON.parse(content);
+}
+
+export function historyDaysOf(fs, key) {
+  return filesUnder(fs, `history/${key}/`).filter((name) => name.endsWith(".json")).map((name) => name.split("/").pop().replace(".json", ""));
+}
+
+export function seedFile(fs, relative, value) {
+  const target = `${STATE_DIR}/${relative}`;
+  for (let current = parentOf(target); current !== "/" && !fs.dirs.has(current); current = parentOf(current)) {
+    fs.dirs.add(current);
+  }
+  fs.files.set(target, typeof value === "string" ? value : JSON.stringify(value));
+}
+
+export function seedHistory(fs, key, day, entry) {
+  seedFile(fs, `history/${key}/${day}.json`, entry);
+}
+
+export function seedClaim(fs, key, name, at) {
+  seedFile(fs, `claims/${key}/${name}`, { pid: 99999, at });
+}
+
+export function seedSlots(fs, day, key, count) {
+  for (let slot = 1; slot <= count; slot++) seedFile(fs, `ledger/${day}/${key}/slot-${slot}`, { pid: 99999 });
+}
+
+export function seedFailure(fs, key, name, at) {
+  seedFile(fs, `failures/${key}/${name}`, { pid: 99999, at });
 }
 
 export function makeFakeServer() {

@@ -8,13 +8,23 @@ import {
   makeConfig,
   makeContext,
   makeFs,
-  STATE_FILE,
+  seedClaim,
+  seedFile,
+  seedHistory,
+  seedSlots,
   TOKEN_A,
   TOKEN_B,
 } from "./helpers.js";
 
 function seed(projects) {
-  return makeFs({ [STATE_FILE]: JSON.stringify({ projects }) });
+  const fs = makeFs();
+  for (const [key, project] of Object.entries(projects)) {
+    for (const [day, entry] of Object.entries(project.history ?? {})) seedHistory(fs, key, day, entry);
+    if (project.lastCollectedDay) seedClaim(fs, key, project.lastCollectedDay, `${project.lastCollectedDay}T11:59:00.000Z`);
+    if (project.ledger) seedSlots(fs, project.ledger.day, key, project.ledger.count);
+    if (project.lastAttempt) seedFile(fs, `attempt/${key}.json`, project.lastAttempt);
+  }
+  return fs;
 }
 
 function entryFor(sessions, devices = { PC: sessions }, collectedAt = "2026-11-18T02:00:00.000Z") {

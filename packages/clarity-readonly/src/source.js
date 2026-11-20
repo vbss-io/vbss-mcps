@@ -121,7 +121,7 @@ export async function collectSourceSnapshot({ service, config }, { from, to }, n
     const problem = collectionProblem(entry, result);
     if (problem !== null) notes.push(problem);
     if (result.note) notes.push(`${label}: ${result.note}`);
-    const history = await service.history(entry);
+    const history = await service.history(entry, range);
     if (!days.some((day) => history[day])) {
       notes.push(`${label}: no stored history in the requested range, reported as unknown`);
     }

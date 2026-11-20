@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { registerTools } from "../src/tools.js";
 import { createServer } from "../src/server.js";
-import { json, makeConfig, makeContext, makeFakeServer, makeFs, parseText, STATE_FILE, TOKEN_A, TOKEN_B } from "./helpers.js";
+import { json, makeConfig, makeContext, makeFakeServer, makeFs, parseText, STATE_DIR, TOKEN_A, TOKEN_B } from "./helpers.js";
 
 function setup(options = {}) {
   const ctx = makeContext(options);
@@ -37,10 +37,10 @@ test("list_projects shows budget and last collected day without calling the API"
 });
 
 test("list_projects surfaces state errors as tool errors", async () => {
-  const { server } = setup({ fs: makeFs({ [STATE_FILE]: "garbage" }) });
+  const { server } = setup({ fs: makeFs({}, { dirs: ["/"] }) });
   const result = await server.call("list_projects");
   assert.equal(result.isError, true);
-  assert.match(result.content[0].text, /not valid JSON/);
+  assert.match(result.content[0].text, /does not exist either/);
 });
 
 test("live_insights returns parsed blocks, warns, strips URLs and reports budget", async () => {
@@ -150,7 +150,7 @@ test("source_health and source_snapshot tools return contract documents", async 
 });
 
 test("source tools surface state failures as errors", async () => {
-  const { server } = setup({ fs: makeFs({ [STATE_FILE]: "garbage" }) });
+  const { server } = setup({ fs: makeFs({}, { dirs: ["/"] }) });
   assert.equal((await server.call("source_health")).isError, true);
   assert.equal((await server.call("source_snapshot", { from: "2026-11-17", to: "2026-11-18" })).isError, true);
   assert.equal((await server.call("history", { project: "indigo", from: "2026-11-17", to: "2026-11-18" })).isError, true);
@@ -161,7 +161,7 @@ test("createServer wires config, fake fetch and fake fs without network", () => 
     env: {
       CLARITY_PROJECTS: "indigo:alpha",
       CLARITY_INDIGO_TOKEN: TOKEN_A,
-      CLARITY_STATE_FILE: STATE_FILE,
+      CLARITY_STATE_DIR: STATE_DIR,
     },
     fetchImpl: async () => json([]),
     fs: makeFs(),
