@@ -1,0 +1,296 @@
+import { createHash } from "node:crypto";
+import { isExpiredCredential, isScopeError } from "./client.js";
+import { assessCredential } from "./tiktok.js";
+import { addDays, isPartialWindow, localDay, messageOf, monthWindows, parseRange } from "./util.js";
+
+export const CONTRACT_VERSION = 1;
+
+const RECENT_VIDEO_MS = 7 * 86400000;
+const UTC_SLACK_MS = 14 * 3600000;
+const REQUIRED_TOTALS = ["follower_count", "likes_count", "video_count"];
+const CREDENTIAL_RANK = ["expired", "missing", "expiring", "valid"];
+
+export const LIFETIME_NOTE = "video_views, video_likes, video_comments and video_shares are lifetime-to-date counters read at generation time, summed over the videos published in each month; they are not the views or likes that happened during that month";
+export const HISTORY_NOTE = "followers, likes_total and videos come from the daily history kept in the state file: one reading per local day (the last one taken that day), days before the first reading are unknown";
+
+const DAILY_METRICS = [
+  { metric: "followers", unit: "followers", field: "followers" },
+  { metric: "likes_total", unit: "likes", field: "likes" },
+  { metric: "videos", unit: "videos", field: "videos" },
+];
+
+const MONTHLY_METRICS = [
+  { metric: "videos_published", unit: "videos", field: null },
+  { metric: "video_views", unit: "views", field: "view_count" },
+  { metric: "video_likes", unit: "likes", field: "like_count" },
+  { metric: "video_comments", unit: "comments", field: "comment_count" },
+  { metric: "video_shares", unit: "shares", field: "share_count" },
+];
+
+function isCredentialFailure(error) {
+  return isExpiredCredential(error) || error?.code === "credential_missing";
+}
+
+async function readTotals(ctx, account, day) {
+  const stats = await ctx.api.fetchUserStats(account.key);
+  if (REQUIRED_TOTALS.some((field) => stats[field] === null)) {
+    throw new Error("user info did not return the stats fields: check that the user.info.stats scope was granted");
+  }
+  const totals = { followers: stats.follower_count, likes: stats.likes_count, videos: stats.video_count };
+  await ctx.store.recordTotals(account.key, day, totals);
+  return { stats, totals };
+}
+
+function daysLeft(expiresAt, nowMs) {
+  return Math.max(0, Math.floor((Date.parse(expiresAt) - nowMs) / 86400000));
+}
+
+function authHint(account) {
+  return `run the auth helper (node src/auth.js ${account.key})`;
+}
+
+async function checkAccount(ctx, account, now, today) {
+  const secrets = ctx.config.secrets;
+  const prefix = `account.${account.key}`;
+  const label = `${account.key}/${account.project}`;
+  const facts = {};
+  const problems = [];
+  const nowMs = now.getTime();
+  let assessment;
+  try {
+    assessment = assessCredential(await ctx.store.getAccount(account.key), account.seedRefreshToken, nowMs);
+  } catch (error) {
+    const message = messageOf(error, secrets);
+    facts[`${prefix}.reachable`] = false;
+    facts[`${prefix}.error`] = message;
+    problems.push(`${label}: state file problem: ${message}`);
+    return { facts, problems, assessment: { state: "missing", expiresAt: null }, reachable: false };
+  }
+  facts[`${prefix}.credential`] = assessment.state;
+  if (assessment.state === "missing" || assessment.state === "expired") {
+    facts[`${prefix}.reachable`] = false;
+    facts[`${prefix}.error`] = `skipped: credential ${assessment.state}`;
+    problems.push(`${label}: credential ${assessment.state}: ${authHint(account)}`);
+    return { facts, problems, assessment, reachable: false };
+  }
+  try {
+    const { totals } = await readTotals(ctx, account, today);
+    facts[`${prefix}.reachable`] = true;
+    facts[`${prefix}.followers`] = totals.followers;
+    facts[`${prefix}.likes`] = totals.likes;
+    facts[`${prefix}.videos`] = totals.videos;
+  } catch (error) {
+    const message = messageOf(error, secrets);
+    facts[`${prefix}.reachable`] = false;
+    facts[`${prefix}.error`] = message;
+    if (isCredentialFailure(error)) {
+      assessment = { state: "expired", expiresAt: assessment.expiresAt };
+      facts[`${prefix}.credential`] = "expired";
+      problems.push(`${label}: credential rejected by TikTok: ${authHint(account)}`);
+    } else if (isScopeError(error)) {
+      problems.push(`${label}: a required scope is not granted: authorize user.info.stats and video.list again with the auth helper`);
+    } else {
+      problems.push(`${label}: stats query failed: ${message}`);
+    }
+    return { facts, problems, assessment, reachable: false };
+  }
+  assessment = assessCredential(await ctx.store.getAccount(account.key), account.seedRefreshToken, nowMs);
+  facts[`${prefix}.credential`] = assessment.state;
+  facts[`${prefix}.refreshExpiresAt`] = assessment.expiresAt;
+  if (assessment.state === "expiring") {
+    problems.push(`${label}: refresh token expires in ${daysLeft(assessment.expiresAt, nowMs)} days: ${authHint(account)}`);
+  }
+  return { facts, problems, assessment, reachable: true };
+}
+
+function worstCredential(assessments) {
+  const state = CREDENTIAL_RANK.find((candidate) => assessments.some((item) => item.state === candidate)) ?? "missing";
+  const expiries = assessments.map((item) => item.expiresAt).filter(Boolean).sort();
+  return { state, expiresAt: expiries.length > 0 ? expiries[0] : null };
+}
+
+export async function collectSourceHealth(ctx, now = new Date()) {
+  const today = localDay(now, ctx.config.timezone);
+  const details = { accountCount: ctx.config.accounts.length, timezone: ctx.config.timezone };
+  const problems = [];
+  const assessments = [];
+  let allOk = true;
+  let anyReachable = false;
+  for (const account of ctx.config.accounts) {
+    const result = await checkAccount(ctx, account, now, today);
+    Object.assign(details, result.facts);
+    problems.push(...result.problems);
+    assessments.push(result.assessment);
+    anyReachable = anyReachable || result.reachable;
+    if (!result.reachable || !["valid", "expiring"].includes(result.assessment.state)) allOk = false;
+  }
+  const days = [];
+  for (const account of ctx.config.accounts) {
+    try {
+      days.push(...Object.keys(await ctx.store.getHistory(account.key)));
+    } catch {
+      allOk = false;
+    }
+  }
+  days.sort();
+  const asIso = (day) => (day === undefined ? null : `${day}T00:00:00.000Z`);
+  let latestDataAt = asIso(days[days.length - 1]);
+  if (anyReachable) latestDataAt = now.toISOString();
+  return {
+    contractVersion: CONTRACT_VERSION,
+    ok: allOk,
+    checkedAt: now.toISOString(),
+    credential: worstCredential(assessments),
+    coverage: { from: asIso(days[0]), to: asIso(days[days.length - 1]) },
+    latestDataAt,
+    details,
+    problems,
+  };
+}
+
+function dailySeries(account, history, days, today) {
+  const dimensions = { project: account.project, account: account.key };
+  return DAILY_METRICS.map((spec) => ({
+    metric: spec.metric,
+    unit: spec.unit,
+    dimensions,
+    points: days.map((day) => {
+      const raw = history[day]?.[spec.field];
+      if (typeof raw !== "number" || !Number.isFinite(raw) || day > today) {
+        return { from: day, to: day, value: null, completeness: "unknown" };
+      }
+      return { from: day, to: day, value: raw, completeness: day === today ? "partial" : "complete" };
+    }),
+  }));
+}
+
+function unknownContentSeries(account, windows) {
+  const dimensions = { project: account.project, account: account.key };
+  return MONTHLY_METRICS.map((spec) => ({
+    metric: spec.metric,
+    unit: spec.unit,
+    dimensions,
+    points: windows.map((window) => ({ from: window.from, to: window.to, value: null, completeness: "unknown" })),
+  }));
+}
+
+function contentSeries(account, windows, videos, { today, nowMs, truncated, oldestDay, timeZone }) {
+  const dimensions = { project: account.project, account: account.key };
+  const buckets = new Map();
+  const recentMonths = new Set();
+  for (const video of videos) {
+    const day = localDay(new Date(video.create_time), timeZone);
+    const key = day.slice(0, 7);
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push({ ...video, day });
+    if (nowMs - Date.parse(video.create_time) < RECENT_VIDEO_MS) recentMonths.add(key);
+  }
+  return MONTHLY_METRICS.map((spec) => ({
+    metric: spec.metric,
+    unit: spec.unit,
+    dimensions,
+    points: windows.map((window) => {
+      const base = { from: window.from, to: window.to };
+      if (truncated && (oldestDay === null || window.to < oldestDay)) {
+        return { ...base, value: null, completeness: "unknown" };
+      }
+      const inWindow = (buckets.get(window.key) ?? []).filter((video) => video.day >= window.from && video.day <= window.to);
+      const partial =
+        isPartialWindow(window, today) || recentMonths.has(window.key) || (truncated && window.from <= oldestDay);
+      const completeness = partial ? "partial" : "complete";
+      if (spec.field === null) return { ...base, value: inWindow.length, completeness };
+      if (inWindow.some((video) => video[spec.field] === null)) {
+        return { ...base, value: null, completeness: "unknown" };
+      }
+      return { ...base, value: inWindow.reduce((sum, video) => sum + video[spec.field], 0), completeness };
+    }),
+  }));
+}
+
+function seriesKey(series) {
+  return `${series.dimensions.project}|${series.dimensions.account}|${series.metric}`;
+}
+
+async function accountSeries(ctx, account, range, windows, days, now, today, notes) {
+  const label = `${account.key}/${account.project}`;
+  const secrets = ctx.config.secrets;
+  const timeZone = ctx.config.timezone;
+  let credentialFailed = false;
+  try {
+    await readTotals(ctx, account, today);
+  } catch (error) {
+    credentialFailed = isCredentialFailure(error);
+    const hint = credentialFailed ? `, ${authHint(account)}` : "";
+    notes.push(`${label}: stats query failed: ${messageOf(error, secrets)}${hint}`);
+  }
+  let history = {};
+  try {
+    history = await ctx.store.getHistory(account.key);
+  } catch (error) {
+    notes.push(`${label}: history unavailable: ${messageOf(error, secrets)}`);
+  }
+  const series = dailySeries(account, history, days, today);
+  if (credentialFailed) {
+    return [...series, ...unknownContentSeries(account, windows)];
+  }
+  try {
+    const result = await ctx.api.fetchVideos(account.key, {
+      limit: 20,
+      maxPages: 10,
+      stopBeforeMs: Date.parse(`${range.from}T00:00:00.000Z`) - UTC_SLACK_MS,
+    });
+    const truncated = result.hasMore && !result.boundReached;
+    const oldest = result.videos.reduce((min, video) => Math.min(min, Date.parse(video.create_time)), Infinity);
+    const oldestDay = result.videos.length > 0 ? localDay(new Date(oldest), timeZone) : null;
+    if (truncated) {
+      notes.push(`${label}: video list truncated after ${result.pages} pages, older months are partial or unknown`);
+    }
+    if (result.skipped > 0) {
+      notes.push(`${label}: ${result.skipped} videos without an id or creation time were ignored`);
+    }
+    const inRange = result.videos.filter((video) => {
+      const day = localDay(new Date(video.create_time), timeZone);
+      return day >= range.from && day <= range.to;
+    });
+    series.push(
+      ...contentSeries(account, windows, inRange, { today, nowMs: now.getTime(), truncated, oldestDay, timeZone })
+    );
+  } catch (error) {
+    notes.push(`${label}: video list query failed: ${messageOf(error, secrets)}`);
+    series.push(...unknownContentSeries(account, windows));
+  }
+  return series;
+}
+
+export async function collectSourceSnapshot(ctx, { from, to }, now = new Date()) {
+  const range = parseRange(from, to);
+  const windows = monthWindows(range.from, range.to);
+  const today = localDay(now, ctx.config.timezone);
+  const days = [];
+  for (let day = range.from; day <= range.to; day = addDays(day, 1)) days.push(day);
+  const series = [];
+  const notes = [];
+  for (const account of ctx.config.accounts) {
+    series.push(...(await accountSeries(ctx, account, range, windows, days, now, today, notes)));
+  }
+  notes.push(`days and months are bucketed in the ${ctx.config.timezone} time zone`);
+  notes.push(HISTORY_NOTE);
+  notes.push(LIFETIME_NOTE);
+  series.sort((a, b) => {
+    const keyA = seriesKey(a);
+    const keyB = seriesKey(b);
+    if (keyA < keyB) return -1;
+    return keyA > keyB ? 1 : 0;
+  });
+  const period = { from: `${range.from}T00:00:00.000Z`, to: `${range.to}T23:59:59.000Z` };
+  const revision = createHash("sha256").update(JSON.stringify({ period, series })).digest("hex");
+  return {
+    contractVersion: CONTRACT_VERSION,
+    revision,
+    period,
+    generatedAt: now.toISOString(),
+    series,
+    rawRef: null,
+    notes,
+  };
+}
