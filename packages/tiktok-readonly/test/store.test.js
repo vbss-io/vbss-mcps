@@ -107,7 +107,7 @@ test("readJson returns null for a missing, partial or transiently unreadable fil
   await assert.rejects(store.readJson("a/ok.json"), /could not be read: EIO/);
 });
 
-test("list and ageMs", async () => {
+test("list, ageMs and remove", async () => {
   const { store, fs, clock } = make();
   assert.deepEqual(await store.list("nothing"), []);
   await store.exclusive("a/one", {});
@@ -119,6 +119,9 @@ test("list and ageMs", async () => {
   await assert.rejects(store.ageMs("a/one"), /could not be read: EIO/);
   fs.inject("readdir", "EIO");
   await assert.rejects(store.list("a"), /state directory could not be read: EIO/);
+  await store.remove("a/one");
+  assert.ok(!fs.files.has(at("a", "one")));
+  await store.remove("a/one");
 });
 
 test("waitFor polls with a capped backoff, returns a value and stops at the deadline", async () => {

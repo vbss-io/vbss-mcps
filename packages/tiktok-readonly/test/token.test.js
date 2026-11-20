@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BACKOFF_MS, backoffFor, CLAIM_DEAD_MS, CLAIM_OWN_MS, credentialOf, CredentialError, REFRESH_WAIT_MS, RefreshPendingError } from "../src/token.js";
-import { ORPHAN_MS } from "../src/store.js";
+import { ORPHAN_MS, WAIT_MS } from "../src/store.js";
 import {
   ACCESS,
   ACCOUNTS,
@@ -599,4 +599,72 @@ test("a chain whose every file is unreadable counts as missing", async () => {
   const ctx = makeContext(() => tokenOk(), { files: { [at("tokens", "retro", "000001.json")]: '{"refreshToken":' } });
   assert.equal(await ctx.tokens.readCurrent("retro"), null);
   assert.deepEqual(await ctx.tokens.inspect(account), { state: "unknown", expiresAt: null });
+});
+
+test("seed adoption creates exactly the observed highest seq plus one with wx: on EEXIST it abandons, frees its marker and re-evaluates on the next call", async () => {
+  const seed = "rft.abandon-abandon-0001";
+  const accounts = [{ ...ACCOUNTS[0], seedRefreshToken: seed }];
+  const ctx = makeContext(() => tokenOk(), { files: {}, accounts });
+  const readdir = ctx.fs.readdir.bind(ctx.fs);
+  let stale = true;
+  ctx.fs.readdir = async (target) => {
+    if (stale && target === at("tokens", "retro")) {
+      stale = false;
+      ctx.fs.files.set(at("tokens", "retro", "000001.json"), JSON.stringify(row({ source: "auth" })));
+      return [];
+    }
+    return readdir(target);
+  };
+  const first = await ctx.tokens.inspect(accounts[0]);
+  assert.equal(first.state, "valid");
+  const view = viewOf(ctx);
+  assert.equal(view.tokens.length, 1);
+  assert.equal(view.tokens[0].source, "auth");
+  assert.deepEqual(view.seeds, []);
+  await ctx.tokens.inspect(accounts[0]);
+  assert.deepEqual(viewOf(ctx).seeds, [sha(seed)]);
+  assert.equal(JSON.parse(ctx.fs.files.get(at("seeds", "retro", sha(seed)))).seq, null);
+  assert.equal(viewOf(ctx).tokens.length, 1);
+});
+
+test("a seed lands on exactly highest plus one, even above an unreadable top file", async () => {
+  const seed = "rft.above-above-above-0001";
+  const accounts = [{ ...ACCOUNTS[0], seedRefreshToken: seed }];
+  const files = defaultFiles(chain("retro", row({ refreshExpiresAt: iso(NOW_MS - 1000) })));
+  files[at("tokens", "retro", "000002.json")] = '{"refreshToken":';
+  const ctx = makeContext(() => tokenOk(), { files, accounts });
+  await ctx.tokens.inspect(accounts[0]);
+  assert.ok(ctx.fs.files.has(at("tokens", "retro", "000003.json")));
+  assert.equal(JSON.parse(ctx.fs.files.get(at("tokens", "retro", "000003.json"))).source, "seed");
+});
+
+test("a delayed winner whose answer arrives when N+1 already exists discards it without marking anything", async () => {
+  for (const failure of [() => tokenFail(400, "invalid_grant", "already used"), () => tokenFail(503, "server_error", "down")]) {
+    const ctx = makeContext(
+      () => {
+        ctx.fs.files.set(at("tokens", "retro", "000002.json"), JSON.stringify(row({ accessToken: "act.rescuer-aaaaaaaa", source: "refresh", fromSeq: 1 })));
+        return failure();
+      },
+      { files: defaultFiles(chain("retro", expiredAccess())) }
+    );
+    const session = await ctx.tokens.ensureAccess(account);
+    assert.equal(session.accessToken, "act.rescuer-aaaaaaaa");
+    assert.equal(session.seq, 2);
+    assert.deepEqual(ctx.tokens.lastEvent("retro"), { refreshed: false, discarded: true, error: null });
+    const view = viewOf(ctx);
+    assert.deepEqual(view.invalid, []);
+    assert.ok(!ctx.fs.files.has(at("refresh", "retro", "1.failed")));
+  }
+});
+
+test("waiting for an orphan seed marker is capped at about 10 seconds", async () => {
+  const seed = "rft.orphan-cap-orphan-cap";
+  const accounts = [{ ...ACCOUNTS[0], seedRefreshToken: seed }];
+  const ctx = makeContext(() => tokenOk(), { files: {}, accounts, advanceOnSleep: true });
+  stamp(ctx, `seeds/retro/${sha(seed)}`, 1000);
+  const before = ctx.clock.ms;
+  assert.deepEqual(await ctx.tokens.inspect(accounts[0]), { state: "unknown", expiresAt: null });
+  const waited = ctx.clock.ms - before;
+  assert.ok(waited >= WAIT_MS && waited < WAIT_MS + 1000, `waited ${waited} ms`);
+  assert.equal(WAIT_MS, 10000);
 });

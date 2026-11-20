@@ -100,23 +100,29 @@ export function createTokenManager({ store, client, config, now = () => new Date
     const nowIso = now().toISOString();
     const adopt = (await store.exclusive(marker, { at: nowIso })) || (await rescueSeed(marker, nowIso));
     if (adopt) {
-      const current = await readCurrent(account.key);
+      const seqs = await store.listSeqs(account.key);
+      const observed = seqs[0] ?? 0;
+      const current = await readCurrent(account.key, seqs);
       const beaten = current !== null && credentialOf(current, now().getTime()).state !== "expired";
-      const seq =
-        (await findByHash(account.key, hash)) ??
-        (beaten
-          ? null
-          : await store.createToken(account.key, {
-            accessToken: null,
-            accessExpiresAt: null,
-            refreshToken: account.seedRefreshToken,
-            refreshExpiresAt: null,
-            refreshHash: hash,
-            scope: null,
-            obtainedAt: nowIso,
-            source: "seed",
-            fromSeq: null,
-          }));
+      let seq = await findByHash(account.key, hash);
+      if (seq === null && !beaten) {
+        const created = await store.createTokenAt(account.key, observed + 1, {
+          accessToken: null,
+          accessExpiresAt: null,
+          refreshToken: account.seedRefreshToken,
+          refreshExpiresAt: null,
+          refreshHash: hash,
+          scope: null,
+          obtainedAt: nowIso,
+          source: "seed",
+          fromSeq: null,
+        });
+        if (!created) {
+          await store.remove(marker);
+          return;
+        }
+        seq = observed + 1;
+      }
       await store.writeJson(marker, { at: nowIso, seq });
     }
     seedDone.add(account.key);
@@ -126,8 +132,8 @@ export function createTokenManager({ store, client, config, now = () => new Date
     return new Set((await store.list(rel)).map(Number).filter(Number.isFinite));
   }
 
-  async function readCurrent(key) {
-    const seqs = await store.listSeqs(key);
+  async function readCurrent(key, observed = null) {
+    const seqs = observed ?? (await store.listSeqs(key));
     if (seqs.length === 0) return null;
     const invalid = await markers(`invalid/${key}`);
     const rejected = await markers(`rejected/${key}`);
@@ -215,6 +221,10 @@ export function createTokenManager({ store, client, config, now = () => new Date
       });
       return { refreshed: created, discarded: !created, error: null, called: true, nextAttemptAt: null };
     } catch (error) {
+      const newer = await readCurrent(account.key).catch(() => null);
+      if (newer && newer.seq > current.seq) {
+        return { refreshed: false, discarded: true, error: null, called: true, nextAttemptAt: null };
+      }
       if (isExpiredCredential(error)) {
         await markInvalid(account.key, current.seq);
         return { refreshed: false, discarded: false, error: null, called: true, nextAttemptAt: null };

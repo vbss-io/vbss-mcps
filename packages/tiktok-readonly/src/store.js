@@ -4,7 +4,7 @@ import fsPromises from "node:fs/promises";
 import { defaultSleep } from "./util.js";
 
 export const HISTORY_CAP_DAYS = 1000;
-export const WAIT_MS = 20000;
+export const WAIT_MS = 10000;
 export const ORPHAN_MS = 2 * 60000;
 export const TRANSIENT_ATTEMPTS = 6;
 
@@ -236,6 +236,9 @@ export function createStore({
     readJson: guarded(readJsonRaw),
     list: guarded(listRaw),
     ageMs: guarded(ageRaw),
+    remove: guarded(async (rel) => {
+      await fs.rm(abs(rel), { force: true }).catch(() => {});
+    }),
     waitFor,
     recordTotals,
     historyDays,
