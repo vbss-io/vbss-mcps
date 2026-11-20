@@ -38,12 +38,11 @@ No Windows, use `"command": "cmd"` e `"args": ["/c", "npx", "-y", "@vbss-ai/mcp-
 
 - `INSTAGRAM_ACCOUNTS` (obrigatória): lista separada por vírgula de `chave:projeto`. A chave (`[A-Za-z0-9_-]`) nomeia a conta e define a variável do token; o projeto é o id do projeto no Hub (`[A-Za-z0-9_.-]`) e vira a dimensão `project` do snapshot. Só as contas listadas são consultadas.
 - `INSTAGRAM_<CHAVE>_TOKEN` (obrigatória, uma por conta): token longo gerado no painel do app Meta (`ridgeline` vira `INSTAGRAM_RIDGELINE_TOKEN`; traço na chave vira `_`). É a semente da conta: o MCP a adota na primeira vez que a vê e, depois disso, o token vigente vive no diretório de estado. Colar um token novo aqui só tem efeito na próxima partida do servidor (veja "Como o token é renovado").
-- `INSTAGRAM_STATE_DIR` (obrigatória): caminho absoluto de um diretório onde o MCP guarda tokens, histórico diário e caches (layout abaixo). Fica fora de repositórios (contém token). O diretório é criado se a pasta pai existir; o MCP nunca cria pastas acima dele.
-- `INSTAGRAM_STATE_FILE` (compatibilidade): se só ela estiver definida (caminho absoluto do arquivo JSON da versão anterior), o estado passa a viver em `<arquivo>.d` e o conteúdo do arquivo antigo é importado uma única vez (tokens, sementes já vistas, histórico e caches). O arquivo antigo não é alterado nem apagado. Com `INSTAGRAM_STATE_DIR` definida ela é ignorada. A importação é idempotente (token no número 1 por `wx`, sementes e histórico/cache por criação exclusiva, sem sobrescrever dado mais novo) e tem recuperação: se o importador morrer, o marcador `legacy-import.started` vazio, ou com mais de 2 minutos sem `legacy-import.done`, deixa outro processo refazer a importação por `legacy-import.retry<n>` (n de 1 a 5). Enquanto a importação não terminar, uma semente do ambiente que o arquivo antigo lista como já vista nunca é adotada.
+- `INSTAGRAM_STATE_DIR` (obrigatória): caminho absoluto de um diretório onde o MCP guarda tokens, histórico diário e caches (layout abaixo). Fica fora de repositórios (contém token). O diretório é criado se a pasta pai existir; o MCP nunca cria pastas acima dele. Sem ela o servidor não sobe.
 - `INSTAGRAM_TIMEZONE` (opcional, padrão `UTC`): fuso IANA para fechar os dias e os meses. Inválido, o servidor não sobe.
 - `INSTAGRAM_API_VERSION` (opcional, padrão `v27.0`): versão da Graph API em `graph.instagram.com`.
 
-Sem `INSTAGRAM_ACCOUNTS`, sem o token de alguma conta ou sem `INSTAGRAM_STATE_DIR` (ou `INSTAGRAM_STATE_FILE`) válido o servidor encerra na partida dizendo o que falta, sem repetir valores. Tokens nunca aparecem em log, resposta de tool, nota, `details` do health nem mensagem de erro (substituídos por `[REDACTED]`, inclusive `access_token=` em URLs).
+Sem `INSTAGRAM_ACCOUNTS`, sem o token de alguma conta ou sem `INSTAGRAM_STATE_DIR` válido o servidor encerra na partida dizendo o que falta, sem repetir valores. Tokens nunca aparecem em log, resposta de tool, nota, `details` do health nem mensagem de erro (substituídos por `[REDACTED]`, inclusive `access_token=` em URLs).
 
 ## Passo a passo: de conta comum a token
 
@@ -188,7 +187,7 @@ npm test -w @vbss-ai/mcp-instagram-readonly
 npm run test:coverage -w @vbss-ai/mcp-instagram-readonly
 ```
 
-Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados; nenhuma chamada real é feita. Um teste sobe 8 processos reais (`test/xproc.test.js`, com o fixture `test/xproc-child.js`, `fetch` falso e pastas temporárias `test/.tmp-xproc-*` apagadas no fim) por 24 rodadas e confere: uma única chamada de renovação por rotação, no máximo uma nova tentativa para um claim morto, 190 vindo de processo atrasado nunca invalidando o token mais novo, sementes antigas e novas sem troca de token (a nova adotada uma vez) e nenhum histórico perdido. A cobertura mínima é 90% de linhas e funções e 80% de branches.
+Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados; nenhuma chamada real é feita. Dois testes sobem 8 processos reais (`test/xproc.test.js`, com o fixture `test/xproc-child.js`, `fetch` falso e pastas temporárias `test/.tmp-xproc-*` apagadas no fim) e confere, em 30 rodadas de cinco cenários (rotação, claim morto, invalidação atrasada, sementes misturadas e semente nova com o token vencendo), e em outro teste de 32 rodadas só do último cenário: uma única chamada de renovação por rotação, no máximo uma nova tentativa para um claim morto, 190 vindo de processo atrasado nunca invalidando o token mais novo, sementes antigas e novas sem troca de token (a nova adotada uma vez) e nenhum histórico perdido. A cobertura mínima é 90% de linhas e funções e 80% de branches.
 
 ## Custo
 

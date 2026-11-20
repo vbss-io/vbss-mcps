@@ -81,7 +81,6 @@ export function createTokenManager({ store, client, now = () => new Date() }) {
   async function adoptSeed(account) {
     if (seedDone.has(account.key)) return;
     const hash = sha256(account.seedToken);
-    if (await store.legacySeedPending(hash)) return;
     const marker = `seeds/${account.key}/${hash}`;
     const nowIso = now().toISOString();
     const adopt = (await store.exclusive(marker, { at: nowIso })) || (await rescueSeed(marker, nowIso));

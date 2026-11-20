@@ -10,9 +10,8 @@ import {
   TRANSIENT_ATTEMPTS,
   WAIT_MS,
 } from "../src/store.js";
-import { importLegacy } from "../src/legacy.js";
 import { addDays } from "../src/util.js";
-import { at, makeFs, NOW, sha, STATE_DIR, STATE_FILE, viewOf } from "./helpers.js";
+import { at, makeFs, NOW, STATE_DIR } from "./helpers.js";
 
 function make(options = {}) {
   const clock = options.clock ?? { now: NOW };
@@ -283,93 +282,4 @@ test("token creation gives up when every slot is taken under its feet", async ()
   fs.files.set(at("tokens", "acc", "000001.json"), "{}");
   fs.readdir = async () => [];
   await assert.rejects(store.createToken("acc", { token: "x" }), /token sequence is busy/);
-});
-
-const LEGACY = {
-  version: 1,
-  accounts: {
-    ridgeline: {
-      token: "IGAAlegacy-token-1234567890abcdef",
-      seedHash: sha("IGAAold-seed-1234567890abcdef"),
-      adoptedSeeds: ["otherhash", 5],
-      obtainedAt: "2026-11-01T00:00:00.000Z",
-      expiresAt: "2027-01-01T00:00:00.000Z",
-      history: { "2026-11-17": { followers: 100, follows: 5, mediaCount: 9 }, bad: { followers: 1 }, "2026-11-16": 4 },
-      insightsCache: { "2026-11-10": { reach: 5, views: "x" }, "2026-11-11": 3, bad: {} },
-      mediaCache: {
-        m1: { fetchedAt: "2026-11-18T00:00:00.000Z", publishedAt: "2026-11-01T00:00:00.000Z", values: { reach: 4, views: "x" } },
-        m2: { fetchedAt: "", publishedAt: "x", values: {} },
-        "bad/id": { fetchedAt: "a", publishedAt: "b", values: {} },
-      },
-    },
-    "bad key": { token: "x" },
-    empty: {},
-    junk: "text",
-  },
-};
-
-test("the legacy single-file state is imported once into the directory layout", async () => {
-  const fs = makeFs({ [STATE_FILE]: JSON.stringify(LEGACY) });
-  const ctx = { fs, files: fs.files };
-  const store = createStore({ dir: STATE_DIR, legacyFile: STATE_FILE, fs, sleep: async () => {}, now: () => NOW.getTime() });
-  await store.ready();
-  const view = viewOf(ctx);
-  assert.equal(view.tokens.length, 1);
-  assert.equal(view.current.token, "IGAAlegacy-token-1234567890abcdef");
-  assert.equal(view.current.source, "import");
-  assert.equal(view.current.expiresAt, "2027-01-01T00:00:00.000Z");
-  assert.deepEqual(view.seeds.sort(), [sha("IGAAold-seed-1234567890abcdef"), "otherhash"].sort());
-  assert.deepEqual(view.history, { "2026-11-17": { followers: 100, follows: 5, mediaCount: 9 } });
-  assert.deepEqual(view.daily, { "2026-11-10": { reach: 5 } });
-  assert.deepEqual(Object.keys(view.media), ["m1"]);
-  assert.deepEqual(view.media.m1.values, { reach: 4, views: null, total_interactions: null });
-  assert.ok(fs.files.has(at("legacy-import.done")));
-  const again = createStore({ dir: STATE_DIR, legacyFile: STATE_FILE, fs, sleep: async () => {}, now: () => NOW.getTime() });
-  await again.ready();
-  assert.equal(viewOf(ctx).tokens.length, 1);
-  assert.equal(fs.files.get(STATE_FILE), JSON.stringify(LEGACY));
-});
-
-test("a process that loses the import race waits for the winner to finish", async () => {
-  const fs = makeFs({ [STATE_FILE]: JSON.stringify(LEGACY) });
-  let sleeps = 0;
-  const loser = createStore({
-    dir: STATE_DIR,
-    legacyFile: STATE_FILE,
-    fs,
-    now: () => NOW.getTime(),
-    sleep: async () => {
-      sleeps += 1;
-      if (sleeps === 2) fs.files.set(at("legacy-import.done"), "{}");
-    },
-  });
-  await fs.mkdir(STATE_DIR);
-  fs.files.set(at("legacy-import.started"), "{}");
-  await loser.ready();
-  assert.equal(sleeps, 2);
-  assert.equal(viewOf({ fs }).tokens.length, 0);
-});
-
-test("a missing or unreadable legacy file imports nothing and still marks the import done", async () => {
-  const fs = makeFs({ [STATE_FILE]: "{not json" });
-  const store = createStore({ dir: STATE_DIR, legacyFile: STATE_FILE, fs, now: () => NOW.getTime() });
-  await store.ready();
-  assert.ok(fs.files.has(at("legacy-import.done")));
-  assert.equal(viewOf({ fs }).tokens.length, 0);
-  const missing = makeFs();
-  await createStore({ dir: STATE_DIR, legacyFile: STATE_FILE, fs: missing, now: () => NOW.getTime() }).ready();
-  assert.ok(missing.files.has(at("legacy-import.done")));
-});
-
-test("importLegacy ignores states without accounts and tokens without values", async () => {
-  const calls = [];
-  const raw = {
-    createTokenAt: async (...args) => calls.push(["token", ...args]),
-    exclusive: async (...args) => calls.push(["seed", ...args]),
-  };
-  await importLegacy(raw, null);
-  await importLegacy(raw, { accounts: [] });
-  await importLegacy(raw, { accounts: { a: { seedHash: "abc" } } });
-  assert.deepEqual(calls.map((call) => call[0]), ["seed"]);
-  assert.equal(calls[0][2].seq, null);
 });

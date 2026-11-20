@@ -12,7 +12,6 @@ export const REFRESHED = "IGAArefreshed-token-1234567890abcdef";
 export const STATE_TOKEN = "IGAAstate-token-1234567890abcdef";
 export const NOW = new Date("2026-11-18T12:00:00Z");
 export const STATE_DIR = path.resolve("/ig-test/state");
-export const STATE_FILE = path.resolve("/ig-test/state.json");
 export const USER_ID = "17841400000000001";
 export const ACCOUNTS = [
   { key: "ridgeline", project: "proj-retro", envName: "INSTAGRAM_RIDGELINE_TOKEN", seedToken: SEED },
@@ -149,7 +148,7 @@ export function makeFetch(route) {
 
 export function makeContext(
   route,
-  { accounts = ACCOUNTS, files = {}, timezone = "UTC", now = NOW, sharedFiles, sharedDirs, clock = { now }, store: storeOptions = {}, legacyStateFile = null } = {}
+  { accounts = ACCOUNTS, files = {}, timezone = "UTC", now = NOW, sharedFiles, sharedDirs, clock = { now }, store: storeOptions = {} } = {}
 ) {
   const { fetchImpl, calls } = makeFetch(route);
   const fs = makeFs(files, { files: sharedFiles ?? new Map(), dirs: sharedDirs ?? new Set(), clock });
@@ -160,7 +159,6 @@ export function makeContext(
   const client = createClient({ fetchImpl, version: "v27.0", sleep });
   const store = createStore({
     dir: STATE_DIR,
-    legacyFile: legacyStateFile,
     fs,
     sleep: async () => {
       await new Promise((resolve) => setTimeout(resolve, 1));
@@ -169,7 +167,7 @@ export function makeContext(
     ...storeOptions,
   });
   const tokens = createTokenManager({ store, client, now: () => clock.now });
-  const config = { accounts, stateDir: STATE_DIR, legacyStateFile, timezone, apiVersion: "v27.0" };
+  const config = { accounts, stateDir: STATE_DIR, timezone, apiVersion: "v27.0" };
   return { client, config, store, tokens, fs, calls, delays, clock };
 }
 

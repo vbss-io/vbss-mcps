@@ -31,7 +31,6 @@ test("loadConfig reads accounts, tokens, state file, timezone and version", () =
   assert.equal(config.accounts[0].seedToken, "tok-aaaa");
   assert.equal(config.accounts[0].envName, "INSTAGRAM_RIDGELINE_TOKEN");
   assert.equal(config.stateDir, STATE);
-  assert.equal(config.legacyStateFile, null);
   assert.equal(config.timezone, "America/Sao_Paulo");
   assert.equal(config.apiVersion, "v26.0");
   const defaults = loadConfig(base);
@@ -43,7 +42,7 @@ test("loadConfig fails fast naming the missing variable without echoing values",
   assert.throws(() => loadConfig({ ...base, INSTAGRAM_INDIGO_TOKEN: "" }), /INSTAGRAM_INDIGO_TOKEN environment variable is required/);
   assert.throws(() => loadConfig({ ...base, INSTAGRAM_STATE_DIR: "" }), /INSTAGRAM_STATE_DIR environment variable is required/);
   assert.throws(() => loadConfig({ ...base, INSTAGRAM_STATE_DIR: "relative/state" }), /INSTAGRAM_STATE_DIR must be an absolute path/);
-  assert.throws(() => loadConfig({ ...base, INSTAGRAM_STATE_DIR: "", INSTAGRAM_STATE_FILE: "relative/state.json" }), /INSTAGRAM_STATE_FILE must be an absolute path/);
+  assert.throws(() => loadConfig({ ...base, INSTAGRAM_STATE_DIR: undefined, INSTAGRAM_STATE_FILE: path.resolve("/ig/state.json") }), /INSTAGRAM_STATE_DIR environment variable is required/);
   assert.throws(() => loadConfig({ ...base, INSTAGRAM_TIMEZONE: "Mars/Base" }), /not a valid IANA timezone/);
   assert.throws(() => loadConfig({ ...base, INSTAGRAM_API_VERSION: "27" }), /must look like v27.0/);
   assert.throws(() => loadConfig({}), /INSTAGRAM_ACCOUNTS is required/);
@@ -53,15 +52,4 @@ test("loadConfig fails fast naming the missing variable without echoing values",
   } catch (error) {
     assert.ok(!error.message.includes("tok-aaaa"));
   }
-});
-
-test("the legacy INSTAGRAM_STATE_FILE maps to a sibling directory and is kept for a one-time import", () => {
-  const file = path.resolve("/ig/state.json");
-  const { INSTAGRAM_STATE_DIR, ...rest } = base;
-  const config = loadConfig({ ...rest, INSTAGRAM_STATE_FILE: file });
-  assert.equal(config.stateDir, `${file}.d`);
-  assert.equal(config.legacyStateFile, file);
-  const both = loadConfig({ ...rest, INSTAGRAM_STATE_DIR, INSTAGRAM_STATE_FILE: file });
-  assert.equal(both.stateDir, INSTAGRAM_STATE_DIR);
-  assert.equal(both.legacyStateFile, null);
 });

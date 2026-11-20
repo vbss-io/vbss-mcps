@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import fsPromises from "node:fs/promises";
-import { importLegacy, legacySeenSeeds } from "./legacy.js";
 import { defaultSleep } from "./util.js";
 
 export const HISTORY_CAP_DAYS = 1000;
@@ -10,7 +9,6 @@ export const MEDIA_CACHE_CAP = 1000;
 export const FLAG_TTL_MS = 7 * 86400000;
 export const WAIT_MS = 20000;
 export const ORPHAN_MS = 2 * 60000;
-export const IMPORT_RETRIES = 5;
 export const TRANSIENT_ATTEMPTS = 6;
 
 const TRANSIENT_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
@@ -31,7 +29,6 @@ export function seqName(seq) {
 
 export function createStore({
   dir,
-  legacyFile = null,
   fs = fsPromises,
   sleep = defaultSleep,
   now = Date.now,
@@ -175,43 +172,8 @@ export function createStore({
     return null;
   }
 
-  async function runImport() {
-    let legacy = null;
-    try {
-      legacy = JSON.parse(await fs.readFile(legacyFile, "utf8"));
-    } catch {
-      legacy = null;
-    }
-    await importLegacy({ createTokenAt: createTokenAtRaw, exclusive: exclusiveRaw }, legacy);
-    await writeJsonRaw("legacy-import.done", { at: new Date(now()).toISOString() });
-  }
-
-  async function rescueImport() {
-    let latest = "legacy-import.started";
-    let retries = 0;
-    for (let attempt = 1; attempt <= IMPORT_RETRIES; attempt++) {
-      if ((await ageRaw(`legacy-import.retry${attempt}`)) !== null) {
-        latest = `legacy-import.retry${attempt}`;
-        retries = attempt;
-      }
-    }
-    const info = await readJsonRaw(latest);
-    const age = (await ageRaw(latest)) ?? 0;
-    if ((info !== null && age < ORPHAN_MS) || retries >= IMPORT_RETRIES) return false;
-    if (!(await exclusiveRaw(`legacy-import.retry${retries + 1}`, { at: new Date(now()).toISOString() }))) return false;
-    await runImport();
-    return true;
-  }
-
   async function initialize() {
     await makeDirectory(dir);
-    if (legacyFile === null) return;
-    if (await readJsonRaw("legacy-import.done")) return;
-    if (await exclusiveRaw("legacy-import.started", { at: new Date(now()).toISOString() })) {
-      await runImport();
-      return;
-    }
-    await waitFor(async () => (await readJsonRaw("legacy-import.done")) || (await rescueImport()));
   }
 
   function guarded(fn) {
@@ -341,15 +303,6 @@ export function createStore({
   const createToken = guarded((key, fields) => createTokenRaw(key, fields));
   const createTokenAt = guarded((key, seq, fields) => createTokenAtRaw(key, seq, fields));
 
-  const legacySeedPending = guarded(async (hash) => {
-    if (legacyFile === null || (await readJsonRaw("legacy-import.done"))) return false;
-    try {
-      return legacySeenSeeds(JSON.parse(await fs.readFile(legacyFile, "utf8"))).has(hash);
-    } catch {
-      return false;
-    }
-  });
-
   const api = {
     dir,
     now,
@@ -375,7 +328,6 @@ export function createStore({
     readToken,
     createToken,
     createTokenAt,
-    legacySeedPending,
     ready: guarded(async () => true),
   };
   return api;

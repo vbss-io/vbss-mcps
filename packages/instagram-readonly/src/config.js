@@ -49,20 +49,17 @@ export function loadConfig(env = process.env) {
     }
     return { ...account, seedToken };
   });
-  const stateDirValue = (env.INSTAGRAM_STATE_DIR ?? "").trim();
-  const stateFileValue = (env.INSTAGRAM_STATE_FILE ?? "").trim();
-  if (!stateDirValue && !stateFileValue) {
+  const stateDir = (env.INSTAGRAM_STATE_DIR ?? "").trim();
+  if (!stateDir) {
     throw new Error("INSTAGRAM_STATE_DIR environment variable is required (absolute path of the state directory)");
   }
-  const stateDir = stateDirValue || `${stateFileValue}.d`;
-  const legacyStateFile = stateDirValue ? null : stateFileValue;
   if (!path.isAbsolute(stateDir)) {
-    throw new Error(`${stateDirValue ? "INSTAGRAM_STATE_DIR" : "INSTAGRAM_STATE_FILE"} must be an absolute path`);
+    throw new Error("INSTAGRAM_STATE_DIR must be an absolute path");
   }
   const timezone = validateTimezone((env.INSTAGRAM_TIMEZONE ?? "").trim() || "UTC");
   const apiVersion = (env.INSTAGRAM_API_VERSION ?? "").trim() || DEFAULT_API_VERSION;
   if (!API_VERSION_PATTERN.test(apiVersion)) {
     throw new Error("INSTAGRAM_API_VERSION must look like v27.0");
   }
-  return { accounts, stateDir, legacyStateFile, timezone, apiVersion };
+  return { accounts, stateDir, timezone, apiVersion };
 }

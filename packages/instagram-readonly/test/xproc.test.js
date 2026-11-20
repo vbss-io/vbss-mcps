@@ -16,7 +16,6 @@ const T2 = "IGAAtoken2-1234567890abcdef";
 const DAY = 86400000;
 const PROCESSES = 8;
 const ITERATIONS = 3;
-const ROUNDS = 24;
 const NOW = new Date("2026-11-18T12:00:00Z");
 
 function put(dir, rel, content) {
