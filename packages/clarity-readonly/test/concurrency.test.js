@@ -37,9 +37,12 @@ test("concurrent callers in two processes never exceed the budget", async () => 
     attempts.push(b.service.fetchInsights(ENTRY, UNCACHED, NO_CACHE).then(() => "ok", () => "refused"));
   }
   const outcomes = await Promise.all(attempts);
-  assert.equal(outcomes.filter((outcome) => outcome === "ok").length, 6);
+  assert.equal(outcomes.filter((outcome) => outcome === "ok").length, 4);
+  assert.equal(a.calls.length + b.calls.length, 4);
+  assert.equal(ledgerCount(fs, "2026-11-18", "indigo"), 4);
+  const collected = await Promise.all([a.service.collectDaily(ENTRY), b.service.collectDaily(ENTRY)]);
+  assert.equal(collected.filter((result) => result.status === "collected").length, 1);
   assert.equal(a.calls.length + b.calls.length, 6);
-  assert.equal(ledgerCount(fs, "2026-11-18", "indigo"), 6);
 });
 
 test("two processes collecting at the same time collect once", async () => {

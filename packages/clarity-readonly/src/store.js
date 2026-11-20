@@ -51,16 +51,23 @@ export function createStore({ dir, fs, sleep = defaultSleep, pid = process.pid }
     }
   }
 
+  async function openExclusive(target) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fs.open(target, "wx");
+      } catch (error) {
+        if (error?.code === "EEXIST") return null;
+        if (attempt >= TRANSIENT_ATTEMPTS || !TRANSIENT_CODES.has(error?.code)) throw error;
+        await sleep(25 * attempt);
+      }
+    }
+  }
+
   async function createExclusive(relative, content = "") {
     const target = abs(relative);
     await fs.mkdir(parentOf(target), { recursive: true });
-    let handle;
-    try {
-      handle = await fs.open(target, "wx");
-    } catch (error) {
-      if (error?.code === "EEXIST") return false;
-      throw error;
-    }
+    const handle = await openExclusive(target);
+    if (handle === null) return false;
     try {
       await handle.writeFile(content);
     } finally {
@@ -144,6 +151,5 @@ export function createStore({ dir, fs, sleep = defaultSleep, pid = process.pid }
     unlink,
     removeTree,
     mtimeMs,
-    readExternal: readFileText,
   };
 }

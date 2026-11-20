@@ -100,13 +100,13 @@ test("live_insights with an ambiguous label asks for the key", async () => {
 });
 
 test("live_insights falls back to the cache when the budget is exhausted", async () => {
-  const { server, calls } = setup({ config: makeConfig({ dailyBudget: 1 }) });
+  const { server, calls } = setup({ config: makeConfig({ dailyBudget: 3 }) });
   const args = { project: "indigo", numOfDays: 1, dimensions: ["Device"] };
   await server.call("live_insights", args);
   const cached = parseText(await server.call("live_insights", args));
   assert.equal(cached.source, "cache");
   assert.match(cached.note, /budget exhausted/);
-  assert.equal(cached.budget.left, 0);
+  assert.equal(cached.budget.left, 2);
   assert.equal(calls.length, 1);
   const uncached = await server.call("live_insights", { ...args, dimensions: ["OS"] });
   assert.equal(uncached.isError, true);

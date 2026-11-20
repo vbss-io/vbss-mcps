@@ -20,20 +20,34 @@ import {
 const KEY = "indigo";
 const DAY = "2026-11-18";
 
-test("reserve takes slots 1..budget in order and then refuses", async () => {
-  const ctx = makeContext({ config: makeConfig({ dailyBudget: 3 }) });
-  const slots = [];
-  for (let index = 0; index < 5; index++) slots.push(await ctx.state.reserve(KEY, "live"));
-  assert.deepEqual(slots, [1, 2, 3, null, null]);
-  assert.equal(ledgerCount(ctx.fs, DAY, KEY), 3);
+test("live reservations take slots 1..budget-2 in order, collection takes any slot from the top", async () => {
+  const ctx = makeContext();
+  const live = [];
+  for (let index = 0; index < 6; index++) live.push(await ctx.state.reserve(KEY, "live"));
+  assert.deepEqual(live, [1, 2, 3, 4, null, null]);
+  assert.equal(await ctx.state.reserve(KEY, "collect-totals"), 6);
+  assert.equal(await ctx.state.reserve(KEY, "collect-device"), 5);
+  assert.equal(await ctx.state.reserve(KEY, "collect-totals"), null);
+  assert.equal(ledgerCount(ctx.fs, DAY, KEY), 6);
   const slot = readJsonFile(ctx.fs, `ledger/${DAY}/${KEY}/slot-2`);
   assert.equal(slot.purpose, "live");
   assert.equal(slot.pid, 1);
-  assert.equal(await ctx.state.usedToday(KEY), 3);
+  assert.equal(await ctx.state.usedToday(KEY), 6);
+  assert.equal(await ctx.state.slotsLeft(KEY), 0);
+});
+
+test("the live share is budget minus 2, never negative", async () => {
+  assert.equal(makeContext({ config: makeConfig({ dailyBudget: 6 }) }).state.liveLimit(), 4);
+  assert.equal(makeContext({ config: makeConfig({ dailyBudget: 3 }) }).state.liveLimit(), 1);
+  assert.equal(makeContext({ config: makeConfig({ dailyBudget: 2 }) }).state.liveLimit(), 0);
+  const tiny = makeContext({ config: makeConfig({ dailyBudget: 1 }) });
+  assert.equal(tiny.state.liveLimit(), 0);
+  assert.equal(await tiny.state.reserve(KEY, "live"), null);
+  assert.equal(await tiny.state.reserve(KEY, "collect-totals"), 1);
 });
 
 test("slots are per project and per UTC day", async () => {
-  const ctx = makeContext({ config: makeConfig({ dailyBudget: 1 }) });
+  const ctx = makeContext({ config: makeConfig({ dailyBudget: 3 }) });
   assert.equal(await ctx.state.reserve(KEY, "live"), 1);
   assert.equal(await ctx.state.reserve("ridge-line", "live"), 1);
   assert.equal(await ctx.state.reserve(KEY, "live"), null);
@@ -45,19 +59,24 @@ test("slots are per project and per UTC day", async () => {
 test("slots already taken by another process are skipped", async () => {
   const fs = makeFs();
   seedSlots(fs, DAY, KEY, 2);
-  const ctx = makeContext({ fs, config: makeConfig({ dailyBudget: 3 }) });
+  const ctx = makeContext({ fs });
   assert.equal(await ctx.state.reserve(KEY, "live"), 3);
+  assert.equal(await ctx.state.reserve(KEY, "live"), 4);
   assert.equal(await ctx.state.reserve(KEY, "live"), null);
 });
 
-test("concurrent reservations never hand out more than the budget", async () => {
-  const ctx = makeContext({ config: makeConfig({ dailyBudget: 4 }) });
+test("concurrent reservations never hand out more than the share", async () => {
+  const ctx = makeContext();
   const slots = await Promise.all(Array.from({ length: 20 }, () => ctx.state.reserve(KEY, "live")));
   assert.deepEqual(slots.filter((slot) => slot !== null).sort(), [1, 2, 3, 4]);
+  const mixed = makeContext();
+  const all = await Promise.all(Array.from({ length: 20 }, (_, index) => mixed.state.reserve(KEY, index % 2 === 0 ? "live" : "collect-totals")));
+  assert.equal(all.filter((slot) => slot !== null).length, 6);
+  assert.equal(new Set(all.filter((slot) => slot !== null)).size, 6);
 });
 
 test("a reservation that fails to write keeps the slot taken and raises", async () => {
-  const ctx = makeContext({ config: makeConfig({ dailyBudget: 2 }) });
+  const ctx = makeContext({ config: makeConfig({ dailyBudget: 4 }) });
   const realOpen = ctx.fs.open;
   ctx.fs.open = async (file, flag) => {
     const handle = await realOpen(file, flag);
@@ -73,23 +92,34 @@ test("a reservation that fails to write keeps the slot taken and raises", async 
   assert.equal(await ctx.state.reserve(KEY, "live"), 2);
 });
 
-test("exhaust takes every remaining slot up to the hard limit and ignores failures", async () => {
-  const ctx = makeContext({ config: makeConfig({ dailyBudget: 2 }) });
+test("exhaust takes every remaining slot up to the hard limit with an exhausted marker that is not a request", async () => {
+  const ctx = makeContext({ config: makeConfig({ dailyBudget: 3 }) });
   await ctx.state.reserve(KEY, "live");
   await ctx.state.exhaust(KEY);
   assert.equal(ledgerCount(ctx.fs, DAY, KEY), 10);
   assert.equal(await ctx.state.reserve(KEY, "live"), null);
-  assert.equal(readJsonFile(ctx.fs, `ledger/${DAY}/${KEY}/slot-5`).purpose, "exhausted");
+  assert.equal(await ctx.state.reserve(KEY, "collect-totals"), null);
+  assert.deepEqual(readJsonFile(ctx.fs, `ledger/${DAY}/${KEY}/slot-5`), { purpose: "exhausted" });
+  assert.equal(await ctx.state.usedToday(KEY), 1);
+  assert.equal(await ctx.state.slotsLeft(KEY), 0);
 
-  const flaky = makeContext({ config: makeConfig({ dailyBudget: 2 }) });
+  const flaky = makeContext({ config: makeConfig({ dailyBudget: 3 }) });
   const realOpen = flaky.fs.open;
   let calls = 0;
   flaky.fs.open = async (file, flag) => {
-    if (++calls === 2) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    if (++calls === 2) throw Object.assign(new Error("denied"), { code: "ENOENT" });
     return realOpen(file, flag);
   };
   await flaky.state.exhaust(KEY);
   assert.equal(ledgerCount(flaky.fs, DAY, KEY), 9);
+});
+
+test("a reservation still being written counts as a request", async () => {
+  const fs = makeFs();
+  seedFile(fs, `ledger/${DAY}/${KEY}/slot-1`, "");
+  seedFile(fs, `ledger/${DAY}/${KEY}/slot-2`, { purpose: "exhausted" });
+  const ctx = makeContext({ fs });
+  assert.equal(await ctx.state.usedToday(KEY), 1);
 });
 
 test("ledger folders older than 7 days are pruned once per process", async () => {
@@ -137,6 +167,41 @@ test("the cache is keyed by a hash of the request, checks the signature and keep
   assert.equal(filesUnder(ctx.fs, `cache/${KEY}/`).length, 12);
   assert.equal(await ctx.state.readCache(KEY, "sig-0"), null);
   assert.ok(await ctx.state.readCache(KEY, "sig-13"));
+});
+
+test("cache eviction tolerates concurrent deletes and never goes below the keep count", async () => {
+  const ctx = makeContext();
+  for (let index = 0; index < 12; index++) {
+    await ctx.state.writeCache(KEY, `s${index}`, { fetchedAt: `2026-11-18T10:${String(index).padStart(2, "0")}:00.000Z`, blocks: [] });
+  }
+  const realList = ctx.store.list;
+  let lists = 0;
+  ctx.store.list = async (relative) => {
+    lists += 1;
+    if (relative.startsWith("cache/") && lists === 2) {
+      for (const file of filesUnder(ctx.fs, `cache/${KEY}/`)) {
+        if (/"signature": "s[01]"/.test(ctx.fs.files.get(file))) ctx.fs.files.delete(file);
+      }
+    }
+    return realList(relative);
+  };
+  await ctx.state.writeCache(KEY, "newest", { fetchedAt: "2026-11-18T11:00:00.000Z", blocks: [] });
+  assert.ok(filesUnder(ctx.fs, `cache/${KEY}/`).length >= 11);
+  assert.ok(await ctx.state.readCache(KEY, "newest"));
+});
+
+test("cache eviction survives a file that disappeared before it was deleted", async () => {
+  const ctx = makeContext();
+  for (let index = 0; index < 12; index++) {
+    await ctx.state.writeCache(KEY, `s${index}`, { fetchedAt: `2026-11-18T10:${String(index).padStart(2, "0")}:00.000Z`, blocks: [] });
+  }
+  const realUnlink = ctx.fs.unlink;
+  ctx.fs.unlink = async (file) => {
+    ctx.fs.files.delete(file);
+    return realUnlink(file);
+  };
+  await ctx.state.writeCache(KEY, "newest", { fetchedAt: "2026-11-18T11:00:00.000Z", blocks: [] });
+  assert.equal(filesUnder(ctx.fs, `cache/${KEY}/`).length, 12);
 });
 
 test("cache files without a fetch time are the first to be evicted", async () => {
@@ -231,57 +296,4 @@ test("init creates the state directory only when its parent exists and can be re
   fs.dirs.add("/state");
   assert.equal(await ctx.state.reserve(KEY, "live"), 1);
   assert.equal(fs.dirs.has(STATE_DIR), true);
-});
-
-test("a legacy JSON state file is imported once into an empty directory", async () => {
-  const legacy = {
-    projects: {
-      indigo: {
-        ledger: { day: DAY, count: 2 },
-        lastCollectedDay: DAY,
-        history: { "2026-11-17": { collectedAt: "2026-11-18T01:00:00.000Z", totals: { sessions: 5 }, devices: null }, "bad-day": {}, "2026-11-10": null },
-        cache: {
-          "1|": { fetchedAt: "2026-11-18T01:00:00.000Z", numOfDays: 1, dimensions: [], blocks: [] },
-          broken: { fetchedAt: "x" },
-        },
-      },
-      "../escape": { history: { "2026-11-17": {} } },
-      empty: null,
-      weird: { ledger: { day: "nope", count: "x" }, lastCollectedDay: 5, history: "no", cache: null },
-    },
-  };
-  const fs = makeFs({ "/state/legacy.json": JSON.stringify(legacy) });
-  const config = makeConfig({ legacyFile: "/state/legacy.json" });
-  const ctx = makeContext({ fs, config });
-  assert.equal(await ctx.state.usedToday(KEY), 2);
-  assert.deepEqual(historyDaysOf(fs, KEY), ["2026-11-17"]);
-  assert.equal(readJsonFile(fs, `history/${KEY}/2026-11-17.json`).totals.sessions, 5);
-  assert.ok(fs.files.has(`${STATE_DIR}/claims/${KEY}/${DAY}`));
-  assert.ok(await ctx.state.readCache(KEY, "1|"));
-  assert.equal([...fs.files.keys()].some((name) => name.includes("escape")), false);
-
-  seedHistory(fs, KEY, "2026-11-12", {});
-  const again = makeContext({ fs, config });
-  await again.state.init();
-  assert.deepEqual(historyDaysOf(fs, KEY), ["2026-11-12", "2026-11-17"]);
-});
-
-test("the legacy import is skipped for a populated directory, a missing or invalid file", async () => {
-  const populated = makeFs({ "/state/legacy.json": JSON.stringify({ projects: { indigo: { history: { "2026-11-17": {} } } } }) });
-  seedSlots(populated, DAY, KEY, 1);
-  await makeContext({ fs: populated, config: makeConfig({ legacyFile: "/state/legacy.json" }) }).state.init();
-  assert.deepEqual(historyDaysOf(populated, KEY), []);
-
-  const missing = makeContext({ config: makeConfig({ legacyFile: "/state/none.json" }) });
-  await missing.state.init();
-  assert.deepEqual(filesUnder(missing.fs, ""), []);
-
-  const invalid = makeFs({ "/state/legacy.json": "garbage" });
-  const ctx = makeContext({ fs: invalid, config: makeConfig({ legacyFile: "/state/legacy.json" }) });
-  await ctx.state.init();
-  assert.deepEqual(filesUnder(invalid, ""), []);
-
-  const noProjects = makeFs({ "/state/legacy.json": "{}" });
-  await makeContext({ fs: noProjects, config: makeConfig({ legacyFile: "/state/legacy.json" }) }).state.init();
-  assert.deepEqual(filesUnder(noProjects, ""), []);
 });

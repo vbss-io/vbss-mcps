@@ -17,7 +17,6 @@ export function makeConfig(overrides = {}) {
   return {
     projects: PROJECTS,
     stateDir: STATE_DIR,
-    legacyFile: null,
     timezone: "UTC",
     dailyBudget: 6,
     tokens: [TOKEN_A, TOKEN_B],
@@ -203,7 +202,7 @@ export function makeContext({ route = defaultRoute, config = makeConfig(), fs = 
   const { fetchImpl, calls } = makeFetch(route);
   const clients = Object.fromEntries(config.projects.map((entry) => [entry.key, createClient({ token: entry.token, fetchImpl })]));
   const store = createStore({ dir: config.stateDir, fs, sleep: async () => {}, pid });
-  const state = createState({ store, config, now: clock.now, pid, legacyFile: config.legacyFile });
+  const state = createState({ store, config, now: clock.now, pid });
   const service = createService({ config, state, clients, now: clock.now });
   return { config, fs, clock, calls, service, state, store, clients };
 }

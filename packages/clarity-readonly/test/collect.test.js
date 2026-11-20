@@ -65,25 +65,56 @@ test("concurrent collections in one process make only one set of calls", async (
 });
 
 test("budget exhausted before collection makes no call, takes no claim and stores nothing", async () => {
-  const ctx = makeContext({ config: makeConfig({ dailyBudget: 1 }) });
-  await ctx.service.fetchInsights(ENTRY, { numOfDays: 1, dimensions: [] });
+  const fs = makeFs();
+  seedSlots(fs, "2026-11-18", "indigo", 6);
+  const ctx = makeContext({ fs });
   const result = await ctx.service.collectDaily(ENTRY);
   assert.deepEqual(result, { status: "budget_exhausted" });
-  assert.equal(ctx.calls.length, 1);
+  assert.equal(ctx.calls.length, 0);
   assert.deepEqual(historyDaysOf(ctx.fs, "indigo"), []);
   assert.deepEqual(NAMES(ctx.fs, "claims"), []);
   assert.deepEqual(NAMES(ctx.fs, "failures"), []);
 });
 
+test("live calls exhausting their share never prevent the next collection", async () => {
+  const ctx = makeContext();
+  const outcomes = [];
+  for (let index = 0; index < 8; index++) {
+    outcomes.push(await ctx.service.fetchInsights(ENTRY, { numOfDays: 2, dimensions: [] }, { allowCache: false }).then(() => "ok", () => "refused"));
+  }
+  assert.equal(outcomes.filter((outcome) => outcome === "ok").length, 4);
+  const collected = await ctx.service.collectDaily(ENTRY);
+  assert.equal(collected.status, "collected");
+  assert.equal(collected.devices, true);
+  assert.equal(ctx.calls.length, 6);
+  assert.equal(ledgerCount(ctx.fs, "2026-11-18", "indigo"), 6);
+});
+
+test("a reservation that fails for filesystem reasons is reported but is not a collection failure", async () => {
+  const ctx = makeContext();
+  const realOpen = ctx.fs.open;
+  ctx.fs.open = async (file, flag) => {
+    if (file.includes("/ledger/")) throw Object.assign(new Error("locked"), { code: "EPERM" });
+    return realOpen(file, flag);
+  };
+  const result = await ctx.service.collectDaily(ENTRY);
+  assert.equal(result.status, "failed");
+  assert.match(result.error, /cannot reserve a request slot: locked/);
+  assert.equal(ctx.calls.length, 0);
+  assert.deepEqual(NAMES(ctx.fs, "failures"), []);
+  assert.deepEqual(NAMES(ctx.fs, "claims"), []);
+  ctx.fs.open = realOpen;
+  assert.equal((await ctx.service.collectDaily(ENTRY)).status, "collected");
+});
 test("a budget taken by others between the check and the call releases the claim", async () => {
   const fs = makeFs();
   const ctx = makeContext({ fs, config: makeConfig({ dailyBudget: 2 }) });
   seedSlots(fs, "2026-11-18", "indigo", 1);
-  const realUsed = ctx.state.usedToday;
-  ctx.state.usedToday = async (key) => {
-    const used = await realUsed(key);
+  const realLeft = ctx.state.slotsLeft;
+  ctx.state.slotsLeft = async (key) => {
+    const left = await realLeft(key);
     seedSlots(fs, "2026-11-18", "indigo", 2);
-    return used;
+    return left;
   };
   const result = await ctx.service.collectDaily(ENTRY);
   assert.equal(result.status, "budget_exhausted");

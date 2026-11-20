@@ -30,44 +30,48 @@ test("the slot exists before the network call is made", async () => {
   assert.equal(slotsAtCallTime, 1);
 });
 
-test("never calls the API more than the budget and serves cache afterwards", async () => {
-  const ctx = makeContext({ config: makeConfig({ dailyBudget: 3 }) });
+test("live queries never use more than budget minus 2 and are then served from cache", async () => {
+  const ctx = makeContext();
   const results = [];
   for (let index = 0; index < 6; index++) results.push(await ctx.service.fetchInsights(ENTRY, QUERY));
-  assert.equal(ctx.calls.length, 3);
-  assert.deepEqual(results.map((result) => result.source), ["live", "live", "live", "cache", "cache", "cache"]);
-  assert.match(results[3].note, /budget exhausted \(3\/3\)/);
-  assert.equal(results[3].fetchedAt, results[2].fetchedAt);
-  assert.equal(results[3].blocks.length, results[2].blocks.length);
-  assert.equal(ledgerCount(ctx.fs, "2026-11-18", "indigo"), 3);
+  assert.equal(ctx.calls.length, 4);
+  assert.deepEqual(results.map((result) => result.source), ["live", "live", "live", "live", "cache", "cache"]);
+  assert.match(results[4].note, /budget exhausted \(4\/6, live queries may use 4\)/);
+  assert.equal(results[4].fetchedAt, results[3].fetchedAt);
+  assert.equal(results[4].blocks.length, results[3].blocks.length);
+  assert.equal(ledgerCount(ctx.fs, "2026-11-18", "indigo"), 4);
 });
 
+test("with a budget of 2 or less live queries only come from the cache", async () => {
+  const ctx = makeContext({ config: makeConfig({ dailyBudget: 2 }) });
+  await assert.rejects(ctx.service.fetchInsights(ENTRY, QUERY), /live queries may use 0/);
+  assert.equal(ctx.calls.length, 0);
+  assert.equal(ledgerCount(ctx.fs, "2026-11-18", "indigo"), 0);
+});
 test("over budget without cache refuses with a clear error and no call", async () => {
-  const ctx = makeContext({ config: makeConfig({ dailyBudget: 1 }) });
+  const ctx = makeContext({ config: makeConfig({ dailyBudget: 3 }) });
   await ctx.service.fetchInsights(ENTRY, QUERY);
   await assert.rejects(ctx.service.fetchInsights(ENTRY, { numOfDays: 3, dimensions: ["OS"] }), (error) => {
     assert.ok(error instanceof BudgetExceededError);
     assert.match(error.message, /no cached data/);
+    assert.match(error.message, /\(1\/3, live queries may use 1\)/);
     return true;
   });
   await assert.rejects(ctx.service.fetchInsights(ENTRY, QUERY, { allowCache: false }), BudgetExceededError);
   assert.equal(ctx.calls.length, 1);
 });
-
 test("the budget resets on a new UTC day", async () => {
-  const ctx = makeContext({ config: makeConfig({ dailyBudget: 2 }) });
-  await ctx.service.fetchInsights(ENTRY, QUERY);
+  const ctx = makeContext({ config: makeConfig({ dailyBudget: 3 }) });
   await ctx.service.fetchInsights(ENTRY, QUERY);
   assert.equal((await ctx.service.fetchInsights(ENTRY, QUERY)).source, "cache");
   ctx.clock.set("2026-11-19T00:00:01Z");
   assert.equal((await ctx.service.status(ENTRY)).requestsToday, 0);
   assert.equal((await ctx.service.fetchInsights(ENTRY, QUERY)).source, "live");
-  assert.equal(ctx.calls.length, 3);
+  assert.equal(ctx.calls.length, 2);
   assert.equal(ledgerCount(ctx.fs, "2026-11-19", "indigo"), 1);
 });
-
 test("the budget day follows UTC even when the local timezone is behind", async () => {
-  const ctx = makeContext({ config: makeConfig({ timezone: "America/Sao_Paulo", dailyBudget: 1 }) });
+  const ctx = makeContext({ config: makeConfig({ timezone: "America/Sao_Paulo", dailyBudget: 3 }) });
   ctx.clock.set("2026-11-18T23:30:00Z");
   await ctx.service.fetchInsights(ENTRY, QUERY);
   ctx.clock.set("2026-11-19T00:30:00Z");
@@ -75,16 +79,18 @@ test("the budget day follows UTC even when the local timezone is behind", async 
   assert.equal(ctx.calls.length, 2);
 });
 
-test("a 429 from the API exhausts the whole day", async () => {
+test("a 429 from the API exhausts the whole day without counting the markers as requests", async () => {
   const ctx = makeContext({ route: () => new Response("Exceeded daily limit", { status: 429 }) });
   await assert.rejects(ctx.service.fetchInsights(ENTRY, QUERY), /HTTP 429/);
   const status = await ctx.service.status(ENTRY);
-  assert.equal(status.requestsToday, 10);
+  assert.equal(status.requestsToday, 1);
   assert.equal(status.budgetLeft, 0);
+  assert.equal(ledgerCount(ctx.fs, "2026-11-18", "indigo"), 10);
+  assert.deepEqual(readJsonFile(ctx.fs, "ledger/2026-11-18/indigo/slot-9"), { purpose: "exhausted" });
   await assert.rejects(ctx.service.fetchInsights(ENTRY, QUERY), BudgetExceededError);
+  assert.equal((await ctx.service.collectDaily(ENTRY)).status, "budget_exhausted");
   assert.equal(ctx.calls.length, 1);
 });
-
 test("failures are recorded redacted and flag rejected tokens", async () => {
   const ctx = makeContext({ route: () => json({ message: `denied ${TOKEN_A}` }, { status: 401 }) });
   await assert.rejects(ctx.service.fetchInsights(ENTRY, QUERY));

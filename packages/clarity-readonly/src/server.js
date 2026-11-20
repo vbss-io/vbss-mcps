@@ -13,7 +13,7 @@ export function createServer({ env = process.env, fetchImpl = globalThis.fetch, 
     config.projects.map((entry) => [entry.key, createClient({ token: entry.token, fetchImpl })])
   );
   const store = createStore({ dir: config.stateDir, fs, sleep });
-  const state = createState({ store, config, now, legacyFile: config.legacyFile });
+  const state = createState({ store, config, now });
   const service = createService({ config, state, clients, now });
   const server = new McpServer({ name: "Clarity Readonly MCP", version: "1.0.0" });
   registerTools(server, { service, config, now });

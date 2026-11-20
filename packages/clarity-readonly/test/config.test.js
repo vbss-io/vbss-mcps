@@ -51,21 +51,16 @@ test("loadConfig requires an absolute state directory", () => {
   const { CLARITY_STATE_DIR, ...withoutState } = BASE;
   assert.ok(CLARITY_STATE_DIR);
   assert.throws(() => loadConfig(withoutState), /CLARITY_STATE_DIR environment variable is required/);
+  assert.throws(() => loadConfig({ ...BASE, CLARITY_STATE_DIR: "  " }), /CLARITY_STATE_DIR environment variable is required/);
   assert.throws(() => loadConfig({ ...BASE, CLARITY_STATE_DIR: "relative/state" }), /CLARITY_STATE_DIR must be an absolute path/);
   assert.equal(loadConfig(BASE).stateDir, "/state/clarity");
-  assert.equal(loadConfig(BASE).legacyFile, null);
 });
 
-test("loadConfig accepts CLARITY_STATE_FILE for compatibility using <file>.d", () => {
+test("the old CLARITY_STATE_FILE is no longer accepted", () => {
   const { CLARITY_STATE_DIR, ...withoutState } = BASE;
   assert.ok(CLARITY_STATE_DIR);
-  const config = loadConfig({ ...withoutState, CLARITY_STATE_FILE: "/state/clarity.json" });
-  assert.equal(config.stateDir, "/state/clarity.json.d");
-  assert.equal(config.legacyFile, "/state/clarity.json");
-  assert.throws(() => loadConfig({ ...withoutState, CLARITY_STATE_FILE: "relative.json" }), /CLARITY_STATE_FILE must be an absolute path/);
-  const both = loadConfig({ ...BASE, CLARITY_STATE_FILE: "/state/old.json" });
-  assert.equal(both.stateDir, "/state/clarity");
-  assert.equal(both.legacyFile, "/state/old.json");
+  assert.throws(() => loadConfig({ ...withoutState, CLARITY_STATE_FILE: "/state/clarity.json" }), /CLARITY_STATE_DIR environment variable is required/);
+  assert.equal("legacyFile" in loadConfig(BASE), false);
 });
 
 test("loadConfig validates timezone and budget", () => {

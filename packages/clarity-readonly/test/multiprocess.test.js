@@ -106,7 +106,8 @@ test("8 real processes share one state directory without ever exceeding the budg
       assert.ok(results.every((result) => result.failed === 0), `round ${round}: ${JSON.stringify(results)}`);
 
       const collected = results.filter((result) => result.collection === "collected").length;
-      assert.ok(collected <= 1, `round ${round}: ${collected} processes collected the same day`);
+      assert.equal(collected, 1, `round ${round}: the day must be collected exactly once even when live calls use their whole share`);
+      assert.ok(slots.filter((slot) => slot.purpose === "live").length <= BUDGET - 2, `round ${round}: live calls took more than their share`);
       assert.ok(slots.filter((slot) => slot.purpose === "collect-totals").length <= 1, `round ${round}: totals collected twice`);
       const claims = readdirOrEmpty(path.join(stateDir, "claims", KEY)).sort();
       assert.ok(claims.length <= 2, `round ${round}: ${claims}`);

@@ -175,11 +175,31 @@ test("unlink ignores missing files, removeTree removes recursively, mtimeMs read
   await assert.rejects(store.unlink("x"), /denied/);
 });
 
-test("readExternal reads an absolute path or null", async () => {
-  const fs = makeFs({ "/state/old.json": "legacy" });
-  const { store } = makeStore(fs);
-  assert.equal(await store.readExternal("/state/old.json"), "legacy");
-  assert.equal(await store.readExternal("/state/none.json"), null);
+test("createExclusive retries transient open errors a bounded number of times", async () => {
+  const { store, fs, sleeps } = makeStore();
+  const realOpen = fs.open;
+  let failures = 2;
+  fs.open = async (file, flag) => {
+    if (failures-- > 0) throw Object.assign(new Error("locked"), { code: failures === 0 ? "EACCES" : "EPERM" });
+    return realOpen(file, flag);
+  };
+  assert.equal(await store.createExclusive("slot", "x"), true);
+  assert.deepEqual(sleeps, [25, 50]);
+  assert.equal(fs.files.get(`${STATE_DIR}/slot`), "x");
+
+  fs.open = async () => {
+    throw Object.assign(new Error("busy"), { code: "EBUSY" });
+  };
+  sleeps.length = 0;
+  await assert.rejects(store.createExclusive("other"), /busy/);
+  assert.deepEqual(sleeps, [25, 50, 75]);
+
+  fs.open = async () => {
+    throw Object.assign(new Error("disk"), { code: "ENOSPC" });
+  };
+  sleeps.length = 0;
+  await assert.rejects(store.createExclusive("third"), /disk/);
+  assert.deepEqual(sleeps, []);
 });
 
 test("a trailing separator on the directory is ignored", async () => {

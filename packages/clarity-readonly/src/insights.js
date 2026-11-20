@@ -7,6 +7,13 @@ export const CLAIM_TTL_MS = 600000;
 export const FAILURE_BACKOFF_MS = 3 * 3600000;
 export const MAX_FAILED_COLLECTIONS_PER_DAY = 2;
 
+export class StateError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "StateError";
+  }
+}
+
 export class BudgetExceededError extends Error {
   constructor(message) {
     super(message);
@@ -19,20 +26,26 @@ export function createService({ config, state, clients, now = () => new Date() }
 
   async function fetchBlocks(entry, params, { allowCache, purpose }) {
     const signature = signatureOf(params);
-    const slot = await state.reserve(entry.key, purpose);
+    let slot;
+    try {
+      slot = await state.reserve(entry.key, purpose);
+    } catch (error) {
+      throw new StateError(`cannot reserve a request slot: ${messageOf(error, secrets)}`);
+    }
     if (slot === null) {
       const used = await state.usedToday(entry.key);
+      const liveLimit = state.liveLimit();
       const cached = allowCache ? await state.readCache(entry.key, signature) : null;
       if (cached) {
         return {
           blocks: cached.blocks,
           source: "cache",
           fetchedAt: cached.fetchedAt,
-          note: `daily request budget exhausted (${used}/${config.dailyBudget}), served from cache fetched at ${cached.fetchedAt}`,
+          note: `daily request budget exhausted (${used}/${config.dailyBudget}, live queries may use ${liveLimit}), served from cache fetched at ${cached.fetchedAt}`,
         };
       }
       throw new BudgetExceededError(
-        `daily request budget exhausted for ${entry.key} (${used}/${config.dailyBudget}) and no cached data for this query`
+        `daily request budget exhausted for ${entry.key} (${used}/${config.dailyBudget}, live queries may use ${liveLimit}) and no cached data for this query`
       );
     }
     const at = now().toISOString();
@@ -80,7 +93,7 @@ export function createService({ config, state, clients, now = () => new Date() }
       totalsResult = await fetchBlocks(entry, { numOfDays: 1, dimensions: [] }, { allowCache: false, purpose: "collect-totals" });
     } catch (error) {
       if (error instanceof BudgetExceededError) return { status: "budget_exhausted" };
-      return { status: "failed", error: messageOf(error, secrets) };
+      return { status: "failed", error: messageOf(error, secrets), local: error instanceof StateError };
     }
     let devices = null;
     let note = null;
@@ -136,12 +149,12 @@ export function createService({ config, state, clients, now = () => new Date() }
       }
       const reason = await failureBackoff(entry.key, today);
       if (reason !== null) return { status: "backoff", day: today, reason };
-      if ((await state.usedToday(entry.key)) >= config.dailyBudget) return { status: "budget_exhausted" };
+      if ((await state.slotsLeft(entry.key)) === 0) return { status: "budget_exhausted" };
       const claim = await claimDay(entry, today);
       if (claim.result) return claim.result;
       const result = await runCollection(entry, today);
-      if (result.status === "budget_exhausted") await bestEffort(() => state.dropClaim(entry.key, claim.name));
-      if (result.status === "failed") await bestEffort(() => state.recordFailure(entry.key, today));
+      if (result.status === "budget_exhausted" || result.local) await bestEffort(() => state.dropClaim(entry.key, claim.name));
+      if (result.status === "failed" && !result.local) await bestEffort(() => state.recordFailure(entry.key, today));
       return result;
     } catch (error) {
       return { status: "failed", error: messageOf(error, secrets) };
@@ -153,6 +166,7 @@ export function createService({ config, state, clients, now = () => new Date() }
     const lastDay = days[days.length - 1] ?? null;
     const latest = lastDay === null ? null : await state.readHistory(entry.key, lastDay);
     const used = await state.usedToday(entry.key);
+    const left = await state.slotsLeft(entry.key);
     const attempt = await state.readAttempt(entry.key);
     const collectedAt = typeof latest?.collectedAt === "string" ? latest.collectedAt : null;
     return {
@@ -160,7 +174,7 @@ export function createService({ config, state, clients, now = () => new Date() }
       project: entry.project,
       requestsToday: used,
       budget: config.dailyBudget,
-      budgetLeft: Math.max(0, config.dailyBudget - used),
+      budgetLeft: left,
       hardLimit: HARD_DAILY_LIMIT,
       lastCollectedDay: collectedAt === null ? null : localDay(new Date(collectedAt), config.timezone),
       historyDays: days.length,

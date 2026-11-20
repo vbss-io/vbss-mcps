@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { HARD_DAILY_LIMIT } from "./config.js";
+import { COLLECTION_RESERVE, HARD_DAILY_LIMIT } from "./config.js";
 import { addDays, utcDay } from "./util.js";
 
 export const MAX_HISTORY_DAYS = 1000;
@@ -8,7 +8,6 @@ export const LEDGER_KEEP_DAYS = 7;
 export const AUXILIARY_KEEP_DAYS = 30;
 
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
 const HISTORY_FILE_PATTERN = /^(\d{4}-\d{2}-\d{2})\.json$/;
 const FAILURE_FILE_PATTERN = /^(\d{4}-\d{2}-\d{2})-(\d+)$/;
 const SLOT_PATTERN = /^slot-\d+$/;
@@ -22,47 +21,12 @@ function cacheFile(key, signature) {
   return `cache/${key}/${createHash("sha256").update(signature).digest("hex").slice(0, 24)}.json`;
 }
 
-export function createState({ store, config, now = () => new Date(), pid = process.pid, legacyFile = null }) {
+export function createState({ store, config, now = () => new Date(), pid = process.pid }) {
   let initialization = null;
   let ledgerPruned = false;
 
-  async function importLegacy() {
-    if (legacyFile === null || (await store.list("")).length > 0) return;
-    const text = await store.readExternal(legacyFile);
-    if (text === null) return;
-    let parsed;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      return;
-    }
-    for (const [key, project] of Object.entries(parsed?.projects ?? {})) {
-      if (!KEY_PATTERN.test(key) || !project || typeof project !== "object") continue;
-      for (const [day, entry] of Object.entries(project.history ?? {})) {
-        if (DAY_PATTERN.test(day) && entry && typeof entry === "object") await store.writeJson(`history/${key}/${day}.json`, entry);
-      }
-      for (const cached of Object.values(project.cache ?? {})) {
-        if (cached && Array.isArray(cached.dimensions) && Number.isInteger(cached.numOfDays)) {
-          await store.writeJson(cacheFile(key, signatureOf(cached)), { signature: signatureOf(cached), ...cached });
-        }
-      }
-      if (DAY_PATTERN.test(project.ledger?.day ?? "")) {
-        const used = Math.min(Number.isInteger(project.ledger.count) ? project.ledger.count : 0, HARD_DAILY_LIMIT);
-        for (let slot = 1; slot <= used; slot++) {
-          await store.createExclusive(`ledger/${project.ledger.day}/${key}/slot-${slot}`, JSON.stringify({ purpose: "imported" }));
-        }
-      }
-      if (DAY_PATTERN.test(project.lastCollectedDay ?? "")) {
-        await store.createExclusive(`claims/${key}/${project.lastCollectedDay}`, JSON.stringify({ at: now().toISOString(), imported: true }));
-      }
-    }
-  }
-
   function init() {
-    initialization ??= (async () => {
-      await store.ensureRoot();
-      await importLegacy();
-    })().catch((error) => {
+    initialization ??= store.ensureRoot().catch((error) => {
       initialization = null;
       throw error;
     });
@@ -82,12 +46,22 @@ export function createState({ store, config, now = () => new Date(), pid = proce
     }
   }
 
+  const slotPath = (key, slot) => `ledger/${utcDay(now())}/${key}/slot-${slot}`;
+
+  function liveLimit() {
+    return Math.max(0, config.dailyBudget - COLLECTION_RESERVE);
+  }
+
   async function reserve(key, purpose) {
     await init();
     const day = utcDay(now());
     const content = JSON.stringify({ pid, at: now().toISOString(), purpose });
-    for (let slot = 1; slot <= config.dailyBudget; slot++) {
-      if (await store.createExclusive(`ledger/${day}/${key}/slot-${slot}`, content)) {
+    const order =
+      purpose === "live"
+        ? Array.from({ length: liveLimit() }, (_, index) => index + 1)
+        : Array.from({ length: config.dailyBudget }, (_, index) => config.dailyBudget - index);
+    for (const slot of order) {
+      if (await store.createExclusive(slotPath(key, slot), content)) {
         await pruneLedger(day);
         return slot;
       }
@@ -95,18 +69,29 @@ export function createState({ store, config, now = () => new Date(), pid = proce
     return null;
   }
 
-  async function usedToday(key) {
+  async function slotNames(key) {
     await init();
-    const names = await store.list(`ledger/${utcDay(now())}/${key}`);
-    return names.filter((name) => SLOT_PATTERN.test(name)).length;
+    return (await store.list(`ledger/${utcDay(now())}/${key}`)).filter((name) => SLOT_PATTERN.test(name));
+  }
+
+  async function usedToday(key) {
+    let used = 0;
+    for (const name of await slotNames(key)) {
+      const slot = await store.readJson(`ledger/${utcDay(now())}/${key}/${name}`);
+      if (slot?.purpose !== "exhausted") used += 1;
+    }
+    return used;
+  }
+
+  async function slotsLeft(key) {
+    return Math.max(0, config.dailyBudget - (await slotNames(key)).length);
   }
 
   async function exhaust(key) {
     await init();
-    const day = utcDay(now());
     for (let slot = 1; slot <= HARD_DAILY_LIMIT; slot++) {
       try {
-        await store.createExclusive(`ledger/${day}/${key}/slot-${slot}`, JSON.stringify({ pid, at: now().toISOString(), purpose: "exhausted" }));
+        await store.createExclusive(slotPath(key, slot), JSON.stringify({ purpose: "exhausted" }));
       } catch {
         continue;
       }
@@ -130,7 +115,10 @@ export function createState({ store, config, now = () => new Date(), pid = proce
       dated.push({ name, fetchedAt: typeof stored?.fetchedAt === "string" ? stored.fetchedAt : "" });
     }
     dated.sort((a, b) => a.fetchedAt.localeCompare(b.fetchedAt));
-    for (const { name } of dated.slice(0, dated.length - MAX_CACHE_ENTRIES)) await store.unlink(`cache/${key}/${name}`);
+    for (const { name } of dated) {
+      if ((await store.list(`cache/${key}`)).length <= MAX_CACHE_ENTRIES) return;
+      await store.unlink(`cache/${key}/${name}`);
+    }
   }
 
   async function writeAttempt(key, attempt) {
@@ -232,6 +220,8 @@ export function createState({ store, config, now = () => new Date(), pid = proce
     init,
     reserve,
     usedToday,
+    slotsLeft,
+    liveLimit,
     exhaust,
     readCache,
     writeCache,
