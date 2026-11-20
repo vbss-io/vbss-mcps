@@ -50,6 +50,7 @@ Dinheiro cujo app não pode ser resolvido, ou cujo app não está em `STRIPE_APP
 Todas em **Leitura** (Read). Nenhuma permissão de escrita é pedida nem usada:
 
 - Balance
+- Account (leitura da própria conta: `GET /v1/account`, usada por `list_accounts` e testada no `source_health`; se o Dashboard mostrar outro rótulo para o recurso da conta, habilite a leitura dele)
 - Balance transaction sources
 - Charges and Refunds
 - Disputes
@@ -58,7 +59,8 @@ Todas em **Leitura** (Read). Nenhuma permissão de escrita é pedida nem usada:
 - Subscriptions
 - Customers
 - Payouts
-- Products e Prices (apenas se o seu plano de preços exigir; o MRR usa o preço embutido nos itens da assinatura)
+
+Products e Prices não são necessários: o MRR usa o preço embutido nos itens da assinatura. Cada endpoint chamado pelo código está coberto pela lista acima: `/v1/account`, `/v1/balance`, `/v1/balance_transactions`, `/v1/charges`, `/v1/refunds`, `/v1/disputes`, `/v1/payment_intents`, `/v1/invoices`, `/v1/subscriptions`, `/v1/customers` e `/v1/payouts`.
 
 Passo a passo no Dashboard da Stripe (modo produção; repita no modo de teste se quiser validar antes):
 
@@ -68,7 +70,7 @@ Passo a passo no Dashboard da Stripe (modo produção; repita no modo de teste s
 - Para cada recurso da lista acima, marque **Leitura**. Deixe **Nenhuma** em todo o resto. Não marque **Gravação** em nada.
 - Clique em **Criar chave** e conclua a verificação de dois fatores.
 - Copie o valor `rk_live_...` agora: ele não pode ser recuperado depois. Guarde no cofre (Key Vault) e informe em `STRIPE_<CHAVE>_API_KEY`.
-- Valide com a tool `source_health`: ela lista cada recurso lido e, para o que falhar, o nome da permissão que falta.
+- Valide com a tool `source_health`: ela testa cada endpoint acima (conta e reembolsos inclusive) e, para o que falhar, informa o nome da permissão que falta e marca `ok: false`.
 - Para trocar a chave, use **Rodar chave** (rolling) no menu da chave. Chave expirada vira `credential.state = "expired"` no `source_health`.
 
 Uma chave restrita por conta Stripe. Para várias contas, repita o bloco `STRIPE_<CHAVE>_*` e liste todas em `STRIPE_ACCOUNTS`.
@@ -82,7 +84,7 @@ Uma chave restrita por conta Stripe. Para várias contas, repita o bloco `STRIPE
 | `revenue_summary` | `from`, `to`, `groupBy` (`month` ou `day`), `account` opcional: bruto, reembolsos, disputas, taxas e líquido por período, moeda e app, e repasses por período e moeda |
 | `list_balance_transactions` | `from`, `to`, `type` opcional, `limit` (1 a 100, padrão 25): `id`, `type`, `reporting_category`, `amount`, `fee`, `net`, `currency`, `created`, `available_on`, `status`, `app`, `project`. Sem descrição, cliente ou dado pessoal |
 | `list_payouts` | `from`, `to`, `limit` (1 a 100): `id`, `amount`, `currency`, `arrival_date`, `status` |
-| `subscriptions_summary` | Contagem por status, por app e por intervalo de preço, e MRR por moeda e por app (itens `active` e `trialing`) |
+| `subscriptions_summary` | Contagem por status, por app e por intervalo de preço, e MRR por moeda e por app (só assinaturas `active`; `mrr: null` e `unknownSubscriptions` quando há preço em camadas, medido ou sem valor unitário) |
 | `source_health` | Documento de saúde (contrato v1) |
 | `source_snapshot` | Snapshot (contrato v1) de `{ from, to }` |
 
@@ -114,18 +116,18 @@ Classificação por `reporting_category`:
 `source_health`:
 
 - `ok` é `true` só com todas as chaves válidas e todos os recursos legíveis.
-- `credential.state`: `valid`, ou `expired` quando a Stripe responde 401 (`api_key_expired` ou chave rejeitada, revogada ou rodada). A Stripe não expõe a data de expiração da chave restrita, então `expiresAt` é `null` e não existe estado `expiring`.
-- Por conta, `details` traz `account.<chave>.key.restricted` (sempre `true`, pois `sk_` é recusada na partida), `account.<chave>.key.mode`, `account.<chave>.<recurso>.readable` para `balance`, `balance_transactions`, `charges`, `disputes`, `payment_intents`, `invoices`, `subscriptions`, `customers` e `payouts`, e `account.<chave>.latestTransactionAt`.
+- `credential.state`: só `valid`, `expiring`, `expired` ou `unknown`. `expired` quando a Stripe responde 401 (`api_key_expired` ou chave rejeitada, revogada ou rodada); `unknown` quando a primeira sonda (`/v1/balance`) falha por rede, 429 ou 5xx e a chave não pôde ser julgada. Chave ausente não chega a existir: a partida falha. A Stripe não expõe a data de expiração da chave restrita, então `expiresAt` é `null` e `expiring` nunca é emitido.
+- Por conta, `details` traz `account.<chave>.key.restricted` (sempre `true`, pois `sk_` é recusada na partida), `account.<chave>.key.mode`, `account.<chave>.<recurso>.readable` para `balance`, `account`, `balance_transactions`, `charges`, `refunds`, `disputes`, `payment_intents`, `invoices`, `subscriptions`, `customers` e `payouts`, e `account.<chave>.latestTransactionAt`.
 - Recurso sem permissão (HTTP 403) vira um problema como `vbss: invoices not readable, missing Read permission "Invoices"`. Outras falhas viram `<recurso> query failed`.
 - `latestDataAt` é a data da transação de saldo mais recente entre as contas.
 
-`source_snapshot` devolve `period`, `rawRef: null`, `generatedAt`, `series`, `revision` (hash do período e das séries, estável quando nada muda) e `notes`. Cada série tem `dimensions: { project, account, currency }`:
+`source_snapshot` devolve `period` (os instantes UTC reais da meia-noite local em `STRIPE_TIMEZONE`: com `America/Sao_Paulo`, `from` do dia `2026-08-01` é `2026-08-01T03:00:00.000Z` e `to` é um segundo antes da meia-noite local seguinte), `rawRef: null`, `generatedAt`, `series`, `revision` (hash do período e das séries, estável quando nada muda) e `notes`. Cada série tem `dimensions: { project, account, currency }`:
 
 - `gross`, `refunds`, `disputes`, `fees`, `net`: mensais, `unit` = moeda em maiúsculas (por exemplo `BRL`). `net` = bruto menos reembolsos, disputas e taxas.
 - `payouts`: mensal, por moeda, no projeto padrão da conta (ou `unattributed`).
 - `subscriptions_new`: assinaturas criadas no mês (exclui `incomplete` e `incomplete_expired`), `unit` `subscriptions`. `subscriptions_canceled`: assinaturas `canceled` cujo `ended_at` (ou `canceled_at`) cai no mês.
-- `payments_failed`: faturas criadas no mês, com ao menos uma tentativa de pagamento e ainda `open` ou `uncollectible`, `unit` `payments`. Fatura que falhou e depois foi paga não conta.
-- `subscriptions_active` e `mrr`: valor de hoje (um ponto com `from` = `to` = hoje no fuso configurado, sempre `partial`), só quando hoje está dentro de `[from, to]`. Ativas = `active` + `trialing`. MRR = soma de `unit_amount x quantity` normalizado para mês (dia x 365/12, semana x 52/12, ano / 12, dividido por `interval_count`). Preço em camadas, medido (`metered`) ou sem `unit_amount` fica fora do MRR e uma nota informa a contagem. Descontos não são aplicados.
+- `payments_failed`: faturas criadas no mês, com ao menos uma tentativa de pagamento e ainda `open` ou `uncollectible`, `unit` `payments`. Fatura que falhou e depois foi paga não conta. Só faturas entram: pagamentos únicos do Checkout que falharam sem fatura não são contados.
+- `subscriptions_active`, `subscriptions_trialing` e `mrr`: valor de hoje (um ponto com `from` = `to` = hoje no fuso configurado, sempre `partial`), só quando hoje está dentro de `[from, to]`. `subscriptions_active` conta só `active`; `trialing` tem a própria série. MRR = assinaturas que pagam (`active`, sem `trialing`): soma de `unit_amount x quantity` normalizado para mês (dia x 365/12, semana x 52/12, ano / 12, dividido por `interval_count`). Se algum grupo projeto + moeda tem assinatura `active` com preço em camadas, medido (`metered`) ou sem `unit_amount`, o MRR daquele grupo é `null` com `unknown` e uma nota informa quantas assinaturas e qual grupo (nunca 0, nunca um valor parcial). Descontos não são aplicados.
 - O mês corrente e os meses cortados por `from`/`to` são `partial`; os demais, `complete`. Mês sem movimento, com a listagem completa, vale 0. Falha ao ler uma fonte vira `value: null` com `unknown` e uma nota, nunca 0. Se a fonte de transações de saldo falhar e nada mais revelar moeda e projeto, nenhuma série é emitida e a nota explica.
 
 ## Paginação e limites
@@ -141,6 +143,7 @@ Classificação por `reporting_category`:
 - Somente `GET` em caminhos `/v1/`. Qualquer outro método é recusado no cliente, antes de qualquer chamada de rede.
 - A chave só é lida do ambiente; `sk_` é recusada na partida; chaves, ids de conta (`acct_`) e tokens são removidos de mensagens de erro e de saídas.
 - Dado pessoal não sai do MCP: sem e-mail, nome, endereço, descrição, id de customer ou id de usuário em tool nenhuma.
+- Falhas da Stripe nunca repetem o texto livre da resposta (que pode citar ids). Notas, problemas de saúde e erros de tool trazem só a classe (`not found`, `permission denied (<recurso>)`, `rate limited`, `stripe error <status HTTP>`, `network error`), o tipo do recurso e a contagem de itens afetados. Além disso, todo texto de saída passa por um redator que remove qualquer id de objeto Stripe (`cus_`, `pi_`, `ch_`, `in_`, `sub_`, `re_`, `dp_`, `txn_` e similares). Só os campos que listam ids de propósito (`id` em `list_balance_transactions` e `list_payouts`) os mantêm.
 
 ## Premissas sobre a API
 

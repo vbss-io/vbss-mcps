@@ -10,7 +10,8 @@ import {
   dayStartMs,
   isoOfSeconds,
   isPartialWindow,
-  messageOf,
+  errorClass,
+  redact,
   monthWindows,
   parseRange,
   UNATTRIBUTED,
@@ -20,8 +21,10 @@ export const CONTRACT_VERSION = 1;
 
 export const PROBES = [
   { resource: "balance", path: "/v1/balance", query: {}, permission: "Balance" },
+  { resource: "account", path: "/v1/account", query: {}, permission: "Account" },
   { resource: "balance_transactions", path: "/v1/balance_transactions", query: { limit: 1 }, permission: "Balance transaction sources" },
   { resource: "charges", path: "/v1/charges", query: { limit: 1 }, permission: "Charges and Refunds" },
+  { resource: "refunds", path: "/v1/refunds", query: { limit: 1 }, permission: "Charges and Refunds" },
   { resource: "disputes", path: "/v1/disputes", query: { limit: 1 }, permission: "Disputes" },
   { resource: "payment_intents", path: "/v1/payment_intents", query: { limit: 1 }, permission: "PaymentIntents" },
   { resource: "invoices", path: "/v1/invoices", query: { limit: 1 }, permission: "Invoices" },
@@ -31,12 +34,14 @@ export const PROBES = [
 ];
 
 const MONEY_METRICS = ["gross", "refunds", "disputes", "fees", "net"];
-const ACTIVE_STATUSES = new Set(["active", "trialing"]);
 const NEVER_STARTED = new Set(["incomplete", "incomplete_expired"]);
-const CREDENTIAL_RANK = { valid: 0, expiring: 1, expired: 2 };
+const CREDENTIAL_RANK = { valid: 0, unknown: 1, expiring: 2, expired: 3 };
+
+function isUndetermined(error) {
+  return !Number.isFinite(error?.status) || error.status === 429 || error.status >= 500;
+}
 
 async function probeAccount(client, account, details, problems) {
-  const secrets = client.secrets;
   const prefix = `account.${account.key}`;
   details[`${prefix}.key.restricted`] = true;
   details[`${prefix}.key.mode`] = account.mode;
@@ -49,23 +54,24 @@ async function probeAccount(client, account, details, problems) {
       details[`${field}.readable`] = true;
       if (probe.resource === "balance_transactions") latest = result?.data?.[0]?.created ?? null;
     } catch (error) {
-      const message = messageOf(error, secrets);
       details[`${field}.readable`] = false;
       if (isAuthError(error)) {
         credential = "expired";
-        details[`${prefix}.key.error`] = message;
+        details[`${prefix}.key.error`] = "key rejected";
         problems.push(
           isExpiredCredential(error)
             ? `${account.key}: API key expired`
-            : `${account.key}: API key rejected (revoked, rolled or invalid): ${message}`
+            : `${account.key}: API key rejected (revoked, rolled or invalid)`
         );
         break;
       }
-      details[`${field}.error`] = message;
+      if (probe.resource === "balance" && isUndetermined(error)) credential = "unknown";
+      const failure = errorClass(error, { permission: probe.permission });
+      details[`${field}.error`] = failure;
       problems.push(
         isPermissionError(error)
           ? `${account.key}: ${probe.resource} not readable, missing Read permission "${probe.permission}"`
-          : `${account.key}: ${probe.resource} query failed: ${message}`
+          : `${account.key}: ${probe.resource} query failed (${failure})`
       );
     }
   }
@@ -90,8 +96,8 @@ export async function collectSourceHealth({ config, clients }, now = new Date())
     credential: { state: credential, expiresAt: null },
     coverage: { from: null, to: null },
     latestDataAt: isoOfSeconds(latestSeconds),
-    details,
-    problems,
+    details: Object.fromEntries(Object.entries(details).map(([key, value]) => [key, typeof value === "string" ? redact(value) : value])),
+    problems: problems.map((problem) => redact(problem)),
   };
 }
 
@@ -122,11 +128,11 @@ function addTo(map, key, field, amount) {
   map.set(key, entry);
 }
 
-async function attempt(fn, resource, account, notes, secrets) {
+async function attempt(fn, resource, account, notes) {
   try {
     return { ok: true, value: await fn() };
   } catch (error) {
-    notes.push(`${account.key}: ${resource} query failed: ${messageOf(error, secrets)}`);
+    notes.push(`${account.key}: ${resource} query failed (${errorClass(error)})`);
     return { ok: false, value: null };
   }
 }
@@ -148,7 +154,7 @@ async function accountSeries(account, context) {
     return `${currency}|${project}`;
   };
 
-  const revenue = await attempt(() => collectRevenue(client, config, range, "month"), "balance_transactions", account, notes, client.secrets);
+  const revenue = await attempt(() => collectRevenue(client, config, range, "month"), "balance_transactions", account, notes);
   if (revenue.ok) {
     const data = revenue.value;
     for (const row of data.rows) {
@@ -166,7 +172,7 @@ async function accountSeries(account, context) {
     }
   }
 
-  const subscriptions = await attempt(() => collectSubscriptions(client, config), "subscriptions", account, notes, client.secrets);
+  const subscriptions = await attempt(() => collectSubscriptions(client, config), "subscriptions", account, notes);
   const point = new Map();
   if (subscriptions.ok) {
     const data = subscriptions.value;
@@ -183,19 +189,18 @@ async function accountSeries(account, context) {
       if (item.status === "canceled" && inRange(item.endedSeconds)) {
         addTo(counts, `${base}|${bucketOf(item.endedSeconds, timeZone, "month")}`, "subscriptions_canceled", 1);
       }
-      if (ACTIVE_STATUSES.has(item.status)) {
+      if (item.status === "active") {
         addTo(point, base, "active", 1);
-        addTo(point, base, "mrr", item.monthlyMinor);
+        if (item.mrrUnknown) addTo(point, base, "mrrUnknown", 1);
+        else addTo(point, base, "mrr", item.monthlyMinor);
       }
+      if (item.status === "trialing") addTo(point, base, "trialing", 1);
     }
     for (const warning of data.warnings) notes.push(`${account.key}: ${warning}`);
     if (data.truncated) notes.push(`${account.key}: subscription list truncated, counts of older subscriptions are partial or unknown`);
-    if (data.skippedItems > 0) {
-      notes.push(`${account.key}: ${data.skippedItems} subscription items without a flat recurring unit amount (tiered, metered or custom) were left out of mrr`);
-    }
   }
 
-  const invoices = await attempt(() => collectFailedPayments(client, config, range), "invoices", account, notes, client.secrets);
+  const invoices = await attempt(() => collectFailedPayments(client, config, range), "invoices", account, notes);
   if (invoices.ok) {
     const data = invoices.value;
     for (const failure of data.failures) {
@@ -239,11 +244,16 @@ async function accountSeries(account, context) {
       monthly(window, base, counts, "payments_failed", null, invoices, invoiceMeta)));
     if (showPoint) {
       const entry = point.get(base) ?? {};
-      const active = subscriptions.ok ? entry.active ?? 0 : null;
-      const mrr = subscriptions.ok ? toMajor(entry.mrr ?? 0, currency) : null;
+      const mrrKnown = subscriptions.ok && (entry.mrrUnknown ?? 0) === 0;
+      const known = (value) => (subscriptions.ok ? value : null);
       const completeness = subscriptions.ok ? "partial" : "unknown";
-      make("subscriptions_active", "subscriptions", currency, project, [{ from: today, to: today, value: active, completeness }]);
-      make("mrr", currency, currency, project, [{ from: today, to: today, value: mrr, completeness }]);
+      const pointOf = (value, ok = subscriptions.ok) => [{ from: today, to: today, value: ok ? value : null, completeness: ok ? completeness : "unknown" }];
+      make("subscriptions_active", "subscriptions", currency, project, pointOf(known(entry.active ?? 0)));
+      make("subscriptions_trialing", "subscriptions", currency, project, pointOf(known(entry.trialing ?? 0)));
+      make("mrr", currency, currency, project, pointOf(toMajor(entry.mrr ?? 0, currency), mrrKnown));
+      if (subscriptions.ok && !mrrKnown) {
+        notes.push(`${account.key}: mrr unknown for ${entry.mrrUnknown} active subscription${entry.mrrUnknown === 1 ? "" : "s"} with tiered, metered or no flat unit amount prices (project ${project}, currency ${currency})`);
+      }
     }
   }
   const payoutCurrencies = new Set([...combos.values()].map((combo) => combo.currency));
@@ -275,7 +285,11 @@ export async function collectSourceSnapshot({ config, clients }, { from, to }, n
     return keyA > keyB ? 1 : 0;
   });
   notes.sort();
-  const period = { from: `${range.from}T00:00:00.000Z`, to: `${range.to}T23:59:59.000Z` };
+  const cleanNotes = notes.map((note) => redact(note));
+  const period = {
+    from: new Date(dayStartMs(range.from, config.timeZone)).toISOString(),
+    to: new Date(dayStartMs(addDays(range.to, 1), config.timeZone) - 1000).toISOString(),
+  };
   const revision = createHash("sha256").update(JSON.stringify({ period, series })).digest("hex");
   return {
     contractVersion: CONTRACT_VERSION,
@@ -284,6 +298,6 @@ export async function collectSourceSnapshot({ config, clients }, { from, to }, n
     generatedAt: now.toISOString(),
     series,
     rawRef: null,
-    notes,
+    notes: cleanNotes,
   };
 }

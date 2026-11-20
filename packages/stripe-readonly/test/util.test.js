@@ -7,6 +7,7 @@ import {
   dayStartMs,
   dayStartSeconds,
   defaultSleep,
+  errorClass,
   errorResult,
   isoOfSeconds,
   isPartialWindow,
@@ -126,4 +127,23 @@ test("result helpers shape MCP output", () => {
   assert.equal(errorResult("bad").isError, true);
   assert.ok(truncatedResult({ text: "x".repeat(200) }, 50).content[0].text.includes("TRUNCATED"));
   assert.ok(!truncatedResult({ a: 1 }).content[0].text.includes("TRUNCATED"));
+});
+
+test("redact strips Stripe object ids but leaves ordinary words alone", () => {
+  const text = "No such customer: 'cus_gone', pi_3Abc, ch_1, in_9, sub_x, re_1, dp_2, txn_5, price_77, prod_8, cs_live_a, pm_1, src_1, card_1, ba_1, seti_1, si_1, ii_1, il_1";
+  const output = redact(text);
+  assert.equal(/\b(cus|pi|ch|in|sub|re|dp|txn|price|prod|cs|pm|src|card|ba|seti|si|ii|il)_[A-Za-z0-9]+/.test(output), false);
+  assert.equal(redact("api_key_expired on resource_missing in subscription_details"), "api_key_expired on resource_missing in subscription_details");
+});
+
+test("errorClass reports only a class, the permission and never Stripe's text", () => {
+  const make = (status, message = "No such customer: 'cus_gone'") => Object.assign(new Error(message), { name: "StripeApiError", status });
+  assert.equal(errorClass(make(404)), "not found");
+  assert.equal(errorClass(make(403)), "permission denied");
+  assert.equal(errorClass(make(403), { permission: "Customers" }), "permission denied (Customers)");
+  assert.equal(errorClass(make(429)), "rate limited");
+  assert.equal(errorClass(make(500)), "stripe error 500");
+  assert.equal(errorClass(make(null)), "network error");
+  assert.equal(errorClass(make(undefined)), "network error");
+  assert.equal(errorClass(new Error("Invalid from: 'x' cus_1")), "Invalid from: 'x' [REDACTED]");
 });

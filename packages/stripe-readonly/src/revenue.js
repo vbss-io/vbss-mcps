@@ -1,7 +1,7 @@
 import { createAggregator, projectFor } from "./ledger.js";
 import { createResolver, fetchBalanceTransactions, fetchInvoices, fetchSubscriptions } from "./stripe.js";
 import { monthlyMinorOf, normalizeCurrency, toMajor } from "./money.js";
-import { addDays, dayStartSeconds, UNATTRIBUTED } from "./util.js";
+import { addDays, dayStartSeconds, redact, UNATTRIBUTED } from "./util.js";
 
 export function rangeSeconds(range, timeZone) {
   return {
@@ -40,18 +40,12 @@ export async function collectSubscriptions(client, config) {
   const resolver = createResolver(client);
   const result = await fetchSubscriptions(client, { maxPages: config.maxPages });
   const subscriptions = [];
-  let skippedItems = 0;
   for (const subscription of result.items) {
     const items = Array.isArray(subscription.items?.data) ? subscription.items.data : [];
     const currency = normalizeCurrency(subscription.currency ?? items[0]?.price?.currency ?? items[0]?.plan?.currency);
-    const monthlyMinor = items.reduce((sum, item) => {
-      const value = monthlyMinorOf(item);
-      if (value === null) {
-        skippedItems += 1;
-        return sum;
-      }
-      return sum + value;
-    }, 0);
+    const monthlyValues = items.map(monthlyMinorOf);
+    const mrrUnknown = monthlyValues.some((value) => value === null);
+    const monthlyMinor = monthlyValues.reduce((sum, value) => sum + (value ?? 0), 0);
     subscriptions.push({
       status: subscription.status ?? "unknown",
       createdSeconds: subscription.created ?? null,
@@ -59,10 +53,11 @@ export async function collectSubscriptions(client, config) {
       currency,
       app: await resolver.appOfSubscription(subscription),
       monthlyMinor,
+      mrrUnknown,
       intervals: items.map(intervalOf).filter((value) => value !== null),
     });
   }
-  return { subscriptions, truncated: result.truncated, skippedItems, warnings: resolver.warnings() };
+  return { subscriptions, truncated: result.truncated, warnings: resolver.warnings() };
 }
 
 export async function collectFailedPayments(client, config, range) {
@@ -106,23 +101,34 @@ export function summarizeSubscriptions(config, account, data) {
       seen.add(key);
       bump(intervals, key, () => ({ interval, intervalCount, subscriptions: 0 })).subscriptions += 1;
     }
-    if (item.status === "active" || item.status === "trialing") {
+    if (item.status === "active") {
       const entry = bump(mrr, `${item.currency}|${app}`, () => ({
         currency: item.currency,
         app,
         project: projectFor(config, account, item.app),
         minor: 0,
         subscriptions: 0,
+        unknown: 0,
       }));
-      entry.minor += item.monthlyMinor;
       entry.subscriptions += 1;
+      if (item.mrrUnknown) entry.unknown += 1;
+      else entry.minor += item.monthlyMinor;
     }
   }
   const mrrRows = [...mrr.values()]
-    .map(({ minor, ...rest }) => ({ ...rest, mrr: toMajor(minor, rest.currency) }))
+    .map(({ minor, unknown, ...rest }) => ({
+      ...rest,
+      mrr: unknown > 0 ? null : toMajor(minor, rest.currency),
+      unknownSubscriptions: unknown,
+    }))
     .sort((a, b) => `${a.currency}|${a.app}`.localeCompare(`${b.currency}|${b.app}`));
   const totals = new Map();
-  for (const entry of mrr.values()) bump(totals, entry.currency, () => ({ currency: entry.currency, minor: 0 })).minor += entry.minor;
+  for (const entry of mrr.values()) {
+    const total = bump(totals, entry.currency, () => ({ currency: entry.currency, minor: 0, unknown: 0 }));
+    total.minor += entry.minor;
+    total.unknown += entry.unknown;
+  }
+  const unknownTotal = mrrRows.reduce((sum, row) => sum + row.unknownSubscriptions, 0);
   return {
     account: account.key,
     label: account.label,
@@ -132,13 +138,13 @@ export function summarizeSubscriptions(config, account, data) {
     byInterval: [...intervals.values()].sort((a, b) => `${a.interval}|${a.intervalCount}`.localeCompare(`${b.interval}|${b.intervalCount}`)),
     mrr: mrrRows,
     mrrByCurrency: [...totals.values()]
-      .map(({ currency, minor }) => ({ currency, mrr: toMajor(minor, currency) }))
+      .map(({ currency, minor, unknown }) => ({ currency, mrr: unknown > 0 ? null : toMajor(minor, currency) }))
       .sort((a, b) => a.currency.localeCompare(b.currency)),
     truncated: data.truncated,
     notes: [
-      ...(data.skippedItems > 0 ? [`${data.skippedItems} subscription items without a flat recurring unit amount (tiered, metered or custom) were left out of mrr`] : []),
+      ...(unknownTotal > 0 ? [`mrr unknown for ${unknownTotal} active subscription${unknownTotal === 1 ? "" : "s"} with tiered, metered or no flat unit amount prices`] : []),
       ...(data.truncated ? ["subscription list truncated, totals are partial"] : []),
       ...data.warnings,
-    ],
+    ].map((note) => redact(note)),
   };
 }

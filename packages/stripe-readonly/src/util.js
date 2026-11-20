@@ -4,6 +4,7 @@ export const UNATTRIBUTED = "unattributed";
 const KEY_PATTERN = /\b(?:rk|sk|pk)_(?:live|test)_[A-Za-z0-9*_]+/g;
 const ACCOUNT_ID_PATTERN = /\bacct_[A-Za-z0-9]+/g;
 const BEARER_PATTERN = /(Bearer\s+)[A-Za-z0-9._~+/=*-]+/gi;
+const OBJECT_ID_PATTERN = /\b(?:cus|pi|ch|in|sub|re|dp|du|py|pyr|po|txn|price|prod|cs|pm|src|card|ba|seti|si|ii|il|fee|tr|acct)_[A-Za-z0-9]+/g;
 
 export function textResult(data) {
   return {
@@ -41,7 +42,18 @@ export function redact(text, secrets = []) {
   return output
     .replace(KEY_PATTERN, REDACTED)
     .replace(ACCOUNT_ID_PATTERN, REDACTED)
+    .replace(OBJECT_ID_PATTERN, REDACTED)
     .replace(BEARER_PATTERN, `$1${REDACTED}`);
+}
+
+export function errorClass(error, { permission = null } = {}) {
+  if (error?.name !== "StripeApiError") return messageOf(error);
+  const status = error.status ?? null;
+  if (status === null) return "network error";
+  if (status === 404) return "not found";
+  if (status === 403) return permission === null ? "permission denied" : `permission denied (${permission})`;
+  if (status === 429) return "rate limited";
+  return `stripe error ${status}`;
 }
 
 export function pathSegment(value) {

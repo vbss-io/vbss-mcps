@@ -1,6 +1,6 @@
-import { isAuthError, isPermissionError } from "./client.js";
+import { isAuthError } from "./client.js";
 import { normalizeCurrency, toMajor } from "./money.js";
-import { isoOfSeconds, messageOf, pathSegment } from "./util.js";
+import { errorClass, isoOfSeconds, pathSegment } from "./util.js";
 
 export const PAGE_SIZE = 100;
 export const MAX_PAGES = 100;
@@ -119,23 +119,30 @@ function kindOfSource(source) {
 
 export function createResolver(client, { permissions = DEFAULT_PERMISSIONS } = {}) {
   const cache = new Map();
-  const chargeApps = new Map();
-  const warnings = new Set();
-  const secrets = client.secrets ?? [];
+  const affected = new Map();
+  let current = null;
+
+  function noteFailure(kind, failure) {
+    const label = `${kind}|${failure}`;
+    if (current !== null && !current.has(label)) {
+      current.add(label);
+      affected.set(label, (affected.get(label) ?? 0) + 1);
+    }
+  }
 
   async function lookup(kind, id) {
     const key = `${kind}:${id}`;
-    if (cache.has(key)) return cache.get(key);
-    let value = null;
-    try {
-      value = await client.get(`${RESOURCE_PATHS[kind]}/${pathSegment(id)}`);
-    } catch (error) {
-      if (isAuthError(error)) throw error;
-      const reason = isPermissionError(error) ? `missing Read permission "${permissions[kind]}"` : messageOf(error, secrets);
-      warnings.add(`${kind} lookup failed, app attribution may fall back: ${reason}`);
+    if (!cache.has(key)) {
+      try {
+        cache.set(key, { value: await client.get(`${RESOURCE_PATHS[kind]}/${pathSegment(id)}`), failure: null });
+      } catch (error) {
+        if (isAuthError(error)) throw error;
+        cache.set(key, { value: null, failure: errorClass(error, { permission: permissions[kind] }) });
+      }
     }
-    cache.set(key, value);
-    return value;
+    const entry = cache.get(key);
+    if (entry.failure !== null) noteFailure(kind, entry.failure);
+    return entry.value;
   }
 
   async function load(kind, ref) {
@@ -166,24 +173,17 @@ export function createResolver(client, { permissions = DEFAULT_PERMISSIONS } = {
     });
   }
 
-  async function fromChargeId(chargeId) {
-    if (chargeApps.has(chargeId)) return chargeApps.get(chargeId);
-    const charge = await lookup("charge", chargeId);
-    const app = charge === null ? null : await fromCharge(charge);
-    chargeApps.set(chargeId, app);
-    return app;
-  }
-
   async function fromChargeRelated(entity) {
     const chargeId = idOf(entity.charge);
     if (chargeId !== null) {
-      const viaCharge = typeof entity.charge === "object" ? await fromCharge(entity.charge) : await fromChargeId(chargeId);
+      const charge = await load("charge", entity.charge);
+      const viaCharge = charge === null ? null : await fromCharge(charge);
       if (viaCharge !== null) return viaCharge;
     }
     return fromRefs({ paymentIntent: entity.payment_intent, customer: entity.customer });
   }
 
-  async function appOfTransaction(txn) {
+  async function transactionApp(txn) {
     if (!ATTRIBUTED_CATEGORIES.has(txn?.reporting_category) || !txn.source) return null;
     const kind = kindOfSource(txn.source);
     if (kind === null) return null;
@@ -192,19 +192,44 @@ export function createResolver(client, { permissions = DEFAULT_PERMISSIONS } = {
     return kind === "charge" ? fromCharge(source) : fromChargeRelated(source);
   }
 
-  async function appOfInvoice(invoice) {
+  async function invoiceApp(invoice) {
     const direct = appFromInvoice(invoice);
     if (direct !== null) return direct;
     return fromRefs({ customer: invoice.customer });
   }
 
-  async function appOfSubscription(subscription) {
+  async function subscriptionApp(subscription) {
     const direct = appIdOf(subscription.metadata);
     if (direct !== null) return direct;
     return fromRefs({ customer: subscription.customer });
   }
 
-  return { appOfTransaction, appOfInvoice, appOfSubscription, warnings: () => [...warnings].sort() };
+  function scoped(resolve) {
+    return async (item) => {
+      current = new Set();
+      try {
+        return await resolve(item);
+      } finally {
+        current = null;
+      }
+    };
+  }
+
+  function warnings() {
+    return [...affected.entries()]
+      .map(([label, count]) => {
+        const [kind, failure] = label.split("|");
+        return `${kind} lookup failed (${failure}), app attribution fell back for ${count} item${count === 1 ? "" : "s"}`;
+      })
+      .sort();
+  }
+
+  return {
+    appOfTransaction: scoped(transactionApp),
+    appOfInvoice: scoped(invoiceApp),
+    appOfSubscription: scoped(subscriptionApp),
+    warnings,
+  };
 }
 
 export function publicTransaction(txn, app, project) {

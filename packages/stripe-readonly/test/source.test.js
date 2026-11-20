@@ -74,7 +74,7 @@ test("health reports other failures and an expired key", async () => {
   const route = makeRoute(data);
   const broken = makeContext((call) => (call.path === "/v1/payouts" ? stripeFail(500, "kaput") : route(call)));
   const health = await collectSourceHealth(broken, NOW);
-  assert.ok(health.problems.some((problem) => problem.startsWith("vbss: payouts query failed: HTTP 500")));
+  assert.ok(health.problems.some((problem) => problem === "vbss: payouts query failed (stripe error 500)"));
   assert.equal(health.ok, false);
 
   const expired = makeContext(() => stripeFail(401, "Expired API Key provided: rk_test_abc", { code: "api_key_expired" }));
@@ -191,11 +191,13 @@ test("subscription metrics: new, canceled, failed payments, active and mrr", asy
   assert.equal(find(snapshot, "mrr", "proj-img", "BRL").points[0].value, 10);
   assert.equal(find(snapshot, "mrr", "proj-img", "BRL").unit, "BRL");
   assert.equal(find(snapshot, "subscriptions_active", "proj-sage", "BRL").points[0].value, 2);
-  assert.equal(find(snapshot, "mrr", "proj-sage", "BRL").points[0].value, 20);
-  assert.equal(find(snapshot, "subscriptions_active", "proj-rt", "USD").points[0].value, 1);
-  assert.equal(find(snapshot, "mrr", "proj-rt", "USD").points[0].value, 6.5);
-  assert.ok(snapshot.notes.some((note) => note.includes("1 subscription items without a flat recurring unit amount")));
-  assert.equal(snapshot.series.filter((series) => series.metric === "mrr" && series.dimensions.currency === "USD").length, 1);
+  assert.deepEqual(find(snapshot, "mrr", "proj-sage", "BRL").points, [{ from: "2026-11-18", to: "2026-11-18", value: null, completeness: "unknown" }]);
+  assert.ok(snapshot.notes.some((note) => note === "vbss: mrr unknown for 1 active subscription with tiered, metered or no flat unit amount prices (project proj-sage, currency BRL)"));
+  assert.equal(find(snapshot, "subscriptions_active", "proj-rt", "USD").points[0].value, 0);
+  assert.equal(find(snapshot, "subscriptions_trialing", "proj-rt", "USD").points[0].value, 1);
+  assert.deepEqual(find(snapshot, "subscriptions_trialing", "proj-rt", "USD").points, [{ from: "2026-11-18", to: "2026-11-18", value: 1, completeness: "partial" }]);
+  assert.equal(find(snapshot, "subscriptions_trialing", "proj-img", "BRL").points[0].value, 0);
+  assert.deepEqual(find(snapshot, "mrr", "proj-rt", "USD").points, [{ from: "2026-11-18", to: "2026-11-18", value: 0, completeness: "partial" }]);
 });
 
 test("point in time metrics are omitted when today is outside the window", async () => {
@@ -295,4 +297,103 @@ test("snapshot validates the range", async () => {
   const ctx = makeContext(makeRoute(baseData()));
   await assert.rejects(collectSourceSnapshot(ctx, { from: "2026-11-18", to: "2026-11-01" }, NOW), /before from/);
   assert.equal(json({}).status, 200);
+});
+
+test("health probes the account and refunds endpoints and fails when either is unreadable", async () => {
+  const data = baseData();
+  const route = makeRoute(data);
+  const ctx = makeContext(route);
+  const ok = await collectSourceHealth(ctx, NOW);
+  const paths = ctx.calls.map((call) => call.path);
+  assert.ok(paths.includes("/v1/account"));
+  assert.ok(paths.includes("/v1/refunds"));
+  assert.equal(ok.details["account.vbss.account.readable"], true);
+  assert.equal(ok.details["account.vbss.refunds.readable"], true);
+
+  const denied = new Set(["/v1/account", "/v1/refunds"]);
+  const blocked = makeContext((call) => (denied.has(call.path) ? stripeFail(403, "denied") : route(call)));
+  const health = await collectSourceHealth(blocked, NOW);
+  assert.equal(health.ok, false);
+  assert.ok(health.problems.includes('vbss: account not readable, missing Read permission "Account"'));
+  assert.ok(health.problems.includes('vbss: refunds not readable, missing Read permission "Charges and Refunds"'));
+  assert.equal(health.details["account.vbss.account.readable"], false);
+});
+
+test("health credential state is always one of valid, expiring, expired or unknown", async () => {
+  const data = baseData();
+  const route = makeRoute(data);
+  const states = new Set();
+  const scenarios = [
+    route,
+    () => stripeFail(401, "Expired", { code: "api_key_expired" }),
+    () => stripeFail(401, "Invalid API Key"),
+    () => stripeFail(500, "kaput"),
+    () => { throw new Error("socket"); },
+    (call) => (call.path === "/v1/balance" ? stripeFail(403, "denied") : route(call)),
+  ];
+  for (const scenario of scenarios) {
+    const health = await collectSourceHealth(makeContext(scenario), NOW);
+    assertHealthShape(health);
+    states.add(health.credential.state);
+  }
+  assert.deepEqual([...states].sort(), ["expired", "unknown", "valid"]);
+  const unreachable = await collectSourceHealth(makeContext(() => stripeFail(500, "kaput")), NOW);
+  assert.equal(unreachable.credential.state, "unknown");
+  assert.equal(unreachable.ok, false);
+  assert.ok(unreachable.problems.length > 0);
+});
+
+test("a vanished customer never leaks its id or Stripe's message into snapshot notes", async () => {
+  const data = baseData();
+  const route = makeRoute(data);
+  const ctx = makeContext((call) => {
+    if (call.path.startsWith("/v1/customers/") && call.path !== "/v1/customers/cus_4") {
+      return stripeFail(404, "No such customer: 'cus_gone'", { code: "resource_missing" });
+    }
+    if (call.path === "/v1/payouts") return stripeFail(500, "oops cus_gone for acct_1Private");
+    return route(call);
+  });
+  const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
+  const text = JSON.stringify(snapshot);
+  assert.equal(text.includes("cus_gone"), false);
+  assert.equal(text.includes("No such customer"), false);
+  assert.equal(/\b(cus|pi|ch|in|sub|re|dp|txn)_[A-Za-z0-9]+/.test(text), false);
+  assert.ok(snapshot.notes.some((note) => /^vbss: customer lookup failed \(not found\), app attribution fell back for \d+ items?$/.test(note)));
+});
+
+test("a failed query note carries only the error class", async () => {
+  const data = baseData();
+  const route = makeRoute(data);
+  for (const [status, expected] of [[404, "not found"], [429, "rate limited"], [418, "stripe error 418"]]) {
+    const ctx = makeContext((call) => (call.path === "/v1/invoices"
+      ? stripeFail(status, "bad thing on cus_gone", { headers: { "retry-after": "0" } })
+      : route(call)));
+    const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
+    assert.ok(snapshot.notes.includes(`vbss: invoices query failed (${expected})`), expected);
+  }
+  const network = makeContext((call) => {
+    if (call.path === "/v1/invoices") throw new Error("socket cus_gone");
+    return route(call);
+  });
+  const snapshot = await collectSourceSnapshot(network, RANGE, NOW);
+  assert.ok(snapshot.notes.includes("vbss: invoices query failed (network error)"));
+});
+
+test("period uses the real UTC instants of local midnight in the configured time zone", async () => {
+  const data = baseData();
+  const config = makeConfig({ timeZone: "America/Sao_Paulo" });
+  const snapshot = await collectSourceSnapshot(makeContext(makeRoute(data), { config }), RANGE, NOW);
+  assert.deepEqual(snapshot.period, { from: "2026-08-01T03:00:00.000Z", to: "2026-11-19T02:59:59.000Z" });
+  const utc = await collectSourceSnapshot(makeContext(makeRoute(data)), RANGE, NOW);
+  assert.deepEqual(utc.period, { from: "2026-08-01T00:00:00.000Z", to: "2026-11-18T23:59:59.000Z" });
+});
+
+test("mrr excludes trialing subscriptions and is known when every active price is flat", async () => {
+  const data = baseData();
+  data.subscriptions = data.subscriptions.filter((item) => item.id !== "sub_6");
+  const snapshot = await collectSourceSnapshot(makeContext(makeRoute(data)), RANGE, NOW);
+  assert.equal(find(snapshot, "mrr", "proj-sage", "BRL").points[0].value, 20);
+  assert.equal(find(snapshot, "mrr", "proj-rt", "USD").points[0].value, 0);
+  assert.equal(find(snapshot, "subscriptions_trialing", "proj-rt", "USD").points[0].value, 1);
+  assert.equal(snapshot.notes.some((note) => note.includes("mrr unknown")), false);
 });

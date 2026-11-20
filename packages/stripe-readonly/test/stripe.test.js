@@ -141,7 +141,7 @@ test("refunds without a readable charge fall back to the payment intent", async 
   const resolver = createResolver(client);
   const refund = txn("txn_r", "2026-11-09T10:00:00Z", "refund", -100, 0, "brl", { id: "re_9", object: "refund", charge: "ch_1", payment_intent: "pi_1" });
   assert.equal(await resolver.appOfTransaction(refund), "indigo");
-  assert.ok(resolver.warnings().some((warning) => /charge lookup failed.*missing Read permission "Charges and Refunds"/.test(warning)));
+  assert.ok(resolver.warnings().some((warning) => warning === "charge lookup failed (permission denied (Charges and Refunds)), app attribution fell back for 1 item"));
   const orphan = txn("txn_o", "2026-11-09T10:00:00Z", "refund", -100, 0, "brl", { id: "re_10", object: "refund", charge: null, payment_intent: null });
   assert.equal(await resolver.appOfTransaction(orphan), null);
 });
@@ -175,12 +175,12 @@ test("lookup failures degrade to unattributed with warnings, auth errors propaga
   const resolver = createResolver(failing.client);
   const charge = txn("a", "2026-11-09T10:00:00Z", "charge", 1, 0, "brl", chargeObject("ch_x", { payment_intent: "pi_1" }));
   assert.equal(await resolver.appOfTransaction(charge), null);
-  assert.ok(resolver.warnings().some((warning) => warning.includes("paymentIntent lookup failed") && !warning.includes("rk_test_leak")));
+  assert.ok(resolver.warnings().some((warning) => warning === "paymentIntent lookup failed (stripe error 500), app attribution fell back for 1 item"));
   const denied = makeContext((call) => (call.path.startsWith("/v1/customers/") ? stripeFail(403, "denied") : route(call)));
   const denyResolver = createResolver(denied.client);
   const viaCustomer = txn("b", "2026-11-09T10:00:00Z", "charge", 1, 0, "brl", chargeObject("ch_y", { customer: "cus_3" }));
   assert.equal(await denyResolver.appOfTransaction(viaCustomer), null);
-  assert.deepEqual(denyResolver.warnings(), ['customer lookup failed, app attribution may fall back: missing Read permission "Customers"']);
+  assert.deepEqual(denyResolver.warnings(), ["customer lookup failed (permission denied (Customers)), app attribution fell back for 1 item"]);
   const rejected = makeContext(() => stripeFail(401, "Invalid API Key provided"));
   const rejectResolver = createResolver(rejected.client);
   await assert.rejects(rejectResolver.appOfTransaction(charge), /HTTP 401/);

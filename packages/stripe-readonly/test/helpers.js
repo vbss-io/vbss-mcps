@@ -176,6 +176,7 @@ export function makeRoute(data, { pageSize = 100, fail = {} } = {}) {
     }
     if (path === "/v1/charges") return list([chargeObject("ch_probe")]);
     if (path.startsWith("/v1/charges/")) return lookup(data.charges, "/v1/charges/");
+    if (path === "/v1/refunds") return list([]);
     if (path === "/v1/disputes") return list([]);
     if (path === "/v1/payment_intents") return list([]);
     if (path.startsWith("/v1/payment_intents/")) return lookup(data.paymentIntents, "/v1/payment_intents/");
@@ -254,7 +255,7 @@ export function assertHealthShape(health) {
   assert.equal(health.contractVersion, 1);
   assert.equal(typeof health.ok, "boolean");
   assertIso(health.checkedAt);
-  assert.ok(["valid", "expiring", "expired", "missing"].includes(health.credential.state));
+  assert.ok(["valid", "expiring", "expired", "unknown"].includes(health.credential.state));
   assert.ok(health.credential.expiresAt === null || typeof health.credential.expiresAt === "string");
   assert.ok(health.latestDataAt === null || typeof health.latestDataAt === "string");
   for (const value of Object.values(health.details)) {

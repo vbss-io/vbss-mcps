@@ -12,7 +12,7 @@ import {
   publicTransaction,
 } from "./stripe.js";
 import { toMajor } from "./money.js";
-import { errorResult, messageOf, parseRange, textResult, truncatedResult, UNATTRIBUTED } from "./util.js";
+import { errorClass, errorResult, parseRange, redact, textResult, truncatedResult, UNATTRIBUTED } from "./util.js";
 
 function selectAccounts(config, name) {
   if (name === undefined) return config.accounts;
@@ -27,7 +27,8 @@ const accountArg = z.string().optional().describe("Account key from STRIPE_ACCOU
 
 export function registerTools(server, { config, clients, now = () => new Date() }) {
   const secrets = config.accounts.map((account) => account.apiKey);
-  const failure = (error) => errorResult(messageOf(error, secrets));
+  const failure = (error) => errorResult(redact(errorClass(error), secrets));
+  const clean = (error) => redact(errorClass(error), secrets);
 
   async function perAccount(accountName, handler) {
     const results = [];
@@ -35,7 +36,7 @@ export function registerTools(server, { config, clients, now = () => new Date() 
       try {
         results.push({ account: account.key, label: account.label, ...(await handler(account, clients[account.key])) });
       } catch (error) {
-        results.push({ account: account.key, label: account.label, error: messageOf(error, secrets) });
+        results.push({ account: account.key, label: account.label, error: clean(error) });
       }
     }
     return results;
@@ -52,7 +53,7 @@ export function registerTools(server, { config, clients, now = () => new Date() 
         try {
           Object.assign(entry, await fetchAccountInfo(clients[account.key]));
         } catch (error) {
-          entry.error = messageOf(error, secrets);
+          entry.error = clean(error);
         }
         accounts.push(entry);
       }
@@ -98,7 +99,7 @@ export function registerTools(server, { config, clients, now = () => new Date() 
             payouts: data.payouts
               .map((row) => ({ period: row.bucket, currency: row.currency, payouts: toMajor(row.payouts, row.currency) }))
               .sort(compareRows),
-            notes,
+            notes: notes.map((note) => redact(note, secrets)),
           };
         });
         return truncatedResult({ from: range.from, to: range.to, groupBy, timeZone: config.timeZone, accounts });
@@ -130,7 +131,7 @@ export function registerTools(server, { config, clients, now = () => new Date() 
             const app = await resolver.appOfTransaction(txn);
             transactions.push(publicTransaction(txn, app ?? UNATTRIBUTED, projectFor(config, entry, app)));
           }
-          return { count: transactions.length, moreAvailable: result.truncated, transactions, notes: resolver.warnings() };
+          return { count: transactions.length, moreAvailable: result.truncated, transactions, notes: resolver.warnings().map((note) => redact(note, secrets)) };
         });
         return truncatedResult({ accounts });
       } catch (error) {
@@ -174,7 +175,7 @@ export function registerTools(server, { config, clients, now = () => new Date() 
           try {
             accounts.push(summarizeSubscriptions(config, entry, await collectSubscriptions(clients[entry.key], config)));
           } catch (error) {
-            accounts.push({ account: entry.key, label: entry.label, error: messageOf(error, secrets) });
+            accounts.push({ account: entry.key, label: entry.label, error: clean(error) });
           }
         }
         return truncatedResult({ accounts });

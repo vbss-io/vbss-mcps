@@ -52,7 +52,7 @@ test("list_accounts keeps going when the account lookup fails", async () => {
   const { server } = setup(baseData(), { route: () => stripeFail(403, `no access ${API_KEY}`) });
   const [account] = parseText(await server.call("list_accounts")).accounts;
   assert.equal(account.country, null);
-  assert.match(account.error, /HTTP 403/);
+  assert.equal(account.error, "permission denied");
   assert.ok(!account.error.includes(API_KEY));
 });
 
@@ -72,7 +72,7 @@ test("account argument selects one account, unknown accounts are refused, failur
   const both = parseText(await server.call("get_balance")).accounts;
   assert.equal(both.length, 2);
   assert.equal(both[0].account, "vbss");
-  assert.match(both[1].error, /HTTP 500/);
+  assert.equal(both[1].error, "stripe error 500");
   const one = parseText(await server.call("get_balance", { account: "VBSS" }));
   assert.equal(one.accounts.length, 1);
   const refused = await server.call("get_balance", { account: "nope" });
@@ -117,7 +117,7 @@ test("revenue_summary supports day grouping, truncation notes and invalid ranges
 test("revenue_summary reports a failing account as an error entry", async () => {
   const { server } = setup(baseData(), { route: () => stripeFail(403, "denied") });
   const [account] = parseText(await server.call("revenue_summary", { from: "2026-11-01", to: "2026-11-18", groupBy: "month" })).accounts;
-  assert.match(account.error, /HTTP 403/);
+  assert.equal(account.error, "permission denied");
 });
 
 test("list_balance_transactions returns sanitized rows with app and project, honoring type and limit", async () => {
@@ -167,11 +167,14 @@ test("subscriptions_summary counts by status, app and interval and computes mrr 
   assert.equal(month.subscriptions, 4);
   assert.deepEqual(summary.byInterval.find((item) => item.interval === "week"), { interval: "week", intervalCount: 2, subscriptions: 1 });
   assert.deepEqual(summary.mrr.find((item) => item.currency === "BRL" && item.app === "indigo"), {
-    currency: "BRL", app: "indigo", project: "proj-img", subscriptions: 1, mrr: 10,
+    currency: "BRL", app: "indigo", project: "proj-img", subscriptions: 1, mrr: 10, unknownSubscriptions: 0,
   });
-  assert.equal(summary.mrr.find((item) => item.currency === "USD").mrr, 6.5);
-  assert.deepEqual(summary.mrrByCurrency, [{ currency: "BRL", mrr: 30 }, { currency: "USD", mrr: 6.5 }]);
-  assert.ok(summary.notes.some((note) => note.includes("left out of mrr")));
+  assert.deepEqual(summary.mrr.find((item) => item.app === "sage"), {
+    currency: "BRL", app: "sage", project: "proj-sage", subscriptions: 2, mrr: null, unknownSubscriptions: 1,
+  });
+  assert.equal(summary.mrr.some((item) => item.currency === "USD"), false);
+  assert.deepEqual(summary.mrrByCurrency, [{ currency: "BRL", mrr: null }]);
+  assert.ok(summary.notes.includes("mrr unknown for 1 active subscription with tiered, metered or no flat unit amount prices"));
   assert.equal(JSON.stringify(summary).includes("cus_"), false);
 });
 
@@ -188,7 +191,7 @@ test("subscriptions_summary handles truncation, missing apps and failures", asyn
 
   const failing = setup(baseData(), { route: () => stripeFail(403, "denied") });
   const [broken] = parseText(await failing.server.call("subscriptions_summary")).accounts;
-  assert.match(broken.error, /HTTP 403/);
+  assert.equal(broken.error, "permission denied");
   const unknown = await failing.server.call("subscriptions_summary", { account: "zzz" });
   assert.equal(unknown.isError, true);
 });
@@ -225,4 +228,42 @@ test("createServer builds one client per account and refuses secret keys", async
     () => createServer({ env: { STRIPE_ACCOUNTS: "vbss", STRIPE_VBSS_API_KEY: "sk_live_abcdef123456" }, fetchImpl }),
     /secret key/
   );
+});
+
+test("subscriptions_summary reports a known mrr when every active price is flat", async () => {
+  const data = baseData();
+  data.subscriptions = data.subscriptions.filter((item) => item.id !== "sub_6");
+  const { server } = setup(data);
+  const [summary] = parseText(await server.call("subscriptions_summary")).accounts;
+  assert.deepEqual(summary.mrrByCurrency, [{ currency: "BRL", mrr: 30 }]);
+  assert.equal(summary.notes.some((note) => note.includes("mrr unknown")), false);
+});
+
+test("tool outputs and errors never carry Stripe free text or customer ids", async () => {
+  const data = baseData();
+  const route = makeRoute(data);
+  const { server } = setup(data, {
+    route: (call) => (call.path === "/v1/customers/cus_3" || call.path === "/v1/customers/cus_s2"
+      ? stripeFail(404, "No such customer: 'cus_gone'", { code: "resource_missing" })
+      : route(call)),
+  });
+  const outputs = [
+    await server.call("revenue_summary", { from: "2026-11-01", to: "2026-11-18", groupBy: "month" }),
+    await server.call("list_balance_transactions", { from: "2026-11-01", to: "2026-11-18", limit: 25 }),
+    await server.call("subscriptions_summary"),
+  ];
+  for (const output of outputs) {
+    const text = output.content[0].text;
+    assert.equal(text.includes("cus_gone"), false);
+    assert.equal(text.includes("No such customer"), false);
+    assert.equal(/\bcus_/.test(text), false);
+  }
+  const [account] = parseText(outputs[0]).accounts;
+  assert.ok(account.notes.includes("customer lookup failed (not found), app attribution fell back for 1 item"));
+  const failing = setup(data, { route: () => stripeFail(500, "Something with cus_gone and rk_test_abc12345") });
+  const refused = await failing.server.call("revenue_summary", { from: "2026-11-01", to: "2026-11-18", groupBy: "month" });
+  const [entry] = parseText(refused).accounts;
+  assert.equal(entry.error, "stripe error 500");
+  const none = await failing.server.call("list_accounts");
+  assert.equal(parseText(none).accounts[0].error, "stripe error 500");
 });
