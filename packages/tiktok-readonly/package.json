@@ -1,0 +1,62 @@
+{
+  "name": "@vbss-ai/mcp-tiktok-readonly",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Read-only TikTok MCP server for own-account totals, per-video performance and a source contract v1 snapshot",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "tiktok",
+    "analytics",
+    "readonly"
+  ],
+  "license": "MIT",
+  "funding": [
+    {
+      "type": "github",
+      "url": "https://github.com/sponsors/vbss-io"
+    },
+    {
+      "type": "individual",
+      "url": "https://buymeacoffee.com/vbss.io"
+    }
+  ],
+  "author": "Vitor Bastos <vitor@vbss.io> (https://vbss.io/)",
+  "homepage": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/tiktok-readonly#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vbss-io/vbss-mcps.git",
+    "directory": "packages/tiktok-readonly"
+  },
+  "bugs": {
+    "url": "https://github.com/vbss-io/vbss-mcps/issues"
+  },
+  "main": "src/index.js",
+  "bin": {
+    "vbss-mcp-tiktok-readonly": "src/index.js",
+    "vbss-mcp-tiktok-auth": "src/auth.js"
+  },
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test \"test/*.test.js\"",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-exclude=\"test/**\" --test-coverage-lines=90 --test-coverage-branches=80 --test-coverage-functions=90 \"test/*.test.js\""
+  },
+  "mcp": {
+    "label": "TikTok Read-Only",
+    "toolPattern": "mcp__tiktok-readonly__*"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.31.0",
+    "zod": "^3.25.0"
+  }
+}
