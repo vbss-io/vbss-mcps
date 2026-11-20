@@ -97,7 +97,7 @@ export function createClient({ fetchImpl = globalThis.fetch, baseUrl = BASE_URL,
   }
 
   function get(path, options = {}) {
-    return withRetry(() => send("GET", path, options), { sleep });
+    return withRetry(() => send("GET", path, options), { sleep, retries: options.retries ?? 2 });
   }
 
   return { get, request: send, register, scrub };

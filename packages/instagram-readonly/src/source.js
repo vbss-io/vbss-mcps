@@ -9,7 +9,7 @@ import {
   MAX_MEDIA_PAGE,
   SNAPSHOT_MEDIA_METRICS,
 } from "./instagram.js";
-import { entryOf, mergeInsightsCache, recordTotals } from "./state.js";
+import { entryOf, mergeInsightsCache, mergeMediaCache, recordTotals } from "./state.js";
 import { TokenExpiredError } from "./token.js";
 import {
   addDays,
@@ -29,7 +29,10 @@ export const MAX_SNAPSHOT_MEDIA = 300;
 export const RECENT_POST_DAYS = 7;
 export const INSIGHTS_LAG_DAYS = 2;
 
-const CREDENTIAL_RANK = { valid: 0, expiring: 1, expired: 2 };
+export const FINAL_POST_AGE_MS = 7 * 86400000;
+export const MEDIA_CACHE_REFRESH_MS = 7 * 86400000;
+
+const CREDENTIAL_RANK = { valid: 0, unknown: 1, expiring: 2, expired: 3 };
 
 const DAILY_METRICS = [
   { apiMetric: "reach", metric: "reach", unit: "accounts" },
@@ -66,7 +69,7 @@ async function checkAccount(ctx, account, now, today) {
   const facts = {};
   const problems = [];
   const secrets = secretsOf(ctx.config);
-  let credential = { state: "valid", expiresAt: null };
+  let credential = { state: "unknown", expiresAt: null };
   let latest = null;
   let profile = null;
   try {
@@ -127,8 +130,15 @@ export async function collectSourceHealth(ctx, now = new Date()) {
     if (!result.ok) allOk = false;
     if (result.latest !== null && (latestDataAt === null || result.latest > latestDataAt)) latestDataAt = result.latest;
   }
-  const state = await ctx.store.read();
-  const days = ctx.config.accounts.flatMap((account) => Object.keys(state.accounts[account.key]?.history ?? {})).sort();
+  let days = [];
+  try {
+    const state = await ctx.store.read();
+    days = ctx.config.accounts.flatMap((account) => Object.keys(state.accounts[account.key]?.history ?? {})).sort();
+  } catch (error) {
+    const message = messageOf(error, secretsOf(ctx.config));
+    if (!problems.some((problem) => problem.includes(message))) problems.push(`state: ${message}`);
+    allOk = false;
+  }
   details.historyDays = days.length;
   return {
     contractVersion: CONTRACT_VERSION,
@@ -203,7 +213,11 @@ async function collectDaily(ctx, account, token, userId, range, today, notes, la
   return results;
 }
 
-async function collectMedia(ctx, token, userId, range, notes, label) {
+function splitKey(item) {
+  return `${item.mediaType}/${item.mediaProductType}/${SNAPSHOT_MEDIA_METRICS.join(",")}`;
+}
+
+async function collectMedia(ctx, account, token, userId, range, notes, label, nowMs) {
   const timeZone = ctx.config.timezone;
   const secrets = secretsOf(ctx.config);
   const posts = [];
@@ -220,7 +234,7 @@ async function collectMedia(ctx, token, userId, range, notes, label) {
     });
     for (const item of page.items) {
       const day = dayInZone(Date.parse(item.timestamp), timeZone);
-      if (day >= range.from && day <= range.to) posts.push({ id: item.id, timestamp: item.timestamp, day, insights: null });
+      if (day >= range.from && day <= range.to) posts.push({ id: item.id, timestamp: item.timestamp, day, insights: null, kind: splitKey(item) });
     }
     after = page.nextAfter;
     if (after === null || page.items.length === 0) break;
@@ -229,16 +243,38 @@ async function collectMedia(ctx, token, userId, range, notes, label) {
       break;
     }
   }
+  const cached = (await ctx.store.read()).accounts[account.key]?.mediaCache ?? {};
+  const fresh = {};
+  const splitTypes = (ctx.splitTypes ??= new Set());
   let withoutInsights = 0;
   for (const post of posts) {
+    const finalized = nowMs - Date.parse(post.timestamp) > FINAL_POST_AGE_MS;
+    const hit = cached[post.id];
+    if (finalized && hit && nowMs - Date.parse(hit.fetchedAt) < MEDIA_CACHE_REFRESH_MS) {
+      post.insights = hit.values;
+      continue;
+    }
     try {
-      const result = await fetchMediaInsights(ctx.client, { token, mediaId: post.id, metrics: SNAPSHOT_MEDIA_METRICS });
+      const result = await fetchMediaInsights(ctx.client, {
+        token,
+        mediaId: post.id,
+        metrics: SNAPSHOT_MEDIA_METRICS,
+        split: splitTypes.has(post.kind),
+      });
+      if (result.split) splitTypes.add(post.kind);
       post.insights = result.values;
+      if (finalized) fresh[post.id] = { fetchedAt: new Date(nowMs).toISOString(), publishedAt: post.timestamp, values: result.values };
     } catch (error) {
       if (isExpiredCredential(error)) throw error;
       withoutInsights += 1;
       notes.push(`${label}: insights of one post failed: ${messageOf(error, secrets)}`);
     }
+  }
+  if (Object.keys(fresh).length > 0) {
+    await ctx.store.transaction(async (state, markDirty) => {
+      mergeMediaCache(entryOf(state, account.key), fresh);
+      markDirty();
+    });
   }
   if (withoutInsights > 0) notes.push(`${label}: ${withoutInsights} posts without insights are left out of the post_* sums`);
   if (truncated) notes.push(`${label}: media list truncated at ${posts.length} posts, older months are partial or unknown`);
@@ -302,7 +338,7 @@ export async function collectSourceSnapshot(ctx, { from, to }, now = new Date())
         });
         if (days.length > 0) daily = await collectDaily(ctx, account, token, profile.userId, { from: range.from, to: dayEnd }, today, notes, label);
         try {
-          media = await collectMedia(ctx, token, profile.userId, range, notes, label);
+          media = await collectMedia(ctx, account, token, profile.userId, range, notes, label, now.getTime());
         } catch (error) {
           if (isExpiredCredential(error)) throw error;
           notes.push(`${label}: media query failed: ${messageOf(error, secrets)}`);
@@ -311,7 +347,13 @@ export async function collectSourceSnapshot(ctx, { from, to }, now = new Date())
     } catch (error) {
       notes.push(`${label}: ${messageOf(error, secrets)}`);
     }
-    const history = (await ctx.store.read()).accounts[account.key]?.history ?? {};
+    let history = {};
+    try {
+      history = (await ctx.store.read()).accounts[account.key]?.history ?? {};
+    } catch (error) {
+      const message = messageOf(error, secrets);
+      if (!notes.some((note) => note.includes(message))) notes.push(`${label}: ${message}`);
+    }
     const make = (metric, unit, points) => ({ metric, unit, dimensions, points });
     if (days.length > 0) {
       series.push(make("followers", "followers", historyPoints(days, history, "followers", today)));

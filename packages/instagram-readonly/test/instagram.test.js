@@ -257,7 +257,7 @@ test("fetchMediaPage handles an empty or odd payload", async () => {
 test("fetchMediaInsights asks for every metric at once", async () => {
   const { client, calls } = make((call) => json(mediaInsightsBody(call.query.metric.split(","), (metric) => metric.length)));
   const result = await fetchMediaInsights(client, { token: SEED, mediaId: "m1", metrics: ["reach", "views"] });
-  assert.deepEqual(result, { values: { reach: 5, views: 5 }, unsupported: [] });
+  assert.deepEqual(result, { values: { reach: 5, views: 5 }, unsupported: [], split: false });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].path, "/v27.0/m1/insights");
   assert.equal(calls[0].query.metric, "reach,views");
@@ -273,7 +273,12 @@ test("an unsupported media metric degrades to null without failing the call", as
   const result = await fetchMediaInsights(client, { token: SEED, mediaId: "m9", metrics: ["reach", "views", "saved"] });
   assert.deepEqual(result.values, { reach: 9, views: null, saved: 9 });
   assert.deepEqual(result.unsupported, ["views"]);
+  assert.equal(result.split, true);
   assert.equal(calls.length, 4);
+  const skipped = await fetchMediaInsights(client, { token: SEED, mediaId: "m9", metrics: ["reach", "views", "saved"], split: true });
+  assert.equal(skipped.split, true);
+  assert.equal(calls.length, 7);
+  assert.ok(calls.slice(4).every((call) => !call.query.metric.includes(",")));
 });
 
 test("a metric missing from a successful response is reported as unsupported", async () => {

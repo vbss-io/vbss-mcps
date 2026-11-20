@@ -14,6 +14,8 @@ import {
 import { addDays } from "../src/util.js";
 import { makeFs, STATE_FILE } from "./helpers.js";
 
+const tmpPattern = /\.\d+\.[0-9a-f]{8}\.tmp$/;
+
 test("a missing state file reads as an empty state", async () => {
   const store = createStateStore({ file: STATE_FILE, fs: makeFs() });
   assert.deepEqual(await store.read(), { version: 1, accounts: {} });
@@ -76,20 +78,24 @@ test("a dirty transaction writes a tmp file then renames it over the state file"
     entryOf(state, "ridgeline").token = "tok";
     markDirty();
   });
-  const kinds = fs.ops.map((op) => op[0]);
-  assert.deepEqual(kinds, ["readFile", "mkdir", "writeFile", "rename"]);
-  assert.equal(fs.ops[1][1], path.dirname(STATE_FILE));
-  assert.equal(fs.ops[2][1], `${STATE_FILE}.tmp`);
-  assert.deepEqual(fs.ops[3].slice(1), [`${STATE_FILE}.tmp`, STATE_FILE]);
-  assert.ok(!fs.files.has(`${STATE_FILE}.tmp`));
+  assert.deepEqual(fs.ops.map((op) => op[0]), ["mkdir", "open", "readFile", "writeFile", "readFile", "rename", "readFile", "rm"]);
+  assert.equal(fs.ops[0][1], path.dirname(STATE_FILE));
+  assert.deepEqual(fs.ops[1].slice(1), [`${STATE_FILE}.lock`, "wx"]);
+  assert.ok(fs.ops[3][1].startsWith(`${STATE_FILE}.`));
+  assert.match(fs.ops[3][1], tmpPattern);
+  assert.equal(fs.ops[4][1], `${STATE_FILE}.lock`);
+  assert.deepEqual(fs.ops[5].slice(1), [fs.ops[3][1], STATE_FILE]);
+  assert.equal(fs.ops[7][1], `${STATE_FILE}.lock`);
+  assert.ok(![...fs.files.keys()].some((name) => name.endsWith(".tmp") || name.endsWith(".lock")));
   assert.equal(JSON.parse(fs.files.get(STATE_FILE)).accounts.ridgeline.token, "tok");
 });
 
-test("a clean transaction does not touch the disk", async () => {
+test("a clean transaction never writes the state file but still takes and drops the lock", async () => {
   const fs = makeFs();
   const store = createStateStore({ file: STATE_FILE, fs });
   assert.equal(await store.transaction(async () => 42), 42);
-  assert.deepEqual(fs.ops.map((op) => op[0]), ["readFile"]);
+  assert.deepEqual(fs.ops.map((op) => op[0]), ["mkdir", "open", "readFile", "readFile", "rm"]);
+  assert.equal(fs.files.size, 0);
 });
 
 test("a failed write removes the tmp file and keeps the previous state", async () => {
@@ -104,23 +110,23 @@ test("a failed write removes the tmp file and keeps the previous state", async (
     /could not be written: EPERM/
   );
   assert.equal(JSON.parse(fs.files.get(STATE_FILE)).accounts.a.token, "old");
-  assert.ok(!fs.files.has(`${STATE_FILE}.tmp`));
+  assert.deepEqual([...fs.files.keys()], [STATE_FILE]);
   fs.failures.clear();
   fs.failures.add("writeFile");
   await assert.rejects(store.transaction(async (state, dirty) => dirty()), /could not be written: ENOSPC/);
   fs.failures.clear();
   fs.failures.add("mkdirDenied");
-  await assert.rejects(store.transaction(async (state, dirty) => dirty()), /could not be written: EACCES/);
+  await assert.rejects(store.transaction(async (state, dirty) => dirty()), /could not be locked: EACCES/);
   fs.failures.clear();
   fs.writeFile = async () => {
     throw new Error("odd");
   };
   await assert.rejects(store.transaction(async (state, dirty) => dirty()), /could not be written: unknown error/);
+  assert.deepEqual([...fs.files.keys()], [STATE_FILE]);
 });
 
 test("an existing parent directory is not an error", async () => {
   const fs = makeFs();
-  fs.failures.add("mkdir");
   const store = createStateStore({ file: STATE_FILE, fs });
   await store.transaction(async (state, dirty) => dirty());
   assert.ok(fs.files.has(STATE_FILE));

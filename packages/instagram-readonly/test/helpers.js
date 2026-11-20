@@ -32,13 +32,16 @@ export function igFail(status, message, { code = 100, headers = {} } = {}) {
   return json({ error: { message, type: "OAuthException", code, fbtrace_id: "trace" } }, { status, headers });
 }
 
-export function makeFs(initial = {}) {
-  const files = new Map(Object.entries(initial));
+export function makeFs(initial = {}, { files = new Map(), clock = { now: NOW } } = {}) {
+  for (const [key, value] of Object.entries(initial)) files.set(key, value);
+  const mtimes = new Map();
   const ops = [];
   const failures = new Set();
+  const stamp = (target) => mtimes.set(target, clock.now.getTime());
   const notFound = (target) => Object.assign(new Error(`ENOENT ${target}`), { code: "ENOENT" });
   return {
     files,
+    mtimes,
     ops,
     failures,
     async readFile(target) {
@@ -50,21 +53,47 @@ export function makeFs(initial = {}) {
       ops.push(["writeFile", target]);
       if (failures.has("writeFile")) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
       files.set(target, data);
+      stamp(target);
     },
     async rename(from, to) {
       ops.push(["rename", from, to]);
       if (failures.has("rename")) throw Object.assign(new Error("denied"), { code: "EPERM" });
+      if (failures.has("renameOnce")) {
+        failures.delete("renameOnce");
+        throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      }
+      if (!files.has(from)) throw notFound(from);
       files.set(to, files.get(from));
       files.delete(from);
+      stamp(to);
     },
     async mkdir(target) {
       ops.push(["mkdir", target]);
       if (failures.has("mkdirDenied")) throw Object.assign(new Error("denied"), { code: "EACCES" });
-      if (failures.has("mkdir")) throw Object.assign(new Error("exists"), { code: "EEXIST" });
+      throw Object.assign(new Error("exists"), { code: "EEXIST" });
     },
     async rm(target) {
       ops.push(["rm", target]);
       files.delete(target);
+    },
+    async stat(target) {
+      ops.push(["stat", target]);
+      if (!files.has(target)) throw notFound(target);
+      return { mtimeMs: mtimes.get(target) ?? clock.now.getTime() };
+    },
+    async open(target, flags) {
+      ops.push(["open", target, flags]);
+      if (failures.has("openDenied")) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      if (files.has(target)) throw Object.assign(new Error("exists"), { code: "EEXIST" });
+      files.set(target, "");
+      stamp(target);
+      return {
+        async writeFile(data) {
+          if (failures.has("lockWrite")) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+          files.set(target, data);
+        },
+        async close() {},
+      };
     },
   };
 }
@@ -87,19 +116,26 @@ export function makeFetch(route) {
   return { fetchImpl, calls };
 }
 
-export function makeContext(route, { accounts = ACCOUNTS, files = {}, timezone = "UTC", now = NOW } = {}) {
+export function makeContext(route, { accounts = ACCOUNTS, files = {}, timezone = "UTC", now = NOW, sharedFiles, clock = { now }, store: storeOptions = {} } = {}) {
   const { fetchImpl, calls } = makeFetch(route);
-  const fs = makeFs(files);
+  const fs = makeFs(files, { files: sharedFiles ?? new Map(), clock });
   const delays = [];
   const sleep = async (ms) => {
     delays.push(ms);
   };
-  const clock = { now };
   const client = createClient({ fetchImpl, version: "v27.0", sleep });
-  const store = createStateStore({ file: STATE_FILE, fs });
+  const store = createStateStore({
+    file: STATE_FILE,
+    fs,
+    sleep: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    },
+    now: () => clock.now.getTime(),
+    ...storeOptions,
+  });
   const tokens = createTokenManager({ store, client, now: () => clock.now });
   const config = { accounts, stateFile: STATE_FILE, timezone, apiVersion: "v27.0" };
-  return { client, config, store, tokens, fs, calls, delays, clock };
+  return { client, config, store, tokens, fs, calls, delays, clock, splitTypes: new Set() };
 }
 
 export function sha(value) {
@@ -216,7 +252,7 @@ export function assertHealthShape(health) {
   assert.equal(health.contractVersion, 1);
   assert.equal(typeof health.ok, "boolean");
   assertIso(health.checkedAt);
-  assert.ok(["valid", "expiring", "expired", "missing"].includes(health.credential.state));
+  assert.ok(["valid", "expiring", "expired", "unknown"].includes(health.credential.state));
   assert.ok(health.credential.expiresAt === null || typeof health.credential.expiresAt === "string");
   assert.ok(health.coverage.from === null || typeof health.coverage.from === "string");
   assert.ok(health.coverage.to === null || typeof health.coverage.to === "string");

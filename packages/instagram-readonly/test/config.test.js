@@ -52,3 +52,11 @@ test("loadConfig fails fast naming the missing variable without echoing values",
     assert.ok(!error.message.includes("tok-aaaa"));
   }
 });
+
+test("INSTAGRAM_<KEY>_TOKEN_FORCE marks the seed as explicitly newer", () => {
+  const config = loadConfig({ ...base, INSTAGRAM_RIDGELINE_TOKEN_FORCE: "true", INSTAGRAM_INDIGO_TOKEN_FORCE: "no" });
+  assert.equal(config.accounts[0].forceSeed, true);
+  assert.equal(config.accounts[1].forceSeed, false);
+  assert.equal(loadConfig({ ...base, INSTAGRAM_RIDGELINE_TOKEN_FORCE: "1" }).accounts[0].forceSeed, true);
+  assert.equal(loadConfig(base).accounts[0].forceSeed, false);
+});

@@ -136,7 +136,10 @@ export function registerTools(server, { ctx, now = () => new Date() }) {
             };
             if (wanted.length > 0) {
               try {
-                const result = await fetchMediaInsights(ctx.client, { token, mediaId: item.id, metrics: wanted });
+                const kind = `${item.mediaType}/${item.mediaProductType}/${wanted.join(",")}`;
+                const splitTypes = (ctx.splitTypes ??= new Set());
+                const result = await fetchMediaInsights(ctx.client, { token, mediaId: item.id, metrics: wanted, split: splitTypes.has(kind) });
+                if (result.split) splitTypes.add(kind);
                 row.insights = result.values;
                 row.unsupported_insights = result.unsupported;
               } catch (error) {

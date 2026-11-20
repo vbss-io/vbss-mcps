@@ -53,7 +53,7 @@ Sem `INSTAGRAM_ACCOUNTS`, sem o token de alguma conta ou sem `INSTAGRAM_STATE_FI
 5. Nas permissões do app habilite `instagram_business_basic` (perfil, mídia e renovação do token) e `instagram_business_manage_insights` (insights).
 6. No mesmo painel clique em "Generate token" ao lado da conta, entre no Instagram quando pedido e copie o token. Esse token é longo e vale 60 dias.
 7. Cole o token em `INSTAGRAM_<CHAVE>_TOKEN` no `.mcp.json` (ou no cofre de segredos). Aponte `INSTAGRAM_STATE_FILE` para um arquivo fora do repositório.
-8. Chame `source_health`: o primeiro uso tenta renovar o token na hora (se ele tiver menos de 24 h a renovação é recusada e fica para depois) e grava o primeiro dia do histórico.
+8. Chame `source_health`: grava o primeiro dia do histórico e adota a semente; a primeira renovação do token só acontece depois de 24 h.
 
 Repita por conta (`@ridgeline.example.org`, `@indigo.create`): cada uma tem seu token e sua chave.
 
@@ -62,8 +62,8 @@ Repita por conta (`@ridgeline.example.org`, `@indigo.create`): cada uma tem seu 
 - O token longo vale 60 dias. `GET /refresh_access_token?grant_type=ig_refresh_token` devolve outro token de 60 dias, só para token com pelo menos 24 h de vida e ainda não expirado.
 - A renovação é automática durante `source_health`, `source_snapshot` e as demais tools, quando o token tem mais de 24 h e a expiração está a 20 dias ou menos. O token novo, a data de obtenção e a de expiração são gravados de forma atômica no arquivo de estado (grava `<arquivo>.tmp` e renomeia).
 - Precedência: vale o token do arquivo de estado enquanto ele descende da semente atual do ambiente. Se você colar um token novo em `INSTAGRAM_<CHAVE>_TOKEN`, a semente muda e o ambiente passa a valer (o MCP reconhece a troca por um hash da semente guardado no estado).
-- Semente vista pela primeira vez: o MCP tenta renovar na hora para descobrir a expiração real; se a API recusar (token novo demais), assume 60 dias a partir de agora e renova quando chegar a hora.
-- `credential.state` do health: `valid`; `expiring` (expira em até 14 dias, normalmente só se a renovação estiver falhando); `expired` (data vencida ou a API respondeu token inválido, código 190). Expirado vira problema com a instrução de gerar um novo token no painel e colar em `INSTAGRAM_<CHAVE>_TOKEN`; as tools falham com a mesma mensagem sem insistir na API.
+- Semente adotada: a idade conta a partir da primeira vez que o MCP a viu e a expiração fica desconhecida (`credential.state` `unknown`, sem problema) até a primeira renovação, que só é tentada com mais de 24 h. Se essa renovação falhar por motivo que não seja token inválido, a expiração continua desconhecida (não se assume 60 dias), o health traz o problema `token refresh failed` e a renovação é repetida no máximo uma vez por hora. Código 190 na renovação de token com mais de 24 h marca o token como expirado.
+- `credential.state` do health: `valid`; `expiring` (expira em até 14 dias, normalmente só se a renovação estiver falhando); `expired` (data vencida ou a API respondeu token inválido, código 190); `unknown` (expiração ainda não conhecida, ou o arquivo de estado ilegível). Só esses quatro valores são emitidos. Expirado vira problema com a instrução de gerar um novo token no painel e colar em `INSTAGRAM_<CHAVE>_TOKEN`; as tools falham com a mesma mensagem sem insistir na API. Uma resposta 190 só expira o token que de fato falhou: se outro processo já gravou um token mais novo, a chamada é repetida com ele.
 - O arquivo de estado contém tokens: trate como segredo. É gravado com modo 0600 onde o sistema suporta.
 
 ## Tools disponíveis
@@ -104,7 +104,9 @@ Métricas de `account_insights`: `reach`, `views`, `accounts_engaged`, `total_in
 - Insights de mídia são lifetime, ficam retidos por até 2 anos, e `impressions` não existe para mídia criada depois de 2024-07-02. Stories não entram (só aparecem por 24 h). Mídia de álbum pode não ter insights: vira `null`.
 - O snapshot lista até 300 posts por conta (50 por página) e faz uma consulta de insights por post. Passando disso os meses mais antigos ficam `partial` ou `unknown` e uma nota avisa. Para períodos longos com muitos posts, prefira janelas menores.
 - 429 e códigos de limite de taxa da Meta (4, 17, 32, 613) são repetidos até 2 vezes respeitando `Retry-After`, com teto de 60 s; sem header, espera 5 s e 10 s.
-- Escritas concorrentes no arquivo de estado dentro do mesmo processo são serializadas; dois processos com o mesmo arquivo podem se sobrescrever (use um arquivo por servidor MCP).
+- Vários processos podem compartilhar o mesmo `INSTAGRAM_STATE_FILE` (cada sessão do Claude, o coletor do Hub, testes). Toda leitura-e-escrita do estado roda sob um lock `<arquivo>.lock` (criado com `wx`, espera com backoff por até 15 s, lock de mais de 60 s é tomado de forma atômica por renomeação para um nome único `.stale.<pid>.<aleatório>`). Dentro do lock o arquivo é relido, só as chaves tocadas mudam (histórico por dia, cache por dia, registro do token da conta) e a renovação do token acontece lá dentro: se outro processo já renovou, o token novo é usado e nada é renovado de novo. Antes do `rename` final o MCP confere se o lock ainda é dele (senão aborta e repete a transação) e cada escritor usa um arquivo temporário próprio (`<arquivo>.<pid>.<aleatório>.tmp`), com nova tentativa em EPERM/EBUSY/EACCES.
+- Volume de chamadas: o insights de cada post já fechado (publicado há mais de 7 dias) fica em cache no estado e é relido no máximo uma vez por semana; só posts dentro da janela pedida são consultados (máximo 300). Um snapshot diário de 35 dias com cerca de 30 posts custa dezenas de chamadas (37 a frio, 13 com o cache). Se a chamada combinada de insights for recusada para um tipo de mídia, os próximos posts desse tipo vão direto para o fallback por métrica.
+- Arquivo de estado corrompido (JSON inválido): o MCP nunca o sobrescreve; `source_health` devolve `ok: false` com o problema e `credential.state` `unknown`, e `source_snapshot` devolve as notas, sem lançar erro.
 
 ## Segurança
 
@@ -169,7 +171,7 @@ npm test -w @vbss-ai/mcp-instagram-readonly
 npm run test:coverage -w @vbss-ai/mcp-instagram-readonly
 ```
 
-Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados; nenhuma chamada real é feita. A cobertura mínima é 90% de linhas e funções e 80% de branches.
+Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados; nenhuma chamada real é feita. Dois testes sobem 8 processos reais (`test/xproc.test.js`, com o fixture `test/xproc-child.js`, `fetch` falso e uma pasta temporária `test/.tmp-xproc-*` apagada no fim) contra um lock velho no arquivo de estado e conferem uma renovação por rotação e nenhuma perda de histórico. A cobertura mínima é 90% de linhas e funções e 80% de branches.
 
 ## Custo
 

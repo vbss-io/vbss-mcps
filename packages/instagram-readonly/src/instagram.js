@@ -68,6 +68,7 @@ export async function refreshToken(client, token) {
     token,
     query: { grant_type: "ig_refresh_token" },
     versioned: false,
+    retries: 0,
   });
   const next = result?.access_token;
   const expiresIn = Number(result?.expires_in);
@@ -223,14 +224,20 @@ function mediaValue(payload, metric) {
   return Number.isFinite(value) ? value : null;
 }
 
-export async function fetchMediaInsights(client, { token, mediaId, metrics }) {
+export async function fetchMediaInsights(client, { token, mediaId, metrics, split = false }) {
   const path = `/${pathSegment(mediaId)}/insights`;
   const values = {};
-  try {
-    const payload = await client.get(path, { token, query: { metric: metrics.join(",") } });
-    for (const metric of metrics) values[metric] = mediaValue(payload, metric);
-  } catch (error) {
-    if (!isUnsupported(error)) throw error;
+  let usedSplit = split;
+  if (!split) {
+    try {
+      const payload = await client.get(path, { token, query: { metric: metrics.join(",") } });
+      for (const metric of metrics) values[metric] = mediaValue(payload, metric);
+    } catch (error) {
+      if (!isUnsupported(error)) throw error;
+      usedSplit = true;
+    }
+  }
+  if (usedSplit) {
     for (const metric of metrics) {
       try {
         values[metric] = mediaValue(await client.get(path, { token, query: { metric } }), metric);
@@ -243,5 +250,6 @@ export async function fetchMediaInsights(client, { token, mediaId, metrics }) {
   return {
     values,
     unsupported: metrics.filter((metric) => values[metric] === null),
+    split: usedSplit,
   };
 }

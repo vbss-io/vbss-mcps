@@ -47,7 +47,8 @@ export function loadConfig(env = process.env) {
     if (!seedToken) {
       throw new Error(`${account.envName} environment variable is required (long-lived token of account "${account.key}")`);
     }
-    return { ...account, seedToken };
+    const force = (env[`${account.envName}_FORCE`] ?? "").trim().toLowerCase();
+    return { ...account, seedToken, forceSeed: force === "1" || force === "true" };
   });
   const stateFile = (env.INSTAGRAM_STATE_FILE ?? "").trim();
   if (!stateFile) {

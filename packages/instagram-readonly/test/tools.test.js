@@ -28,6 +28,7 @@ import {
   TWO_ACCOUNTS,
   SEED_B,
   USER_ID,
+  findSeries,
   validState,
   withRoute,
 } from "./helpers.js";
@@ -205,10 +206,23 @@ test("source tools turn unexpected failures into redacted error results", async 
   const badRange = await server.call("source_snapshot", { from: "2026-11-18", to: "2026-11-01" });
   assert.equal(badRange.isError, true);
   assert.match(badRange.content[0].text, /before from/);
+});
+
+test("a corrupt state file makes source_health report ok false with a problem and the snapshot carry notes, never an error", async () => {
   const corrupt = register(healthyRoute, { files: { [STATE_FILE]: "{broken" } });
-  const health = await corrupt.server.call("source_health");
-  assert.equal(health.isError, true);
-  assert.match(health.content[0].text, /state file is not valid JSON/);
+  const health = parseText(await corrupt.server.call("source_health"));
+  assertHealthShape(health);
+  assert.equal(health.ok, false);
+  assert.equal(health.credential.state, "unknown");
+  assert.ok(health.problems.some((problem) => /state file is not valid JSON/.test(problem)));
+  assert.equal(health.details["account.ridgeline.reachable"], false);
+  const snapshot = parseText(await corrupt.server.call("source_snapshot", { from: "2026-11-01", to: "2026-11-18" }));
+  assertSnapshotShape(snapshot);
+  assert.ok(snapshot.notes.some((note) => /state file is not valid JSON/.test(note)));
+  assert.equal(snapshot.notes.filter((note) => /state file is not valid JSON/.test(note)).length, 1);
+  assert.ok(findSeries(snapshot, "followers").points.every((point) => point.value === null && point.completeness === "unknown"));
+  assert.ok(!corrupt.ctx.calls.length);
+  assert.equal(corrupt.ctx.fs.files.get(STATE_FILE), "{broken");
 });
 
 test("the state file path never leaks into tool output", async () => {
@@ -236,7 +250,7 @@ test("createServer wires config, state and tools end to end over MCP", async () 
   assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), ["account_insights", "list_accounts", "list_media", "source_health", "source_snapshot"]);
   const result = await client.callTool({ name: "list_accounts", arguments: {} });
   assert.equal(JSON.parse(result.content[0].text).accounts[0].username, "ridgeline.example.org");
-  assert.ok(calls.some((call) => call.path === "/refresh_access_token"));
+  assert.ok(!calls.some((call) => call.path === "/refresh_access_token"));
   assert.equal(JSON.parse(fs.files.get(STATE_FILE)).accounts.ridgeline.seedHash.length, 64);
   await client.close();
 });
