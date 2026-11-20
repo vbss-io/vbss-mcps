@@ -15,6 +15,10 @@ Public, reusable MCP (Model Context Protocol) servers by VBSS. Each server is pu
 | [`@vbss-ai/mcp-vercel-readonly`](packages/vercel-readonly) | Read-only Vercel projects and deployments | 22+ |
 | [`@vbss-ai/mcp-google-analytics-readonly`](packages/google-analytics-readonly) | Read-only GA4 Data API reports | 22+ |
 | [`@vbss-ai/mcp-search-console-readonly`](packages/search-console-readonly) | Read-only Google Search Console search analytics | 22+ |
+| [`@vbss-ai/mcp-stripe-readonly`](packages/stripe-readonly) | Read-only Stripe revenue, fees, payouts and subscriptions | 22+ |
+| [`@vbss-ai/mcp-instagram-readonly`](packages/instagram-readonly) | Read-only Instagram professional account insights | 22+ |
+| [`@vbss-ai/mcp-tiktok-readonly`](packages/tiktok-readonly) | Read-only TikTok account and video stats | 22+ |
+| [`@vbss-ai/mcp-clarity-readonly`](packages/clarity-readonly) | Read-only Microsoft Clarity behaviour insights | 22+ |
 
 ## Usage
 
