@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  addDays,
+  bucketOf,
+  dayOf,
+  dayStartMs,
+  dayStartSeconds,
+  defaultSleep,
+  errorResult,
+  isoOfSeconds,
+  isPartialWindow,
+  isValidTimeZone,
+  messageOf,
+  monthWindows,
+  normalizeDay,
+  parseRange,
+  parseRetryAfter,
+  pathSegment,
+  redact,
+  textResult,
+  truncatedResult,
+  withRetry,
+} from "../src/util.js";
+
+test("redact removes configured secrets, Stripe keys, account ids and bearer tokens", () => {
+  const text = "bad rk_live_abcDEF123 and sk_test_xyz987 on acct_1AbC with Bearer rk_test_zzzz1234 and custom-secret-value";
+  const output = redact(text, ["custom-secret-value", "ab"]);
+  assert.ok(!/rk_live_abcDEF123|sk_test_xyz987|acct_1AbC|rk_test_zzzz1234|custom-secret-value/.test(output));
+  assert.match(output, /\[REDACTED\]/);
+  assert.ok(output.includes("Bearer [REDACTED]"));
+});
+
+test("messageOf handles errors and plain values", () => {
+  assert.equal(messageOf(new Error("boom rk_test_abcd1234"), []), "boom [REDACTED]");
+  assert.equal(messageOf("plain", []), "plain");
+});
+
+test("pathSegment encodes and refuses dot segments", () => {
+  assert.equal(pathSegment("a/b c"), "a%2Fb%20c");
+  assert.throws(() => pathSegment(".."), /Invalid path segment/);
+  assert.throws(() => pathSegment(""), /Invalid path segment/);
+});
+
+test("parseRetryAfter reads seconds, dates and junk", () => {
+  assert.equal(parseRetryAfter("2"), 2000);
+  assert.equal(parseRetryAfter(null), null);
+  assert.equal(parseRetryAfter(""), null);
+  assert.equal(parseRetryAfter("nonsense"), null);
+  assert.equal(parseRetryAfter("Wed, 18 Nov 2026 12:00:10 GMT", Date.parse("2026-11-18T12:00:00Z")), 10000);
+  assert.equal(parseRetryAfter("Wed, 18 Nov 2026 11:00:00 GMT", Date.parse("2026-11-18T12:00:00Z")), 0);
+});
+
+test("withRetry retries 429 and 5xx with backoff and gives up", async () => {
+  const delays = [];
+  const sleep = async (ms) => delays.push(ms);
+  let attempts = 0;
+  const result = await withRetry(
+    async () => {
+      attempts += 1;
+      if (attempts === 1) throw Object.assign(new Error("slow"), { status: 429, retryAfterMs: 3000 });
+      if (attempts === 2) throw Object.assign(new Error("down"), { status: 503 });
+      return "ok";
+    },
+    { sleep }
+  );
+  assert.equal(result, "ok");
+  assert.deepEqual(delays, [3000, 2000]);
+  await assert.rejects(
+    withRetry(async () => { throw Object.assign(new Error("x"), { status: 500 }); }, { sleep, retries: 1 }),
+    /x/
+  );
+  await assert.rejects(withRetry(async () => { throw Object.assign(new Error("nope"), { status: 400 }); }, { sleep }), /nope/);
+  const capped = [];
+  await assert.rejects(
+    withRetry(async () => { throw Object.assign(new Error("x"), { status: 429, retryAfterMs: 999999 }); }, { sleep: async (ms) => capped.push(ms), retries: 1 })
+  );
+  assert.deepEqual(capped, [60000]);
+});
+
+test("defaultSleep resolves", async () => {
+  await defaultSleep(1);
+});
+
+test("normalizeDay and parseRange validate", () => {
+  assert.equal(normalizeDay("2026-11-18T10:00:00Z", "from"), "2026-11-18");
+  assert.throws(() => normalizeDay("", "from"), /from is required/);
+  assert.throws(() => normalizeDay(undefined, "from"), /from is required/);
+  assert.throws(() => normalizeDay("2026-02-31", "from"), /Invalid from/);
+  assert.throws(() => normalizeDay("garbage", "to"), /Invalid to/);
+  assert.deepEqual(parseRange("2026-11-01", "2026-11-18"), { from: "2026-11-01", to: "2026-11-18" });
+  assert.throws(() => parseRange("2026-11-18", "2026-11-01"), /before from/);
+  assert.throws(() => parseRange("2024-01-01", "2026-01-01"), /maximum is 400/);
+});
+
+test("monthWindows spans year boundaries and marks partial windows", () => {
+  const windows = monthWindows("2025-11-15", "2026-01-10");
+  assert.deepEqual(windows.map((window) => [window.key, window.from, window.to]), [
+    ["2025-11", "2025-11-15", "2025-11-30"],
+    ["2025-12", "2025-12-01", "2025-12-31"],
+    ["2026-01", "2026-01-01", "2026-01-10"],
+  ]);
+  assert.equal(isPartialWindow(windows[0], "2026-11-18"), true);
+  assert.equal(isPartialWindow(windows[1], "2026-11-18"), false);
+  assert.equal(isPartialWindow(windows[1], "2025-12-31"), true);
+});
+
+test("time zone helpers bucket by local day", () => {
+  assert.equal(isValidTimeZone("America/Sao_Paulo"), true);
+  assert.equal(isValidTimeZone("Not/AZone"), false);
+  const instant = Date.parse("2026-11-01T02:00:00Z");
+  assert.equal(dayOf(instant, "UTC"), "2026-11-01");
+  assert.equal(dayOf(instant, "America/Sao_Paulo"), "2026-10-31");
+  assert.equal(dayStartMs("2026-11-01", "America/Sao_Paulo"), Date.parse("2026-11-01T03:00:00Z"));
+  assert.equal(dayStartMs("2026-11-01", "UTC"), Date.parse("2026-11-01T00:00:00Z"));
+  assert.equal(dayStartSeconds("2026-11-01", "UTC"), Date.parse("2026-11-01T00:00:00Z") / 1000);
+  assert.equal(bucketOf(instant / 1000, "America/Sao_Paulo", "month"), "2026-10");
+  assert.equal(bucketOf(instant / 1000, "America/Sao_Paulo", "day"), "2026-10-31");
+  assert.equal(addDays("2026-02-28", 1), "2026-03-01");
+  assert.equal(isoOfSeconds(0), "1970-01-01T00:00:00.000Z");
+  assert.equal(isoOfSeconds(undefined), null);
+});
+
+test("result helpers shape MCP output", () => {
+  assert.equal(JSON.parse(textResult({ a: 1 }).content[0].text).a, 1);
+  assert.equal(errorResult("bad").isError, true);
+  assert.ok(truncatedResult({ text: "x".repeat(200) }, 50).content[0].text.includes("TRUNCATED"));
+  assert.ok(!truncatedResult({ a: 1 }).content[0].text.includes("TRUNCATED"));
+});
