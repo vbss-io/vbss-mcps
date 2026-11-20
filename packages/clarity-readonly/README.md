@@ -1,0 +1,168 @@
+# Clarity Readonly MCP
+
+MCP server somente leitura para o Microsoft Clarity. Consulta a Data Export API (`project-live-insights`) e **acumula um histórico diário** em um diretório de estado, porque a API só devolve as últimas 1 a 3 dias e aceita no máximo 10 requisições por projeto por dia. Expõe sessões, usuários, páginas por sessão, scroll depth, tempo de engajamento e sinais de fricção de UX (dead clicks, rage clicks, quick backs, excessive scroll, erros de script, error clicks) no contrato de fonte v1. Não usa SDK nem dependência nova: só `fetch`.
+
+## Uso via npx
+
+Requer Node.js 22 ou superior. Adicione no `.mcp.json` do projeto (ou no `~/.claude.json`):
+
+```json
+{
+  "mcpServers": {
+    "clarity-readonly": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@vbss-ai/mcp-clarity-readonly"
+      ],
+      "env": {
+        "CLARITY_PROJECTS": "indigo:indigo-id,ridge-line:ridge-line-id",
+        "CLARITY_INDIGO_TOKEN": "token-do-projeto-indigo",
+        "CLARITY_RIDGE_LINE_TOKEN": "token-do-projeto-ridge-line",
+        "CLARITY_STATE_DIR": "/caminho/absoluto/clarity-state",
+        "CLARITY_TIMEZONE": "America/Sao_Paulo"
+      }
+    }
+  }
+}
+```
+
+No Windows, use `"command": "cmd"` e `"args": ["/c", "npx", "-y", "@vbss-ai/mcp-clarity-readonly"]`.
+
+## Variáveis de ambiente
+
+- `CLARITY_PROJECTS` (obrigatória): lista separada por vírgula de `key:project`. `key` identifica o projeto do Clarity neste servidor (letras, números, `_` e `-`); `project` é o valor da dimensão `project` do snapshot (o id do projeto no Hub, `^[A-Za-z0-9_.-]+$`).
+- `CLARITY_<KEY>_TOKEN` (obrigatória, uma por projeto): token da Data Export API daquele projeto. `<KEY>` é a `key` em maiúsculas com `-` trocado por `_` (`ridge-line` vira `CLARITY_RIDGE_LINE_TOKEN`). O valor nunca aparece em log, resposta de tool, nota, health nem no diretório de estado (vira `[REDACTED]` nas mensagens de erro).
+- `CLARITY_STATE_DIR` (obrigatória; sem ela o servidor encerra na partida): caminho **absoluto** do diretório de estado, sem lock e sem arquivo único: cada fato é um arquivo próprio e a correção entre processos depende só de criação exclusiva (`open` com `wx`) e de rename atômico. Várias instâncias (o `.mcp.json` de cada sessão, o coletor do Hub, testes) podem compartilhar o mesmo diretório na mesma máquina. Só o diretório raiz é criado, e apenas se o pai dele já existir; senão a tool falha dizendo o caminho. Subdiretórios internos são criados conforme necessário. Layout:
+  - `ledger/<diaUTC>/<projeto>/slot-<n>`: um arquivo por requisição reservada (n de 1 até o orçamento).
+  - `claims/<projeto>/<diaLocal>` e `<diaLocal>.retry`: quem coleta o dia.
+  - `failures/<projeto>/<diaLocal>-<n>` (n de 1 a 2): coletas que falharam.
+  - `history/<projeto>/<AAAA-MM-DD>.json`: uma entrada por dia (escrita por arquivo temporário único e rename).
+  - `cache/<projeto>/<hash>.json`: última resposta de cada consulta ao vivo.
+  - `attempt/<projeto>.json`: resultado da última chamada (para o estado do token).
+- `CLARITY_TIMEZONE` (opcional, IANA, padrão `UTC`): define o "dia local" da coleta e dos pontos do histórico. Valor inválido derruba o servidor na partida.
+- `CLARITY_DAILY_BUDGET` (opcional, 1 a 10, padrão 6): máximo de chamadas à API por projeto por dia UTC. Os outros 4 do limite de 10 ficam livres para uso manual. Desse orçamento, as 2 últimas requisições do dia são reservadas à coleta diária: `live_insights` só pode usar os slots 1 até orçamento menos 2 (4 de 6 com o padrão; com orçamento 2 ou menos, `live_insights` só responde do cache), enquanto a coleta usa qualquer slot, começando pelos de cima. Assim as chamadas ao vivo nunca impedem a próxima coleta.
+
+Sem as variáveis obrigatórias o servidor encerra na partida dizendo quais faltam.
+
+## Como criar o token do projeto no Clarity
+
+Só administradores do projeto gerenciam tokens.
+
+1. Entre no projeto em clarity.microsoft.com.
+2. Abra Settings, Data Export, Generate new API token.
+3. Dê um nome ao token: de 4 a 32 caracteres, só letras, números, `-`, `_` e `.`, sem espaços e único no projeto.
+4. Copie o token na hora (ele não é mostrado de novo) e guarde no cofre; ele vai na variável `CLARITY_<KEY>_TOKEN`.
+5. Um token vale para um único projeto do Clarity. Se alguém sair do projeto, gere um novo e revogue o antigo.
+
+## Tools disponíveis
+
+| Tool | Descrição |
+| --- | --- |
+| `list_projects` | Projetos configurados com requisições usadas hoje, orçamento, restante, último dia coletado e dias de histórico. Não chama a API |
+| `live_insights` | `project`, `numOfDays` (1 a 3), `dimensions` (até 3). **Gasta orçamento.** Devolve os blocos de métricas já com números. Sem orçamento, responde do cache da mesma consulta com uma nota |
+| `history` | `project`, `from`, `to`: entradas diárias guardadas (totais e sessões por dispositivo). Lê só o diretório de estado |
+| `source_health` | Documento de saúde (contrato v1). Coleta o dia se ainda não foi coletado |
+| `source_snapshot` | Snapshot (contrato v1) de `{ from, to }` a partir do histórico. Coleta o dia se ainda não foi coletado |
+
+Dimensões aceitas: `Browser`, `Device`, `Country/Region`, `OS`, `Source`, `Medium`, `Campaign`, `Channel`, `URL`. Todo valor de texto da saída perde o sufixo a partir de `?` ou `#` (`localhost:3000?token=abc` vira `localhost:3000`, `pricing?email=a@b.co` vira `pricing`), exceto os valores das dimensões de lista fechada `Device`, `OS`, `Browser` e `Country/Region`; campos de título de página são descartados.
+
+## Regras de orçamento
+
+- Toda chamada à API passa primeiro por uma reserva: tenta criar com `wx` o arquivo `ledger/<diaUTC>/<projeto>/slot-<n>` para n de 1 até `CLARITY_DAILY_BUDGET` (na ordem crescente para `live_insights`, limitada a orçamento menos 2, e na ordem decrescente para a coleta); o primeiro que der certo é a reserva, `EEXIST` passa para o próximo n, e se todos existirem não há chamada. A requisição só é feita depois de uma reserva bem-sucedida, então "nunca mais requisições que o orçamento por dia UTC" vale por construção entre processos (na mesma máquina, no mesmo diretório). O dia seguinte usa outra pasta; pastas com mais de 7 dias são apagadas. Processos em máquinas diferentes, cada um com seu diretório, não compartilham reservas e podem juntos passar o limite de 10 do projeto. Falha de sistema de arquivos ao reservar (inclusive EPERM, EBUSY e EACCES, que são tentados de novo algumas vezes) não faz a chamada e não conta como falha de coleta, logo não gera backoff.
+- Estourou o orçamento: nenhuma chamada é feita. `live_insights` responde do cache da mesma consulta (mesmo `numOfDays` e dimensões) avisando na nota; sem cache, devolve erro.
+- Um 429 da API (limite diário) cria todos os slots restantes do dia (até 10) com o conteúdo `{"purpose":"exhausted"}`. Esses marcadores não contam como requisições: `requestsToday` só conta reservas reais de chamada, e `budgetLeft` mostra os slots livres.
+- Não há retry: cada tentativa, inclusive a que falha, conta como requisição. Falha de coleta (401, 5xx, rede) grava `failures/<projeto>/<diaLocal>-<n>` com `wx` (n de 1 a 2); com 2 falhas no dia local, ou última falha há menos de 3 horas (inclusive virando o dia), o projeto não é coletado de novo e `source_health` e `source_snapshot` não chamam a API, respondem com o histórico guardado e trazem a razão como problema ou nota (`collection is failing ...`). Esgotar o orçamento não conta como falha.
+- Coleta diária: no máximo uma por dia **local** por projeto, disparada por `source_health` ou `source_snapshot`. O processo que criar `claims/<projeto>/<diaLocal>` com `wx` coleta: uma chamada `numOfDays=1` sem dimensão (totais das últimas 24h) e, se houver orçamento, uma com `dimension1=Device`, guardadas como a entrada do dia local anterior. Claim existente com histórico do dia é `already_collected`; sem histórico e com menos de 10 minutos é `in_progress`; com mais de 10 minutos o coletor morreu e uma única nova tentativa é permitida criando `<diaLocal>.retry` com `wx`, sem mais tentativas no dia. Sem orçamento, o claim não é mantido. A coleta nunca usa cache como dado novo.
+- Limites: histórico apagado depois de 1000 dias por projeto, 12 consultas em cache por projeto (a remoção relista o diretório antes de cada exclusão e tolera exclusões concorrentes, então nunca fica abaixo de 12), claims e failures com mais de 30 dias apagados.
+
+## Contrato de fonte v1
+
+`source_health`:
+
+- `ok` é `true` quando todas as coletas do dia deram certo ou já tinham sido feitas, sem token rejeitado nem orçamento esgotado antes da coleta.
+- `credential.state` é sempre `valid`, `expiring`, `expired` ou `unknown` (este servidor emite `valid`, `expired` e `unknown`): `expired` quando a última chamada de algum projeto recebeu 401 ou 403; `unknown` quando algum projeto ainda não teve uma chamada bem-sucedida (ou está sem token, caso em que também entra um problema); `valid` quando todos já foram verificados. O Clarity não informa validade do token, então `expiresAt` é sempre `null`.
+- `latestDataAt` é o instante da coleta mais recente; `coverage` vai do primeiro ao último dia guardado.
+- `details` traz, por projeto, `requestsToday`, `budgetLeft`, `lastCollectedDay`, `historyDays`, `tokenVerified`, `collection` e `lastError`.
+
+`source_snapshot`:
+
+- Uma série por métrica e projeto com `dimensions: { project, clarityProject }`, pontos diários (`from` = `to` = dia). Dia sem histórico vem `value: null` e `completeness: "unknown"`, nunca 0. A janela é as últimas 24h no instante da coleta, e nunca coincide com um dia de calendário: todo ponto com valor é `partial` (a nota do snapshot avisa), nunca `complete`.
+- O histórico começa no primeiro dia de coleta: antes disso tudo é `unknown`. Cada ponto é a janela móvel das últimas 24h no instante da coleta, guardada no dia local anterior (aproximação, e a nota do snapshot avisa).
+- Sessões por dispositivo: série `sessions` com a dimensão extra `device` (`PC`, `Mobile`, `Tablet`, conforme o Clarity devolve). Valor 0 só quando o breakdown daquele dia foi coletado e lido por inteiro e o dispositivo não apareceu; breakdown não coletado, ou linha do dispositivo que não deu para ler, vem `unknown`.
+- Não há rollup mensal.
+- `revision` é o hash do período e das séries, estável quando nada muda. O snapshot traz `period` e `range` com o mesmo intervalo.
+
+Métricas (nome no snapshot, campo da API, tipo):
+
+- `sessions`: `Traffic.totalSessionCount` (contagem de sessões)
+- `users`: `Traffic.distinctUserCount` (contagem de usuários distintos; a doc oficial grafa `distantUserCount`, os dois nomes são aceitos)
+- `bot_sessions`: `Traffic.totalBotSessionCount` (contagem)
+- `pages_per_session`: `Traffic.PagesPerSessionPercentage` (média de páginas por sessão, apesar do nome do campo)
+- `scroll_depth_avg`: `ScrollDepth.averageScrollDepth` (percentual médio, 0 a 100)
+- `engagement_time_active`: `EngagementTime.activeTime` (segundos, valor como reportado pelo Clarity)
+- `dead_clicks`, `rage_clicks`, `quick_backs`, `excessive_scrolls`, `script_errors`, `error_clicks`: campo `subTotal` dos blocos `DeadClickCount`, `RageClickCount`, `QuickbackClick`, `ExcessiveScroll`, `ScriptErrorCount`, `ErrorClickCount` (contagem de ocorrências). O campo `sessionsWithMetricPercentage` desses blocos é um percentual de sessões e **não** entra no snapshot; só aparece no `live_insights`.
+
+## Limites
+
+- A API devolve só as últimas 24, 48 ou 72 horas, no máximo 3 dimensões por chamada, no máximo 1000 linhas por resposta, sem paginação, e 10 requisições por projeto por dia. Por isso o histórico é acumulado aqui: não há como buscar dias anteriores ao início da coleta.
+- A resposta da API é em UTC; o dia local de `CLARITY_TIMEZONE` só decide quando a coleta roda e em que dia ela é guardada.
+- O intervalo do snapshot é limitado a 400 dias.
+- Para o histórico crescer é preciso que `source_health` ou `source_snapshot` rode ao menos uma vez por dia; dia sem execução fica `unknown`.
+
+## Segurança
+
+- Somente `GET` em um único endpoint fixo. Nenhuma operação de escrita no Clarity.
+- Tokens só vêm do ambiente, nunca vão para o diretório de estado nem para saídas.
+- Nenhum dado pessoal sai: só agregados. URLs perdem query e fragmento; títulos de página são descartados.
+- Só os projetos configurados são consultados.
+
+## Premissas sobre a API
+
+- Só o bloco `Traffic` tem os campos documentados na página oficial. Os nomes dos campos dos demais blocos (`averageScrollDepth`, `activeTime`, `subTotal`, `sessionsCount`, `sessionsWithMetricPercentage`) seguem as respostas observadas da API e **não foram exercitados contra o Clarity real** nesta rodada. O parser converte qualquer string numérica em número e deixa a métrica `null` (`unknown`) quando o campo não existe; a primeira execução com token real deve conferir `live_insights` e `source_health`.
+
+## Fontes
+
+- Clarity Data Export API: https://learn.microsoft.com/en-us/clarity/setup-and-installation/clarity-data-export-api
+- Blog do Clarity sobre a Data Export API: https://clarity.microsoft.com/blog/connect-the-clicks-microsoft-clarity-data-export-api/
+
+## Alternativa: usar a partir do clone
+
+```bash
+git clone https://github.com/vbss-io/vbss-mcps.git
+cd vbss-mcps
+npm install
+```
+
+```json
+{
+  "mcpServers": {
+    "clarity-readonly": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "/caminho/para/vbss-mcps/packages/clarity-readonly/src/index.js"
+      ],
+      "env": {
+        "CLARITY_PROJECTS": "indigo:indigo-id",
+        "CLARITY_INDIGO_TOKEN": "token-do-projeto-indigo",
+        "CLARITY_STATE_DIR": "/caminho/absoluto/clarity-state"
+      }
+    }
+  }
+}
+```
+
+## Testes
+
+```bash
+npm test -w @vbss-ai/mcp-clarity-readonly
+npm run test:coverage -w @vbss-ai/mcp-clarity-readonly
+```
+
+Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados (mais pastas temporárias sob `test/.tmp-*` para os testes com sistema de arquivos real e com 8 processos filhos); nenhuma chamada real é feita. A cobertura mínima é 90% de linhas e funções e 80% de branches.
+
+## Custo
+
+A Data Export API do Clarity é gratuita; o único limite é o de 10 requisições por projeto por dia.
