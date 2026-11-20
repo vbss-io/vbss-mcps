@@ -61,8 +61,8 @@ Sem as variáveis obrigatórias válidas o servidor encerra na partida dizendo q
 
 `source_health`:
 
-- `credential.state` é o pior estado entre as contas: `expired`, `missing`, `expiring` ou `valid`. `expiresAt` é o vencimento mais próximo do refresh token entre as contas que o conhecem.
-- Por conta: `missing` (sem token no estado nem semente); `expired` (refresh token vencido pela data ou recusado pelo TikTok com `invalid_grant`); `expiring` (faltam menos de 30 dias); `valid`. Em todos os casos de problema, `problems` manda rodar o auxiliar de autorização (`node src/auth.js <chave>`).
+- `credential.state` é o pior estado entre as contas, sempre um de `expired`, `unknown`, `expiring` ou `valid` (os valores aceitos pelo Hub). `expiresAt` é o vencimento mais próximo do refresh token entre as contas que o conhecem.
+- Por conta: `unknown` (sem token no estado nem semente, ou arquivo de estado ilegível; o problema diz "credential missing" ou o erro do arquivo); `expired` (refresh token vencido pela data ou recusado pelo TikTok com `invalid_grant`); `expiring` (faltam menos de 30 dias); `valid`. Em todos os casos de problema, `problems` manda rodar o auxiliar de autorização (`node src/auth.js <chave>`).
 - `ok` é `true` só com todas as contas `valid` ou `expiring` e alcançáveis (`expiring` gera aviso em `problems`, mas não derruba `ok`).
 - `latestDataAt` é o instante da leitura bem-sucedida; sem nenhuma leitura, o último dia do histórico. `coverage` vai do primeiro ao último dia do histórico.
 - `details` traz só escalares: `account.<chave>.credential`, `reachable`, `followers`, `likes`, `videos`, `refreshExpiresAt`, `error`.
@@ -80,7 +80,8 @@ Sem as variáveis obrigatórias válidas o servidor encerra na partida dizendo q
 
 `TIKTOK_STATE_FILE` guarda, por conta: access token, refresh token, vencimentos, escopos e o histórico diário dos totais (um registro por dia local, no máximo 1000 dias por conta).
 
-- Escrita atômica: grava `<arquivo>.tmp` (permissão 0600 em sistemas POSIX) e renomeia. Só o processo do MCP e o auxiliar de autorização escrevem nele; o servidor recria o diretório pai apenas quando ele não existe e nunca cria outros.
+- Escrita atômica: grava `<arquivo>.tmp` (permissão 0600 em sistemas POSIX) e renomeia, repetindo o rename até 5 vezes com espera crescente em EPERM, EBUSY e EACCES (comum no Windows). Se o rename nunca passar, o `.tmp` é mantido com o estado novo (inclusive o refresh token rotacionado), o erro informa o caminho e a próxima escrita aplica o `.tmp` antes de seguir. Só o processo do MCP e o auxiliar de autorização escrevem no arquivo; o servidor recria o diretório pai apenas quando ele não existe e nunca cria outros.
+- Vários processos podem compartilhar o mesmo arquivo (uma sessão por `.mcp.json`, o coletor do Hub, o auxiliar). Toda escrita é ler-alterar-gravar sob um lock `<arquivo>.lock` (criado com `wx`, com pid e horário; espera até 15 s com espera crescente; lock com mais de 60 s é tomado). A renovação de token roda dentro do lock: relê o arquivo e, se outro processo já renovou, usa o token dele sem chamar o TikTok; senão renova e grava antes de soltar o lock. Só a conta e o dia alterados são mesclados, nunca uma cópia velha do arquivo. Se um processo morrer segurando o lock, ele é tomado após 60 s; se nenhum processo estiver rodando, pode apagar o `.lock` à mão.
 - Arquivo corrompido ou com formato inesperado nunca é sobrescrito: o servidor reporta o erro.
 - O servidor relê o arquivo antes de cada operação, então um login novo feito pelo auxiliar com o MCP rodando é aproveitado sem reiniciar.
 - Mantenha o arquivo fora do repositório (por exemplo em `<workspace>/.local/`). Ele contém tokens em texto: trate como segredo.

@@ -31,9 +31,9 @@ import {
 
 const NOW_MS = NOW.getTime();
 
-test("assessCredential classifies missing, valid, expiring and expired refresh tokens", () => {
-  assert.deepEqual(assessCredential(null, null, NOW_MS), { state: "missing", expiresAt: null });
-  assert.deepEqual(assessCredential({}, null, NOW_MS), { state: "missing", expiresAt: null });
+test("assessCredential classifies missing (unknown), valid, expiring and expired refresh tokens", () => {
+  assert.deepEqual(assessCredential(null, null, NOW_MS), { state: "unknown", expiresAt: null });
+  assert.deepEqual(assessCredential({}, null, NOW_MS), { state: "unknown", expiresAt: null });
   assert.deepEqual(assessCredential(null, "rft.seedseedseed", NOW_MS), { state: "valid", expiresAt: null });
   assert.equal(assessCredential({ refreshToken: REFRESH, refreshExpiresAt: "garbage" }, null, NOW_MS).state, "valid");
   assert.equal(assessCredential({ refreshToken: REFRESH, refreshExpiresAt: 5 }, null, NOW_MS).expiresAt, null);
@@ -121,7 +121,7 @@ test("a seed refresh token bootstraps an account without state and is replaced b
   await ctx.api.ensureAccessToken("retro");
   assert.equal(used[0], "rft.seedseedseedseed");
   assert.equal(stateOf(ctx.fs).accounts.retro.refreshToken, ROTATED);
-  await ctx.api.ensureAccessToken("retro", { force: true });
+  await ctx.api.ensureAccessToken("retro", { rejected: ACCESS });
   assert.equal(used[1], ROTATED);
 });
 

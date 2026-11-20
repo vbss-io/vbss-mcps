@@ -53,34 +53,47 @@ export function tokenOk(overrides = {}) {
 
 export function makeFs(initial = {}) {
   const files = new Map(Object.entries(initial));
+  const mtimes = new Map();
   const ops = [];
   const missing = (path) => Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
   const fs = {
     files,
+    mtimes,
     ops,
     failOn: null,
+    failCounts: {},
     async readFile(path) {
       ops.push(["read", path]);
       if (!files.has(path)) throw missing(path);
       return files.get(path);
     },
     async writeFile(path, data, options) {
-      ops.push(["write", path, options?.mode]);
-      if (fs.failOn === "write") throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+      ops.push([path.endsWith(".lock") ? "lock" : "write", path, options?.mode, options?.flag]);
+      if (options?.flag === "wx" && files.has(path)) throw Object.assign(new Error("exists"), { code: "EEXIST" });
+      if (fs.failOn === "write" && !path.endsWith(".lock")) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
       files.set(path, data);
+      mtimes.set(path, Date.now());
     },
     async rename(from, to) {
       ops.push(["rename", from, to]);
-      if (fs.failOn === "rename") throw Object.assign(new Error("denied"), { code: "EPERM" });
+      if (fs.failCounts.rename > 0) {
+        fs.failCounts.rename -= 1;
+        throw Object.assign(new Error("busy"), { code: fs.failCode ?? "EPERM" });
+      }
+      if (fs.failOn === "rename") throw Object.assign(new Error("denied"), { code: fs.failCode ?? "EPERM" });
       files.set(to, files.get(from));
       files.delete(from);
+    },
+    async stat(path) {
+      if (!files.has(path)) throw missing(path);
+      return { mtimeMs: mtimes.get(path) ?? Date.now() };
     },
     async mkdir(path) {
       ops.push(["mkdir", path]);
       if (fs.failOn === "mkdir") throw Object.assign(new Error("exists"), { code: "EEXIST" });
     },
     async rm(path) {
-      ops.push(["rm", path]);
+      ops.push([path.endsWith(".lock") ? "unlock" : "rm", path]);
       files.delete(path);
     },
   };
@@ -136,7 +149,7 @@ export function validState(overrides = {}) {
   };
 }
 
-export function makeContext(route, { state = validState(), accounts = ACCOUNTS, timezone = "UTC", now = NOW, fsOverride } = {}) {
+export function makeContext(route, { state = validState(), accounts = ACCOUNTS, timezone = "UTC", now = NOW, fsOverride, storeSleep } = {}) {
   const fs = fsOverride ?? makeFs(state === null ? {} : { [STATE_PATH]: JSON.stringify(state) });
   const { fetchImpl, calls } = makeFetch(route);
   const delays = [];
@@ -155,10 +168,17 @@ export function makeContext(route, { state = validState(), accounts = ACCOUNTS, 
     pkce: false,
     secrets: [CLIENT_SECRET],
   };
-  const store = createStateStore({ path: STATE_PATH, fs });
+  const lockDelays = [];
+  const store = createStateStore({
+    path: STATE_PATH,
+    fs,
+    sleep: storeSleep ?? (async (ms) => {
+      lockDelays.push(ms);
+    }),
+  });
   const client = createClient({ secrets: config.secrets, fetchImpl, sleep });
   const api = createTiktokApi({ config, store, client, now: clockNow });
-  return { api, store, client, config, fs, calls, delays, clock, now: clockNow };
+  return { api, store, client, config, fs, calls, delays, lockDelays, clock, now: clockNow };
 }
 
 export function video(iso, extra = {}) {
@@ -213,7 +233,7 @@ export function assertHealthShape(health) {
   assert.equal(health.contractVersion, 1);
   assert.equal(typeof health.ok, "boolean");
   assertIso(health.checkedAt);
-  assert.ok(["valid", "expiring", "expired", "missing"].includes(health.credential.state));
+  assert.ok(["valid", "expiring", "expired", "unknown"].includes(health.credential.state));
   assert.ok(health.credential.expiresAt === null || typeof health.credential.expiresAt === "string");
   assert.ok(health.coverage.from === null || typeof health.coverage.from === "string");
   assert.ok(health.coverage.to === null || typeof health.coverage.to === "string");

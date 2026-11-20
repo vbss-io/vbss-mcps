@@ -72,12 +72,12 @@ test("source_health is idempotent for the day: a second call does not rewrite un
   assert.equal(Object.keys(stateOf(ctx.fs).accounts.retro.history).length, 1);
 });
 
-test("source_health reports missing credentials without calling the network", async () => {
+test("source_health reports missing credentials as unknown without calling the network", async () => {
   const ctx = makeContext(healthyRoute, { state: null });
   const health = await collectSourceHealth(ctx, NOW);
   assertHealthShape(health);
   assert.equal(health.ok, false);
-  assert.deepEqual(health.credential, { state: "missing", expiresAt: null });
+  assert.deepEqual(health.credential, { state: "unknown", expiresAt: null });
   assert.equal(ctx.calls.length, 0);
   assert.equal(health.details["account.retro.reachable"], false);
   assert.equal(health.latestDataAt, null);
@@ -156,7 +156,7 @@ test("source_health survives a corrupt state file and failing history reads, and
   const corruptHealth = await collectSourceHealth(corrupt, NOW);
   assertHealthShape(corruptHealth);
   assert.equal(corruptHealth.ok, false);
-  assert.equal(corruptHealth.credential.state, "missing");
+  assert.equal(corruptHealth.credential.state, "unknown");
   assert.match(corruptHealth.problems.find((problem) => problem.includes("state file")), /not valid JSON/);
 
   const flaky = makeContext(healthyRoute, { accounts: ONE });
@@ -397,4 +397,50 @@ test("an invalid range is rejected before any call", async () => {
   await assert.rejects(collectSourceSnapshot(ctx, { from: "2026-11-18", to: "2026-11-01" }, NOW), /before from/);
   await assert.rejects(collectSourceSnapshot(ctx, { from: "x", to: "2026-11-01" }, NOW), /Invalid from/);
   assert.equal(ctx.calls.length, 0);
+});
+
+test("credential.state is always one of the four values the Hub parser accepts, in every scenario", async () => {
+  const allowed = ["valid", "expiring", "expired", "unknown"];
+  const expiringEntry = { accessToken: ACCESS, accessExpiresAt: "2026-11-19T12:00:00.000Z", refreshToken: REFRESH, refreshExpiresAt: "2026-12-01T00:00:00.000Z" };
+  const scenarios = [
+    { expected: "valid", ctx: makeContext(healthyRoute) },
+    { expected: "expiring", ctx: makeContext(healthyRoute, { state: validState({ retro: expiringEntry, imag: expiringEntry }) }) },
+    { expected: "expired", ctx: makeContext(healthyRoute, { state: validState({ retro: { refreshToken: REFRESH, refreshExpiresAt: "2026-01-01T00:00:00.000Z" } }) }) },
+    { expected: "unknown", ctx: makeContext(healthyRoute, { state: null }) },
+  ];
+  const corrupt = makeContext(healthyRoute, { state: null });
+  corrupt.fs.files.set(STATE_PATH, "{broken");
+  scenarios.push({ expected: "unknown", ctx: corrupt });
+  for (const { expected, ctx } of scenarios) {
+    const health = await collectSourceHealth(ctx, NOW);
+    assertHealthShape(health);
+    assert.ok(allowed.includes(health.credential.state));
+    assert.equal(health.credential.state, expected);
+    assert.ok(!JSON.stringify(health).includes('"missing"'));
+    for (const [name, value] of Object.entries(health.details)) {
+      if (name.endsWith(".credential")) assert.ok(allowed.includes(value), `${name}=${value}`);
+    }
+  }
+});
+
+test("a month entirely after today is unknown, never 0 or partial", async () => {
+  const videos = [video("2026-11-10T10:00:00Z")];
+  const ctx = makeContext(route({ videos }), { accounts: ONE });
+  const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-01", to: "2027-01-31" }, NOW);
+  assertSnapshotShape(snapshot);
+  for (const metric of ["videos_published", "video_views", "video_likes", "video_comments", "video_shares"]) {
+    const points = findSeries(snapshot, "retro", metric).points;
+    assert.deepEqual(points.map((point) => point.from), ["2026-11-01", "2026-12-01", "2027-01-01"]);
+    assert.equal(points[0].completeness, "partial");
+    for (const future of points.slice(1)) assert.deepEqual([future.value, future.completeness], [null, "unknown"]);
+  }
+  assert.equal(findSeries(snapshot, "retro", "videos_published").points[0].value, 1);
+
+  const clipped = await collectSourceSnapshot(ctx, { from: "2026-11-25", to: "2026-11-30" }, NOW);
+  assert.ok(findSeries(clipped, "retro", "videos_published").points.every((point) => point.value === null && point.completeness === "unknown"));
+
+  const tomorrow = await collectSourceSnapshot(ctx, { from: "2026-11-19", to: "2026-11-19" }, NOW);
+  assert.equal(findSeries(tomorrow, "retro", "videos_published").points[0].value, null);
+  const todayOnly = await collectSourceSnapshot(ctx, { from: "2026-11-18", to: "2026-11-18" }, NOW);
+  assert.deepEqual(findSeries(todayOnly, "retro", "videos_published").points[0], { from: "2026-11-18", to: "2026-11-18", value: 0, completeness: "partial" });
 });

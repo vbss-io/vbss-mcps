@@ -119,7 +119,7 @@ export async function runAuth({
     const response = await exchangeAuthorizationCode(client, config, { code, codeVerifier });
     const record = tokenRecord(response, now().getTime());
     if (record.refreshToken === null) throw new Error("TikTok did not return a refresh token");
-    const store = createStateStore({ path: config.stateFile, ...(fs ? { fs } : {}) });
+    const store = createStateStore({ path: config.stateFile, ...(fs ? { fs } : {}), ...(sleep ? { sleep } : {}) });
     await store.saveTokens(account.key, record);
     const granted = (record.scope ?? "").split(",").filter(Boolean);
     const missing = SCOPES.filter((scope) => !granted.includes(scope));

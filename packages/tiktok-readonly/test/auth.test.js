@@ -137,6 +137,15 @@ test("the full flow prints the url, exchanges the pasted code and persists the t
   assert.ok(!output.includes("Warning"));
 });
 
+test("the helper takes the same state file lock as the server around its write", async () => {
+  const ctx = setup({ answer: (lines) => redirectFor(lines) });
+  assert.equal(await ctx.run(), 0);
+  const kinds = ctx.fs.ops.map((op) => op[0]).filter((kind) => ["lock", "write", "rename", "unlock"].includes(kind));
+  assert.deepEqual(kinds, ["lock", "write", "rename", "unlock"]);
+  assert.equal(ctx.fs.ops.find((op) => op[0] === "lock")[1], `${STATE_PATH}.lock`);
+  assert.ok(!ctx.fs.files.has(`${STATE_PATH}.lock`));
+});
+
 test("a state mismatch is refused before any network call or write", async () => {
   const ctx = setup({ answer: () => `${REDIRECT_URI}?code=abc&state=forged` });
   assert.equal(await ctx.run(), 1);
@@ -221,13 +230,16 @@ function json200(body) {
   return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 }
 
-test("a failing state write is reported and the old state survives", async () => {
+test("a state write that cannot replace the file is reported, the old state survives and the new tokens stay in the tmp file", async () => {
   const fs = makeFs({ [STATE_PATH]: JSON.stringify({ version: 1, accounts: { retro: { refreshToken: "rft.oldoldoldold" } } }) });
   fs.failOn = "rename";
   const ctx = setup({ answer: (lines) => redirectFor(lines), fs });
   assert.equal(await ctx.run(), 1);
-  assert.match(ctx.lines.at(-1), /failed to write the state file/);
+  assert.match(ctx.lines.at(-1), /failed to replace the state file/);
+  assert.ok(ctx.lines.at(-1).includes(`${STATE_PATH}.tmp`));
+  assert.ok(!ctx.lines.join("\n").includes(ROTATED));
   assert.equal(stateOf(fs).accounts.retro.refreshToken, "rft.oldoldoldold");
+  assert.equal(JSON.parse(fs.files.get(`${STATE_PATH}.tmp`)).accounts.retro.refreshToken, ROTATED);
 });
 
 test("isMain recognizes the entry script, including through links, and rejects others", () => {

@@ -27,7 +27,7 @@ function validIso(value) {
 
 export function assessCredential(entry, seed, nowMs) {
   const refreshToken = entry?.refreshToken ?? seed ?? null;
-  if (!refreshToken) return { state: "missing", expiresAt: null };
+  if (!refreshToken) return { state: "unknown", expiresAt: null };
   const expiresAt = validIso(entry?.refreshExpiresAt);
   if (expiresAt === null) return { state: "valid", expiresAt: null };
   const remainingMs = Date.parse(expiresAt) - nowMs;
@@ -91,36 +91,32 @@ function normalizeVideo(raw) {
 }
 
 export function createTiktokApi({ config, store, client, now = () => new Date() }) {
-  const locks = new Map();
-
-  function withLock(key, task) {
-    const previous = locks.get(key) ?? Promise.resolve();
-    const run = previous.then(task);
-    locks.set(key, run.catch(() => {}));
-    return run;
-  }
-
   function accountOf(key) {
     const account = config.accounts.find((item) => item.key === key);
     if (!account) throw new Error(`Account "${key}" is not configured`);
     return account;
   }
 
-  function ensureAccessToken(key, { force = false } = {}) {
+  function ensureAccessToken(key, { rejected = null } = {}) {
     const account = accountOf(key);
-    return withLock(key, async () => {
-      const entry = await store.getAccount(key);
-      const nowMs = now().getTime();
-      const expiresMs = Date.parse(entry?.accessExpiresAt ?? "");
-      if (!force && entry?.accessToken && expiresMs - nowMs > REFRESH_MARGIN_MS) return entry.accessToken;
-      const refreshToken = entry?.refreshToken ?? account.seedRefreshToken;
-      if (!refreshToken) {
-        throw new TiktokApiError(`no credential for account ${key}: run the auth helper (node src/auth.js ${key})`, { code: "credential_missing" });
-      }
-      const response = await refreshAccessToken(client, config, refreshToken);
-      const record = tokenRecord(response, nowMs, { ...entry, refreshToken });
-      await store.saveTokens(key, record);
-      return record.accessToken;
+    const usable = (entry) =>
+      Boolean(entry?.accessToken) &&
+      entry.accessToken !== rejected &&
+      Date.parse(entry.accessExpiresAt ?? "") - now().getTime() > REFRESH_MARGIN_MS;
+    return store.getAccount(key).then((cached) => {
+      if (usable(cached)) return cached.accessToken;
+      return store.mutate(async (state) => {
+        const entry = state.accounts[key] ?? {};
+        if (usable(entry)) return { changed: false, value: entry.accessToken };
+        const refreshToken = entry.refreshToken ?? account.seedRefreshToken;
+        if (!refreshToken) {
+          throw new TiktokApiError(`no credential for account ${key}: run the auth helper (node src/auth.js ${key})`, { code: "credential_missing" });
+        }
+        const response = await refreshAccessToken(client, config, refreshToken);
+        const record = tokenRecord(response, now().getTime(), { ...entry, refreshToken });
+        state.accounts[key] = { ...entry, ...record };
+        return { changed: true, value: record.accessToken };
+      });
     });
   }
 
@@ -130,7 +126,7 @@ export function createTiktokApi({ config, store, client, now = () => new Date() 
       return await call(token);
     } catch (error) {
       if (error?.code !== "access_token_invalid") throw error;
-      return call(await ensureAccessToken(key, { force: true }));
+      return call(await ensureAccessToken(key, { rejected: token }));
     }
   }
 

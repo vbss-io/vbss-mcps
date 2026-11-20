@@ -8,7 +8,7 @@ export const CONTRACT_VERSION = 1;
 const RECENT_VIDEO_MS = 7 * 86400000;
 const UTC_SLACK_MS = 14 * 3600000;
 const REQUIRED_TOTALS = ["follower_count", "likes_count", "video_count"];
-const CREDENTIAL_RANK = ["expired", "missing", "expiring", "valid"];
+const CREDENTIAL_RANK = ["expired", "unknown", "expiring", "valid"];
 
 export const LIFETIME_NOTE = "video_views, video_likes, video_comments and video_shares are lifetime-to-date counters read at generation time, summed over the videos published in each month; they are not the views or likes that happened during that month";
 export const HISTORY_NOTE = "followers, likes_total and videos come from the daily history kept in the state file: one reading per local day (the last one taken that day), days before the first reading are unknown";
@@ -61,16 +61,18 @@ async function checkAccount(ctx, account, now, today) {
     assessment = assessCredential(await ctx.store.getAccount(account.key), account.seedRefreshToken, nowMs);
   } catch (error) {
     const message = messageOf(error, secrets);
+    facts[`${prefix}.credential`] = "unknown";
     facts[`${prefix}.reachable`] = false;
     facts[`${prefix}.error`] = message;
     problems.push(`${label}: state file problem: ${message}`);
-    return { facts, problems, assessment: { state: "missing", expiresAt: null }, reachable: false };
+    return { facts, problems, assessment: { state: "unknown", expiresAt: null }, reachable: false };
   }
   facts[`${prefix}.credential`] = assessment.state;
-  if (assessment.state === "missing" || assessment.state === "expired") {
+  if (assessment.state === "unknown" || assessment.state === "expired") {
+    const wording = assessment.state === "unknown" ? "missing" : "expired";
     facts[`${prefix}.reachable`] = false;
-    facts[`${prefix}.error`] = `skipped: credential ${assessment.state}`;
-    problems.push(`${label}: credential ${assessment.state}: ${authHint(account)}`);
+    facts[`${prefix}.error`] = `skipped: credential ${wording}`;
+    problems.push(`${label}: credential ${wording}: ${authHint(account)}`);
     return { facts, problems, assessment, reachable: false };
   }
   try {
@@ -104,7 +106,7 @@ async function checkAccount(ctx, account, now, today) {
 }
 
 function worstCredential(assessments) {
-  const state = CREDENTIAL_RANK.find((candidate) => assessments.some((item) => item.state === candidate)) ?? "missing";
+  const state = CREDENTIAL_RANK.find((candidate) => assessments.some((item) => item.state === candidate)) ?? "unknown";
   const expiries = assessments.map((item) => item.expiresAt).filter(Boolean).sort();
   return { state, expiresAt: expiries.length > 0 ? expiries[0] : null };
 }
@@ -191,6 +193,7 @@ function contentSeries(account, windows, videos, { today, nowMs, truncated, olde
     dimensions,
     points: windows.map((window) => {
       const base = { from: window.from, to: window.to };
+      if (window.from > today) return { ...base, value: null, completeness: "unknown" };
       if (truncated && (oldestDay === null || window.to < oldestDay)) {
         return { ...base, value: null, completeness: "unknown" };
       }
