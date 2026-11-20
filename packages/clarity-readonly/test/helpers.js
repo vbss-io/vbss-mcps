@@ -36,18 +36,22 @@ export function makeClock(iso = START) {
   };
 }
 
-export function makeFs(initial = {}) {
+function fsError(code, message = code) {
+  return Object.assign(new Error(message), { code });
+}
+
+export function makeFs(initial = {}, { dirs = ["/", "/state"] } = {}) {
   const files = new Map(Object.entries(initial));
+  const directories = new Set(dirs);
+  const mtimes = new Map();
   const operations = [];
   const fs = {
     files,
+    dirs: directories,
+    mtimes,
     operations,
     async readFile(file) {
-      if (!files.has(file)) {
-        const error = new Error("not found");
-        error.code = "ENOENT";
-        throw error;
-      }
+      if (!files.has(file)) throw fsError("ENOENT");
       return files.get(file);
     },
     async writeFile(file, content) {
@@ -59,8 +63,41 @@ export function makeFs(initial = {}) {
       files.set(to, files.get(from));
       files.delete(from);
     },
-    async mkdir(dir) {
-      operations.push(["mkdir", dir]);
+    async mkdir(dir, options) {
+      operations.push(["mkdir", dir, options?.recursive === true]);
+      if (options?.recursive) {
+        let current = dir;
+        while (current !== "/" && current !== ".") {
+          directories.add(current);
+          current = current.slice(0, current.lastIndexOf("/")) || "/";
+        }
+        return;
+      }
+      if (directories.has(dir)) throw fsError("EEXIST");
+      const parent = dir.slice(0, dir.lastIndexOf("/")) || "/";
+      if (!directories.has(parent)) throw fsError("ENOENT");
+      directories.add(dir);
+    },
+    async stat(target) {
+      if (directories.has(target)) return { mtimeMs: 0 };
+      if (files.has(target)) return { mtimeMs: mtimes.get(target) ?? 0 };
+      throw fsError("ENOENT");
+    },
+    async open(file, flag) {
+      operations.push(["open", file, flag]);
+      if (flag === "wx" && files.has(file)) throw fsError("EEXIST");
+      files.set(file, "");
+      return {
+        async writeFile(content) {
+          files.set(file, content);
+        },
+        async close() {},
+      };
+    },
+    async unlink(file) {
+      operations.push(["unlink", file]);
+      if (!files.has(file)) throw fsError("ENOENT");
+      files.delete(file);
     },
   };
   return fs;
@@ -129,10 +166,14 @@ export function makeFetch(route = defaultRoute) {
   return { fetchImpl, calls };
 }
 
-export function makeContext({ route = defaultRoute, config = makeConfig(), fs = makeFs(), clock = makeClock() } = {}) {
+export function makeContext({ route = defaultRoute, config = makeConfig(), fs = makeFs(), clock = makeClock(), pid = 1 } = {}) {
   const { fetchImpl, calls } = makeFetch(route);
   const clients = Object.fromEntries(config.projects.map((entry) => [entry.key, createClient({ token: entry.token, fetchImpl })]));
-  const store = createStore({ file: config.stateFile, fs });
+  const sleep = async (ms) => {
+    clock.advanceHours(ms / 3600000);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  const store = createStore({ file: config.stateFile, fs, now: clock.now, sleep, pid });
   const service = createService({ config, store, clients, now: clock.now });
   return { config, fs, clock, calls, service, store, clients };
 }
@@ -167,7 +208,7 @@ export function assertHealthShape(health) {
   assert.equal(health.contractVersion, 1);
   assert.equal(typeof health.ok, "boolean");
   assertIso(health.checkedAt);
-  assert.ok(["valid", "expiring", "expired", "missing"].includes(health.credential.state));
+  assert.ok(["valid", "expiring", "expired", "unknown"].includes(health.credential.state));
   assert.ok(health.credential.expiresAt === null || typeof health.credential.expiresAt === "string");
   assert.ok(health.coverage.from === null || typeof health.coverage.from === "string");
   assert.ok(health.coverage.to === null || typeof health.coverage.to === "string");

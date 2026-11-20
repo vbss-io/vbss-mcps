@@ -73,8 +73,11 @@ export function extractDevices(blocks) {
   for (const row of traffic.rows) {
     const name = String(pick(row, "Device") ?? "Unknown").replace(/[^A-Za-z0-9_.-]/g, "_") || "Unknown";
     const sessions = numeric(pick(row, "totalSessionCount"));
-    if (sessions === null) continue;
-    devices[name] = (devices[name] ?? 0) + sessions;
+    if (sessions === null || devices[name] === null) {
+      devices[name] = null;
+    } else {
+      devices[name] = (devices[name] ?? 0) + sessions;
+    }
   }
   return devices;
 }

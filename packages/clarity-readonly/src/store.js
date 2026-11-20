@@ -3,9 +3,20 @@ import path from "node:path";
 export const STATE_VERSION = 1;
 export const MAX_HISTORY_DAYS = 1000;
 export const MAX_CACHE_ENTRIES = 12;
+export const LOCK_TIMEOUT_MS = 10000;
+export const LOCK_STALE_MS = 60000;
+
+const TRANSIENT_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const TRANSIENT_ATTEMPTS = 4;
+const LOCK_BUSY_CODES = new Set(["EEXIST", "EPERM", "EBUSY"]);
+const MAX_LOCK_DELAY_MS = 250;
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function emptyProject() {
-  return { ledger: { day: null, count: 0 }, lastCollectedDay: null, lastAttempt: null, history: {}, cache: {} };
+  return { ledger: { day: null, count: 0 }, lastCollectedDay: null, collection: null, lastAttempt: null, history: {}, cache: {} };
 }
 
 function normalizeProject(raw) {
@@ -17,40 +28,49 @@ function normalizeProject(raw) {
       count: Number.isInteger(raw.ledger?.count) && raw.ledger.count >= 0 ? raw.ledger.count : 0,
     },
     lastCollectedDay: typeof raw.lastCollectedDay === "string" ? raw.lastCollectedDay : null,
+    collection: raw.collection && typeof raw.collection === "object" ? raw.collection : null,
     lastAttempt: raw.lastAttempt && typeof raw.lastAttempt === "object" ? raw.lastAttempt : null,
     history: raw.history && typeof raw.history === "object" ? raw.history : {},
     cache: raw.cache && typeof raw.cache === "object" ? raw.cache : {},
   };
 }
 
-const TRANSIENT_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
-const RENAME_ATTEMPTS = 4;
-
-async function renameWithRetry(fs, from, to) {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      await fs.rename(from, to);
-      return;
-    } catch (error) {
-      if (attempt >= RENAME_ATTEMPTS || !TRANSIENT_RENAME_CODES.has(error?.code)) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 25 * attempt));
-    }
-  }
+export function projectOf(state, key) {
+  if (!state.projects[key]) state.projects[key] = emptyProject();
+  return state.projects[key];
 }
 
-export function createStore({ file, fs }) {
-  let state = null;
+export function createStore({
+  file,
+  fs,
+  now = () => new Date(),
+  sleep = defaultSleep,
+  pid = process.pid,
+  lockTimeoutMs = LOCK_TIMEOUT_MS,
+  staleMs = LOCK_STALE_MS,
+}) {
+  const lockFile = `${file}.lock`;
   let queue = Promise.resolve();
+  let sequence = 0;
 
-  async function load() {
-    if (state !== null) return state;
+  async function withTransientRetry(operation) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await operation();
+      } catch (error) {
+        if (attempt >= TRANSIENT_ATTEMPTS || !TRANSIENT_CODES.has(error?.code)) throw error;
+        await sleep(25 * attempt);
+      }
+    }
+  }
+
+  async function readState() {
     let text;
     try {
-      text = await fs.readFile(file, "utf8");
+      text = await withTransientRetry(() => fs.readFile(file, "utf8"));
     } catch (error) {
       if (error?.code !== "ENOENT") throw new Error(`cannot read state file: ${error?.code ?? "error"}`);
-      state = { version: STATE_VERSION, projects: {} };
-      return state;
+      return { version: STATE_VERSION, projects: {} };
     }
     let parsed;
     try {
@@ -58,25 +78,120 @@ export function createStore({ file, fs }) {
     } catch {
       throw new Error("state file is not valid JSON, refusing to overwrite it");
     }
-    state = { version: STATE_VERSION, projects: {} };
+    const state = { version: STATE_VERSION, projects: {} };
     for (const [key, value] of Object.entries(parsed?.projects ?? {})) {
       state.projects[key] = normalizeProject(value);
     }
     return state;
   }
 
-  async function project(key) {
-    const current = await load();
-    if (!current.projects[key]) current.projects[key] = emptyProject();
-    return current.projects[key];
+  async function writeState(state) {
+    const temp = `${file}.tmp`;
+    await fs.writeFile(temp, JSON.stringify(state, null, 2), "utf8");
+    await withTransientRetry(() => fs.rename(temp, file));
   }
 
-  async function save() {
-    const current = await load();
-    const temp = `${file}.tmp`;
-    await fs.mkdir(path.dirname(file), { recursive: true });
-    await fs.writeFile(temp, JSON.stringify(current, null, 2), "utf8");
-    await renameWithRetry(fs, temp, file);
+  async function exists(target) {
+    try {
+      await fs.stat(target);
+      return true;
+    } catch (error) {
+      if (error?.code === "ENOENT") return false;
+      throw error;
+    }
+  }
+
+  async function ensureDirectory() {
+    const parent = path.dirname(file);
+    if (await exists(parent)) return;
+    const grandparent = path.dirname(parent);
+    if (grandparent === parent || !(await exists(grandparent))) {
+      throw new Error(`state directory ${parent} does not exist and its parent ${grandparent} does not exist either, create it first`);
+    }
+    try {
+      await fs.mkdir(parent);
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+    }
+  }
+
+  async function takeOverIfStale() {
+    let text;
+    try {
+      text = await fs.readFile(lockFile, "utf8");
+    } catch (error) {
+      return error?.code === "ENOENT";
+    }
+    let lockedAt = Number.NaN;
+    try {
+      lockedAt = Date.parse(JSON.parse(text).at);
+    } catch {
+      lockedAt = Number.NaN;
+    }
+    try {
+      if (Number.isNaN(lockedAt)) lockedAt = (await fs.stat(lockFile)).mtimeMs;
+      if (now().getTime() - lockedAt <= staleMs) return false;
+      if ((await fs.readFile(lockFile, "utf8")) !== text) return false;
+      await fs.unlink(lockFile);
+      return true;
+    } catch (error) {
+      return error?.code === "ENOENT";
+    }
+  }
+
+  async function acquire() {
+    sequence += 1;
+    const token = `${pid}-${sequence}`;
+    const deadline = now().getTime() + lockTimeoutMs;
+    let delay = 20;
+    for (;;) {
+      let handle = null;
+      try {
+        handle = await fs.open(lockFile, "wx");
+      } catch (error) {
+        if (!LOCK_BUSY_CODES.has(error?.code)) throw error;
+      }
+      if (handle !== null) {
+        try {
+          await handle.writeFile(JSON.stringify({ pid, at: now().toISOString(), token }));
+        } catch (error) {
+          await handle.close().catch(() => {});
+          await fs.unlink(lockFile).catch(() => {});
+          throw error;
+        }
+        await handle.close();
+        return token;
+      }
+      if (await takeOverIfStale()) continue;
+      if (now().getTime() >= deadline) {
+        throw new Error(`timed out waiting for the state lock ${lockFile}`);
+      }
+      await sleep(delay);
+      delay = Math.min(delay * 2, MAX_LOCK_DELAY_MS);
+    }
+  }
+
+  async function release(token) {
+    try {
+      const held = JSON.parse(await fs.readFile(lockFile, "utf8"));
+      if (held.token === token) await fs.unlink(lockFile);
+    } catch {
+      return;
+    }
+  }
+
+  async function update(task) {
+    await ensureDirectory();
+    const token = await acquire();
+    try {
+      const state = await readState();
+      const before = JSON.stringify(state);
+      const result = await task(state);
+      if (JSON.stringify(state) !== before) await writeState(state);
+      return result;
+    } finally {
+      await release(token);
+    }
   }
 
   function exclusive(task) {
@@ -85,5 +200,5 @@ export function createStore({ file, fs }) {
     return result;
   }
 
-  return { project, save, exclusive };
+  return { read: readState, update, exclusive, lockFile };
 }

@@ -5,6 +5,7 @@ import {
   daysBetween,
   errorResult,
   localDay,
+  localHour,
   messageOf,
   normalizeDay,
   parseRange,
@@ -108,6 +109,38 @@ test("sanitizeRow converts numbers, strips URLs, drops titles", () => {
     nothing: null,
   });
   assert.deepEqual(sanitizeRow(null), {});
+});
+
+test("sanitizeRow strips query and fragment from any host-like or path-like value", () => {
+  const row = sanitizeRow({
+    Source: "a.test/p?token=zz",
+    Campaign: "landing/page#section",
+    Medium: "/checkout?order=1",
+    Referrer: "?utm=1",
+    Channel: "#top",
+    Browser: "Chrome 119.0",
+    OS: "Windows 10?",
+    Device: "what? really",
+    Other: "name.with.dots?x=1#y",
+  });
+  assert.deepEqual(row, {
+    Source: "a.test/p",
+    Campaign: "landing/page",
+    Medium: "/checkout",
+    Referrer: "",
+    Channel: "",
+    Browser: "Chrome 119.0",
+    OS: "Windows 10?",
+    Device: "what? really",
+    Other: "name.with.dots",
+  });
+});
+
+test("localHour follows the timezone", () => {
+  const date = new Date("2026-11-18T05:30:00Z");
+  assert.equal(localHour(date, "UTC"), 5);
+  assert.equal(localHour(date, "America/Sao_Paulo"), 2);
+  assert.equal(localHour(new Date("2026-11-18T00:10:00Z"), "UTC"), 0);
 });
 
 test("pick is case-insensitive and tolerates missing rows", () => {

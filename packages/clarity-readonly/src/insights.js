@@ -1,7 +1,9 @@
 import { extractDevices, extractTotals, parseBlocks } from "./clarity.js";
 import { HARD_DAILY_LIMIT } from "./config.js";
-import { MAX_CACHE_ENTRIES, MAX_HISTORY_DAYS } from "./store.js";
+import { MAX_CACHE_ENTRIES, MAX_HISTORY_DAYS, projectOf } from "./store.js";
 import { addDays, localDay, messageOf, utcDay } from "./util.js";
+
+export const CLAIM_TTL_MS = 300000;
 
 export class BudgetExceededError extends Error {
   constructor(message) {
@@ -24,55 +26,84 @@ function trimCache(cache) {
   for (const key of keys.slice(0, Math.max(0, keys.length - MAX_CACHE_ENTRIES))) delete cache[key];
 }
 
+function resetLedgerIfNewDay(ps, today) {
+  if (ps.ledger.day !== today) ps.ledger = { day: today, count: 0 };
+}
+
 export function createService({ config, store, clients, now = () => new Date() }) {
   const secrets = config.tokens;
 
-  function usedToday(ps) {
-    return ps.ledger.day === utcDay(now()) ? ps.ledger.count : 0;
-  }
-
   async function fetchBlocks(entry, params, { allowCache }) {
-    const ps = await store.project(entry.key);
     const signature = signatureOf(params);
-    const today = utcDay(now());
-    if (ps.ledger.day !== today) ps.ledger = { day: today, count: 0 };
-    if (ps.ledger.count >= config.dailyBudget) {
-      const cached = allowCache ? ps.cache[signature] : undefined;
-      if (cached) {
+    const reservation = await store.update((state) => {
+      const ps = projectOf(state, entry.key);
+      resetLedgerIfNewDay(ps, utcDay(now()));
+      if (ps.ledger.count >= config.dailyBudget) {
+        return { allowed: false, count: ps.ledger.count, cached: allowCache ? ps.cache[signature] : undefined };
+      }
+      ps.ledger.count += 1;
+      return { allowed: true };
+    });
+    if (!reservation.allowed) {
+      if (reservation.cached) {
         return {
-          blocks: cached.blocks,
+          blocks: reservation.cached.blocks,
           source: "cache",
-          fetchedAt: cached.fetchedAt,
-          note: `daily request budget exhausted (${ps.ledger.count}/${config.dailyBudget}), served from cache fetched at ${cached.fetchedAt}`,
+          fetchedAt: reservation.cached.fetchedAt,
+          note: `daily request budget exhausted (${reservation.count}/${config.dailyBudget}), served from cache fetched at ${reservation.cached.fetchedAt}`,
         };
       }
       throw new BudgetExceededError(
-        `daily request budget exhausted for ${entry.key} (${ps.ledger.count}/${config.dailyBudget}) and no cached data for this query`
+        `daily request budget exhausted for ${entry.key} (${reservation.count}/${config.dailyBudget}) and no cached data for this query`
       );
     }
-    ps.ledger.count += 1;
-    await store.save();
     const at = now().toISOString();
+    let blocks;
     try {
-      const payload = await clients[entry.key].getInsights(params);
-      const blocks = parseBlocks(payload);
+      blocks = parseBlocks(await clients[entry.key].getInsights(params));
+    } catch (error) {
+      await store.update((state) => {
+        const ps = projectOf(state, entry.key);
+        resetLedgerIfNewDay(ps, utcDay(now()));
+        if (error?.quotaExceeded) ps.ledger.count = Math.max(ps.ledger.count, HARD_DAILY_LIMIT);
+        ps.lastAttempt = { at, ok: false, status: error?.status ?? null, error: messageOf(error, secrets) };
+      });
+      throw error;
+    }
+    await store.update((state) => {
+      const ps = projectOf(state, entry.key);
       ps.cache[signature] = { fetchedAt: at, numOfDays: params.numOfDays, dimensions: params.dimensions, blocks };
       trimCache(ps.cache);
       ps.lastAttempt = { at, ok: true, status: 200, error: null };
-      await store.save();
-      return { blocks, source: "live", fetchedAt: at, note: null };
-    } catch (error) {
-      if (error?.quotaExceeded) ps.ledger.count = Math.max(ps.ledger.count, HARD_DAILY_LIMIT);
-      ps.lastAttempt = { at, ok: false, status: error?.status ?? null, error: messageOf(error, secrets) };
-      await store.save();
-      throw error;
+    });
+    return { blocks, source: "live", fetchedAt: at, note: null };
+  }
+
+  async function claimCollection(entry, today) {
+    return store.update((state) => {
+      const ps = projectOf(state, entry.key);
+      if (ps.lastCollectedDay === today) return "already_collected";
+      const claim = ps.collection;
+      if (claim && claim.day === today && now().getTime() - Date.parse(claim.startedAt) < CLAIM_TTL_MS) {
+        return "in_progress";
+      }
+      ps.collection = { day: today, startedAt: now().toISOString() };
+      return "claimed";
+    });
+  }
+
+  async function releaseClaim(entry, today) {
+    try {
+      await store.update((state) => {
+        const ps = projectOf(state, entry.key);
+        if (ps.collection?.day === today) ps.collection = null;
+      });
+    } catch {
+      return;
     }
   }
 
-  async function collect(entry) {
-    const ps = await store.project(entry.key);
-    const today = localDay(now(), config.timezone);
-    if (ps.lastCollectedDay === today) return { status: "already_collected", day: today };
+  async function runCollection(entry, today) {
     let totalsResult;
     try {
       totalsResult = await fetchBlocks(entry, { numOfDays: 1, dimensions: [] }, { allowCache: false });
@@ -89,21 +120,43 @@ export function createService({ config, store, clients, now = () => new Date() }
       note = `device breakdown unavailable: ${messageOf(error, secrets)}`;
     }
     const day = addDays(today, -1);
-    ps.history[day] = {
-      collectedAt: totalsResult.fetchedAt,
-      window: "last-24h",
-      totals: extractTotals(totalsResult.blocks),
-      devices,
-    };
-    trimHistory(ps.history);
-    ps.lastCollectedDay = today;
-    await store.save();
+    try {
+      await store.update((state) => {
+        const ps = projectOf(state, entry.key);
+        ps.history[day] = {
+          collectedAt: totalsResult.fetchedAt,
+          window: "last-24h",
+          totals: extractTotals(totalsResult.blocks),
+          devices,
+        };
+        trimHistory(ps.history);
+        ps.lastCollectedDay = today;
+        ps.collection = null;
+      });
+    } catch (error) {
+      return { status: "failed", error: messageOf(error, secrets) };
+    }
     return { status: "collected", day, devices: devices !== null, note };
   }
 
+  async function collect(entry) {
+    const today = localDay(now(), config.timezone);
+    let claim;
+    try {
+      claim = await claimCollection(entry, today);
+    } catch (error) {
+      return { status: "failed", error: messageOf(error, secrets) };
+    }
+    if (claim === "already_collected") return { status: "already_collected", day: today };
+    if (claim === "in_progress") return { status: "in_progress", day: today };
+    const result = await runCollection(entry, today);
+    if (result.status !== "collected") await releaseClaim(entry, today);
+    return result;
+  }
+
   async function status(entry) {
-    const ps = await store.project(entry.key);
-    const used = usedToday(ps);
+    const ps = projectOf(await store.read(), entry.key);
+    const used = ps.ledger.day === utcDay(now()) ? ps.ledger.count : 0;
     const days = Object.keys(ps.history).sort();
     const lastDay = days[days.length - 1] ?? null;
     return {
@@ -125,15 +178,13 @@ export function createService({ config, store, clients, now = () => new Date() }
   }
 
   async function history(entry) {
-    const ps = await store.project(entry.key);
-    return structuredClone(ps.history);
+    return projectOf(await store.read(), entry.key).history;
   }
 
   return {
-    fetchInsights: (entry, params, options = {}) =>
-      store.exclusive(() => fetchBlocks(entry, params, { allowCache: options.allowCache ?? true })),
+    fetchInsights: (entry, params, options = {}) => fetchBlocks(entry, params, { allowCache: options.allowCache ?? true }),
     collectDaily: (entry) => store.exclusive(() => collect(entry)),
-    status: (entry) => store.exclusive(() => status(entry)),
-    history: (entry) => store.exclusive(() => history(entry)),
+    status,
+    history,
   };
 }

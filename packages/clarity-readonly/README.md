@@ -34,7 +34,7 @@ No Windows, use `"command": "cmd"` e `"args": ["/c", "npx", "-y", "@vbss-ai/mcp-
 
 - `CLARITY_PROJECTS` (obrigatória): lista separada por vírgula de `key:project`. `key` identifica o projeto do Clarity neste servidor (letras, números, `_` e `-`); `project` é o valor da dimensão `project` do snapshot (o id do projeto no Hub, `^[A-Za-z0-9_.-]+$`).
 - `CLARITY_<KEY>_TOKEN` (obrigatória, uma por projeto): token da Data Export API daquele projeto. `<KEY>` é a `key` em maiúsculas com `-` trocado por `_` (`ridge-line` vira `CLARITY_RIDGE_LINE_TOKEN`). O valor nunca aparece em log, resposta de tool, nota, health nem no arquivo de estado (vira `[REDACTED]` nas mensagens de erro).
-- `CLARITY_STATE_FILE` (obrigatória): caminho **absoluto** do JSON de estado. Guarda o histórico diário por projeto, o ledger de requisições por dia UTC e o cache das últimas respostas. A escrita é atômica (`<arquivo>.tmp` e rename) e só cria a pasta pai do arquivo. Estado corrompido faz as tools falharem em vez de serem sobrescritas.
+- `CLARITY_STATE_FILE` (obrigatória): caminho **absoluto** do JSON de estado. Guarda o histórico diário por projeto, o ledger de requisições por dia UTC e o cache das últimas respostas. Várias instâncias (o `.mcp.json` de cada sessão, o coletor do Hub, testes) podem compartilhar o mesmo arquivo: toda mudança é um read-modify-write sob um lock entre processos (`<arquivo>.lock`, criado de forma exclusiva com `wx`, com pid e horário; espera com backoff por até 10 s e retoma lock com mais de 60 s). A escrita é atômica (`<arquivo>.tmp` e rename). Só o diretório pai imediato é criado, e só se o avô já existir; senão a tool falha dizendo o caminho. Estado corrompido faz as tools falharem em vez de serem sobrescritas.
 - `CLARITY_TIMEZONE` (opcional, IANA, padrão `UTC`): define o "dia local" da coleta e dos pontos do histórico. Valor inválido derruba o servidor na partida.
 - `CLARITY_DAILY_BUDGET` (opcional, 1 a 10, padrão 6): máximo de chamadas à API por projeto por dia UTC. Os outros 4 do limite de 10 ficam livres para uso manual.
 
@@ -60,15 +60,15 @@ Só administradores do projeto gerenciam tokens.
 | `source_health` | Documento de saúde (contrato v1). Coleta o dia se ainda não foi coletado |
 | `source_snapshot` | Snapshot (contrato v1) de `{ from, to }` a partir do histórico. Coleta o dia se ainda não foi coletado |
 
-Dimensões aceitas: `Browser`, `Device`, `Country/Region`, `OS`, `Source`, `Medium`, `Campaign`, `Channel`, `URL`. Valores de URL (e qualquer campo cujo nome termine em `url`) saem sem query string e sem fragmento; campos de título de página são descartados.
+Dimensões aceitas: `Browser`, `Device`, `Country/Region`, `OS`, `Source`, `Medium`, `Campaign`, `Channel`, `URL`. Valores de URL (qualquer campo cujo nome termine em `url`, qualquer valor `http(s)://` e qualquer valor com cara de host ou caminho seguido de `?` ou `#`, como `a.test/p?token=x`) saem sem query string e sem fragmento; campos de título de página são descartados.
 
 ## Regras de orçamento
 
-- Toda chamada à API passa primeiro pelo ledger: confere e incrementa a contagem do projeto no dia UTC, grava o arquivo e só então faz a requisição. A contagem nunca passa de `CLARITY_DAILY_BUDGET`; o ledger zera na virada do dia UTC.
+- Toda chamada à API passa primeiro pelo ledger: sob o lock do arquivo, relê o estado, confere e incrementa a contagem do projeto no dia UTC, grava e só então faz a requisição. A contagem nunca passa de `CLARITY_DAILY_BUDGET`; o ledger zera na virada do dia UTC. A garantia vale entre processos na mesma máquina que compartilham o mesmo `CLARITY_STATE_FILE` (histórico e cache são mesclados por chave, nunca substituídos). Processos em máquinas diferentes, cada um com seu arquivo, não compartilham ledger e podem juntos passar o limite de 10 do projeto.
 - Estourou o orçamento: nenhuma chamada é feita. `live_insights` responde do cache da mesma consulta (mesmo `numOfDays` e dimensões) avisando na nota; sem cache, devolve erro.
 - Um 429 da API (limite diário) marca o dia como esgotado (10 usadas).
 - Não há retry: cada tentativa, inclusive a que falha, conta como requisição. Falha de coleta é tentada de novo na próxima chamada de `source_health` ou `source_snapshot`, sempre dentro do orçamento.
-- Coleta diária: no máximo uma por dia **local** por projeto, disparada por `source_health` ou `source_snapshot`. Faz uma chamada `numOfDays=1` sem dimensão (totais das últimas 24h) e, se houver orçamento, uma com `dimension1=Device`. O resultado é guardado como a entrada do dia local anterior (o dia completado). A coleta nunca usa cache como dado novo.
+- Coleta diária: no máximo uma por dia **local** por projeto, disparada por `source_health` ou `source_snapshot`. Faz uma chamada `numOfDays=1` sem dimensão (totais das últimas 24h) e, se houver orçamento, uma com `dimension1=Device`. O resultado é guardado como a entrada do dia local anterior (o dia completado). A coleta nunca usa cache como dado novo. A decisão "já coletou hoje" também é tomada sob o lock: o primeiro processo registra uma reserva (`collection`, válida por 5 minutos) e os demais respondem `in_progress` ou `already_collected` sem chamar a API.
 - Limite de 1000 dias de histórico por projeto e 12 consultas em cache.
 
 ## Contrato de fonte v1
@@ -76,15 +76,15 @@ Dimensões aceitas: `Browser`, `Device`, `Country/Region`, `OS`, `Source`, `Medi
 `source_health`:
 
 - `ok` é `true` quando todas as coletas do dia deram certo ou já tinham sido feitas, sem token rejeitado nem orçamento esgotado antes da coleta.
-- `credential.state`: `valid`, ou `expired` quando a última chamada de algum projeto recebeu 401 ou 403. O Clarity não informa validade do token, então `expiresAt` é sempre `null`. Se nunca houve chamada, `details.project.<key>.tokenVerified` é `false` e o estado segue `valid`.
+- `credential.state` é sempre `valid`, `expiring`, `expired` ou `unknown` (este servidor emite `valid`, `expired` e `unknown`): `expired` quando a última chamada de algum projeto recebeu 401 ou 403; `unknown` quando algum projeto ainda não teve uma chamada bem-sucedida (ou está sem token, caso em que também entra um problema); `valid` quando todos já foram verificados. O Clarity não informa validade do token, então `expiresAt` é sempre `null`.
 - `latestDataAt` é o instante da coleta mais recente; `coverage` vai do primeiro ao último dia guardado.
 - `details` traz, por projeto, `requestsToday`, `budgetLeft`, `lastCollectedDay`, `historyDays`, `tokenVerified`, `collection` e `lastError`.
 
 `source_snapshot`:
 
-- Uma série por métrica e projeto com `dimensions: { project, clarityProject }`, pontos diários (`from` = `to` = dia). Dia sem histórico vem `value: null` e `completeness: "unknown"`, nunca 0. Dia anterior a hoje é `complete`; entrada do dia de hoje, se existir, é `partial`.
+- Uma série por métrica e projeto com `dimensions: { project, clarityProject }`, pontos diários (`from` = `to` = dia). Dia sem histórico vem `value: null` e `completeness: "unknown"`, nunca 0. A janela é as últimas 24h no instante da coleta, então o ponto é `complete` só quando a coleta ocorreu nas primeiras 6 horas do dia local seguinte (a janela cobre aproximadamente aquele dia); coletado depois disso, ou entrada do dia de hoje, é `partial`.
 - O histórico começa no primeiro dia de coleta: antes disso tudo é `unknown`. Cada ponto é a janela móvel das últimas 24h no instante da coleta, guardada no dia local anterior (aproximação, e a nota do snapshot avisa).
-- Sessões por dispositivo: série `sessions` com a dimensão extra `device` (`PC`, `Mobile`, `Tablet`, conforme o Clarity devolve). Valor 0 só quando o breakdown daquele dia foi coletado e o dispositivo não apareceu; breakdown não coletado vem `unknown`.
+- Sessões por dispositivo: série `sessions` com a dimensão extra `device` (`PC`, `Mobile`, `Tablet`, conforme o Clarity devolve). Valor 0 só quando o breakdown daquele dia foi coletado e lido por inteiro e o dispositivo não apareceu; breakdown não coletado, ou linha do dispositivo que não deu para ler, vem `unknown`.
 - Não há rollup mensal.
 - `revision` é o hash do período e das séries, estável quando nada muda. O snapshot traz `period` e `range` com o mesmo intervalo.
 

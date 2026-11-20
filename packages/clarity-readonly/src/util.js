@@ -93,6 +93,11 @@ export function localDay(date, timeZone) {
   return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
 }
 
+export function localHour(date, timeZone) {
+  const hour = new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", hourCycle: "h23" }).format(date);
+  return Number(hour);
+}
+
 export function utcDay(date) {
   return date.toISOString().slice(0, 10);
 }
@@ -110,6 +115,7 @@ export function stripUrl(value) {
 }
 
 const URL_VALUE_PATTERN = /^https?:\/\//i;
+const QUERY_SUFFIX_PATTERN = /^[^\s?#]*[./][^\s?#]*[?#]|^[?#]/;
 const URL_KEY_PATTERN = /url$/i;
 const TITLE_KEY_PATTERN = /title/i;
 
@@ -118,7 +124,7 @@ export function sanitizeRow(row) {
   for (const [key, value] of Object.entries(row ?? {})) {
     if (TITLE_KEY_PATTERN.test(key)) continue;
     if (typeof value === "string") {
-      if (URL_KEY_PATTERN.test(key) || URL_VALUE_PATTERN.test(value)) {
+      if (URL_KEY_PATTERN.test(key) || URL_VALUE_PATTERN.test(value) || QUERY_SUFFIX_PATTERN.test(value)) {
         output[key] = stripUrl(value);
       } else {
         const number = toNumber(value);

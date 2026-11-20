@@ -75,6 +75,22 @@ test("extractDevices sums sessions per sanitized device name", () => {
       ],
     },
   ]);
-  assert.deepEqual(extractDevices(odd), { Smart_TV: 3, Unknown: 3 });
+  assert.deepEqual(extractDevices(odd), { Smart_TV: 3, Unknown: 3, Ignored: null });
   assert.equal(extractDevices([]), null);
+});
+
+test("extractDevices keeps an unparsable device row unknown even when other rows of the same device parse", () => {
+  const blocks = parseBlocks([
+    {
+      metricName: "Traffic",
+      information: [
+        { totalSessionCount: "oops", Device: "PC" },
+        { totalSessionCount: "5", Device: "PC" },
+        { totalSessionCount: "7", Device: "Mobile" },
+        { totalSessionCount: "4", Device: "Tablet" },
+        { totalSessionCount: "x", Device: "Tablet" },
+      ],
+    },
+  ]);
+  assert.deepEqual(extractDevices(blocks), { PC: null, Mobile: 7, Tablet: null });
 });

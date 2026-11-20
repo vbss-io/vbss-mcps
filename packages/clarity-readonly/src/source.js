@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import { TOTAL_METRICS } from "./clarity.js";
-import { daysBetween, localDay, parseRange } from "./util.js";
+import { addDays, daysBetween, localDay, localHour, parseRange } from "./util.js";
 
 export const CONTRACT_VERSION = 1;
 
+export const COMPLETE_WINDOW_HOURS = 6;
+
 export const WINDOW_NOTE =
-  "each daily point is the Clarity last-24h window captured at collection time and stored under the previous local day; history starts on the first collection day, earlier days are unknown";
+  "each daily point is the Clarity last-24h window captured at collection time and stored under the previous local day, complete only when collected within the first 6 hours of the following local day and partial otherwise; history starts on the first collection day, earlier days are unknown";
 
 function collectionProblem(entry, result) {
   const label = `${entry.key}/${entry.project}`;
@@ -22,13 +24,21 @@ export async function collectSourceHealth({ service, config }, now = new Date())
   };
   const problems = [];
   let rejected = false;
+  let unverified = false;
   let latestDataAt = null;
   let coverageFrom = null;
   let coverageTo = null;
   for (const entry of config.projects) {
+    const prefix = `project.${entry.key}`;
+    if (!entry.token) {
+      unverified = true;
+      details[`${prefix}.tokenVerified`] = false;
+      details[`${prefix}.collection`] = "skipped";
+      problems.push(`${entry.key}/${entry.project}: token missing`);
+      continue;
+    }
     const result = await service.collectDaily(entry);
     const status = await service.status(entry);
-    const prefix = `project.${entry.key}`;
     details[`${prefix}.requestsToday`] = status.requestsToday;
     details[`${prefix}.budgetLeft`] = status.budgetLeft;
     details[`${prefix}.lastCollectedDay`] = status.lastCollectedDay;
@@ -38,6 +48,7 @@ export async function collectSourceHealth({ service, config }, now = new Date())
     if (status.lastError !== null) details[`${prefix}.lastError`] = status.lastError;
     const problem = collectionProblem(entry, result);
     if (problem !== null) problems.push(problem);
+    if (!status.tokenVerified) unverified = true;
     if (status.tokenRejected) {
       rejected = true;
       if (problem === null) problems.push(`${entry.key}/${entry.project}: token rejected: ${status.lastError}`);
@@ -56,7 +67,7 @@ export async function collectSourceHealth({ service, config }, now = new Date())
     contractVersion: CONTRACT_VERSION,
     ok: problems.length === 0,
     checkedAt: now.toISOString(),
-    credential: { state: rejected ? "expired" : "valid", expiresAt: null },
+    credential: { state: rejected ? "expired" : unverified ? "unknown" : "valid", expiresAt: null },
     coverage: { from: coverageFrom, to: coverageTo },
     latestDataAt,
     details,
@@ -64,18 +75,25 @@ export async function collectSourceHealth({ service, config }, now = new Date())
   };
 }
 
-function pointFor(day, today, value) {
-  if (value === null || value === undefined) return { from: day, to: day, value: null, completeness: "unknown" };
-  return { from: day, to: day, value, completeness: day >= today ? "partial" : "complete" };
+function windowIsComplete(entry, day, timezone) {
+  if (!entry?.collectedAt) return false;
+  const collectedAt = new Date(entry.collectedAt);
+  return localDay(collectedAt, timezone) === addDays(day, 1) && localHour(collectedAt, timezone) < COMPLETE_WINDOW_HOURS;
 }
 
-function projectSeries(entry, days, history, today) {
+function pointFor(day, today, value, complete) {
+  if (value === null || value === undefined) return { from: day, to: day, value: null, completeness: "unknown" };
+  return { from: day, to: day, value, completeness: day < today && complete ? "complete" : "partial" };
+}
+
+function projectSeries(entry, days, history, today, timezone) {
   const base = { project: entry.project, clarityProject: entry.key };
+  const complete = Object.fromEntries(days.map((day) => [day, windowIsComplete(history[day], day, timezone)]));
   const series = TOTAL_METRICS.map(({ metric, unit }) => ({
     metric,
     unit,
     dimensions: { ...base },
-    points: days.map((day) => pointFor(day, today, history[day]?.totals?.[metric])),
+    points: days.map((day) => pointFor(day, today, history[day]?.totals?.[metric], complete[day])),
   }));
   const devices = new Set();
   for (const day of days) {
@@ -88,7 +106,8 @@ function projectSeries(entry, days, history, today) {
       dimensions: { ...base, device },
       points: days.map((day) => {
         const entryDevices = history[day]?.devices;
-        return pointFor(day, today, entryDevices ? (entryDevices[device] ?? 0) : null);
+        const value = entryDevices ? (device in entryDevices ? entryDevices[device] : 0) : null;
+        return pointFor(day, today, value, complete[day]);
       }),
     });
   }
@@ -116,7 +135,7 @@ export async function collectSourceSnapshot({ service, config }, { from, to }, n
     if (!days.some((day) => history[day])) {
       notes.push(`${label}: no stored history in the requested range, reported as unknown`);
     }
-    series.push(...projectSeries(entry, days, history, today));
+    series.push(...projectSeries(entry, days, history, today, config.timezone));
   }
   notes.push(WINDOW_NOTE);
   series.sort((a, b) => {
