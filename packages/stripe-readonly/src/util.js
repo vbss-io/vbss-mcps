@@ -208,16 +208,17 @@ export function dayOf(ms, timeZone) {
   return `${String(parts.year).padStart(4, "0")}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")}`;
 }
 
-function offsetMs(ms, timeZone) {
-  const parts = partsOf(ms, timeZone);
-  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second) - Math.floor(ms / 1000) * 1000;
-}
-
 export function dayStartMs(day, timeZone) {
   const [year, month, date] = day.split("-").map(Number);
   const guess = Date.UTC(year, month - 1, date);
-  const first = guess - offsetMs(guess, timeZone);
-  return guess - offsetMs(first, timeZone);
+  let low = Math.floor((guess - 15 * 3600000) / 1000);
+  let high = Math.floor((guess + 13 * 3600000) / 1000);
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (dayOf(middle * 1000, timeZone) >= day) high = middle;
+    else low = middle + 1;
+  }
+  return low * 1000;
 }
 
 export function dayStartSeconds(day, timeZone) {

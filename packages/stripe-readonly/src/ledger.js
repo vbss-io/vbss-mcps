@@ -32,6 +32,7 @@ export function createAggregator({ timeZone, groupBy }) {
   const rows = new Map();
   const payouts = new Map();
   const ignored = new Map();
+  let noCurrency = 0;
 
   function add(txn, app) {
     const deltas = deltasOf(txn);
@@ -39,6 +40,10 @@ export function createAggregator({ timeZone, groupBy }) {
     if (deltas === null) {
       const category = txn.reporting_category ?? txn.type ?? "unknown";
       ignored.set(category, (ignored.get(category) ?? 0) + 1);
+      return;
+    }
+    if (currency === "") {
+      noCurrency += 1;
       return;
     }
     const bucket = bucketOf(txn.created, timeZone, groupBy);
@@ -64,6 +69,7 @@ export function createAggregator({ timeZone, groupBy }) {
     add,
     rows: () => [...rows.values()],
     payouts: () => [...payouts.values()],
+    noCurrency: () => noCurrency,
     ignored: () => Object.fromEntries([...ignored.entries()].sort()),
   };
 }

@@ -15,6 +15,7 @@ import {
   NOW,
   seconds,
   stripeFail,
+  subscription,
   txn,
 } from "./helpers.js";
 
@@ -396,4 +397,39 @@ test("mrr excludes trialing subscriptions and is known when every active price i
   assert.equal(find(snapshot, "mrr", "proj-rt", "USD").points[0].value, 0);
   assert.equal(find(snapshot, "subscriptions_trialing", "proj-rt", "USD").points[0].value, 1);
   assert.equal(snapshot.notes.some((note) => note.includes("mrr unknown")), false);
+});
+
+test("past_due subscriptions get their own point and stay out of mrr", async () => {
+  const snapshot = await collectSourceSnapshot(makeContext(makeRoute(baseData())), RANGE, NOW);
+  const pastDue = find(snapshot, "subscriptions_past_due", "proj-sage", "BRL");
+  assert.deepEqual(pastDue.points, [{ from: "2026-11-18", to: "2026-11-18", value: 1, completeness: "partial" }]);
+  assert.equal(pastDue.unit, "subscriptions");
+  assert.equal(find(snapshot, "subscriptions_past_due", "proj-img", "BRL").points[0].value, 0);
+  assert.equal(find(snapshot, "subscriptions_active", "proj-sage", "BRL").points[0].value, 2);
+  const failed = makeContext((call) => (call.path === "/v1/subscriptions" ? stripeFail(403, "denied") : makeRoute(baseData())(call)));
+  const unknown = await collectSourceSnapshot(failed, RANGE, NOW);
+  assert.equal(find(unknown, "subscriptions_past_due", "proj-img", "BRL").points[0].value, null);
+});
+
+test("records without a currency never produce a null dimension and are counted in notes", async () => {
+  const data = baseData();
+  data.transactions.push(
+    txn("txn_nc1", "2026-11-16T10:00:00Z", "charge", 100, 5, null, chargeObject("ch_nc1", { metadata: { appId: "sage" } })),
+    txn("txn_nc2", "2026-11-16T11:00:00Z", "charge", 100, 5, undefined, chargeObject("ch_nc2", { metadata: { appId: "sage" } }))
+  );
+  data.subscriptions.push(
+    subscription("sub_nc", "active", "2026-11-04T10:00:00Z", [{ price: { unit_amount: 100, recurring: { interval: "month" } }, quantity: 1 }], { currency: null, metadata: { appId: "indigo" } })
+  );
+  data.invoices.push({ id: "in_nc", status: "open", attempt_count: 1, created: seconds("2026-11-09T10:00:00Z"), currency: null, customer: "cus_1" });
+  const snapshot = await collectSourceSnapshot(makeContext(makeRoute(data)), RANGE, NOW);
+  assertSnapshotShape(snapshot);
+  for (const series of snapshot.series) {
+    assert.match(series.dimensions.currency, /^[A-Z]{3}$/);
+    assert.match(series.dimensions.project, /^[A-Za-z0-9_.-]+$/);
+  }
+  assert.ok(snapshot.notes.includes("vbss: 2 balance transactions without a currency were left out of the series"));
+  assert.ok(snapshot.notes.includes("vbss: 1 subscription without a currency were left out of the series"));
+  assert.ok(snapshot.notes.includes("vbss: 1 failed invoice without a currency were left out of the series"));
+  assert.equal(valueOf(find(snapshot, "gross", "proj-sage", "BRL"), "2026-11").value, 50);
+  assert.equal(find(snapshot, "subscriptions_active", "proj-img", "BRL").points[0].value, 1);
 });

@@ -161,6 +161,9 @@ async function accountSeries(account, context) {
       const base = track(row.currency, row.app === UNATTRIBUTED ? null : row.app);
       for (const metric of MONEY_METRICS) addTo(money, `${base}|${row.bucket}`, metric, row[metric]);
     }
+    if (data.noCurrency > 0) {
+      notes.push(`${account.key}: ${data.noCurrency} balance transaction${data.noCurrency === 1 ? "" : "s"} without a currency were left out of the series`);
+    }
     for (const row of data.payouts) addTo(payouts, `${row.currency}|${row.bucket}`, "payouts", row.payouts);
     for (const warning of data.warnings) notes.push(`${account.key}: ${warning}`);
     if (data.truncated) {
@@ -181,7 +184,12 @@ async function accountSeries(account, context) {
       const day = dayOf(seconds * 1000, timeZone);
       return day >= range.from && day <= range.to;
     };
+    let withoutCurrency = 0;
     for (const item of data.subscriptions) {
+      if (item.currency === null) {
+        withoutCurrency += 1;
+        continue;
+      }
       const base = track(item.currency, item.app);
       if (!NEVER_STARTED.has(item.status) && inRange(item.createdSeconds)) {
         addTo(counts, `${base}|${bucketOf(item.createdSeconds, timeZone, "month")}`, "subscriptions_new", 1);
@@ -195,6 +203,10 @@ async function accountSeries(account, context) {
         else addTo(point, base, "mrr", item.monthlyMinor);
       }
       if (item.status === "trialing") addTo(point, base, "trialing", 1);
+      if (item.status === "past_due") addTo(point, base, "pastDue", 1);
+    }
+    if (withoutCurrency > 0) {
+      notes.push(`${account.key}: ${withoutCurrency} subscription${withoutCurrency === 1 ? "" : "s"} without a currency were left out of the series`);
     }
     for (const warning of data.warnings) notes.push(`${account.key}: ${warning}`);
     if (data.truncated) notes.push(`${account.key}: subscription list truncated, counts of older subscriptions are partial or unknown`);
@@ -203,6 +215,9 @@ async function accountSeries(account, context) {
   const invoices = await attempt(() => collectFailedPayments(client, config, range), "invoices", account, notes);
   if (invoices.ok) {
     const data = invoices.value;
+    if (data.noCurrency > 0) {
+      notes.push(`${account.key}: ${data.noCurrency} failed invoice${data.noCurrency === 1 ? "" : "s"} without a currency were left out of the series`);
+    }
     for (const failure of data.failures) {
       const base = track(failure.currency, failure.app);
       addTo(counts, `${base}|${bucketOf(failure.createdSeconds, timeZone, "month")}`, "payments_failed", 1);
@@ -250,6 +265,7 @@ async function accountSeries(account, context) {
       const pointOf = (value, ok = subscriptions.ok) => [{ from: today, to: today, value: ok ? value : null, completeness: ok ? completeness : "unknown" }];
       make("subscriptions_active", "subscriptions", currency, project, pointOf(known(entry.active ?? 0)));
       make("subscriptions_trialing", "subscriptions", currency, project, pointOf(known(entry.trialing ?? 0)));
+      make("subscriptions_past_due", "subscriptions", currency, project, pointOf(known(entry.pastDue ?? 0)));
       make("mrr", currency, currency, project, pointOf(toMajor(entry.mrr ?? 0, currency), mrrKnown));
       if (subscriptions.ok && !mrrKnown) {
         notes.push(`${account.key}: mrr unknown for ${entry.mrrUnknown} active subscription${entry.mrrUnknown === 1 ? "" : "s"} with tiered, metered or no flat unit amount prices (project ${project}, currency ${currency})`);

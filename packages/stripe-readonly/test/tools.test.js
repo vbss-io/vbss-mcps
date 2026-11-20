@@ -7,6 +7,7 @@ import {
   assertHealthShape,
   assertSnapshotShape,
   baseData,
+  chargeObject,
   json,
   makeAccount,
   makeConfig,
@@ -17,6 +18,7 @@ import {
   NOW,
   parseText,
   stripeFail,
+  txn,
 } from "./helpers.js";
 
 function setup(data = baseData(), { config = makeConfig(), route = makeRoute(data) } = {}) {
@@ -162,7 +164,7 @@ test("subscriptions_summary counts by status, app and interval and computes mrr 
   assert.equal(summary.total, 7);
   assert.deepEqual(summary.byStatus, { active: 3, trialing: 1, canceled: 1, incomplete_expired: 1, past_due: 1 });
   const indigo = summary.byApp.find((item) => item.app === "indigo");
-  assert.deepEqual(indigo, { app: "indigo", project: "proj-img", total: 3, byStatus: { active: 1, canceled: 1, incomplete_expired: 1 } });
+  assert.deepEqual(indigo, { app: "indigo", project: "proj-img", total: 3, pastDue: 0, byStatus: { active: 1, canceled: 1, incomplete_expired: 1 } });
   const month = summary.byInterval.find((item) => item.interval === "month");
   assert.equal(month.subscriptions, 4);
   assert.deepEqual(summary.byInterval.find((item) => item.interval === "week"), { interval: "week", intervalCount: 2, subscriptions: 1 });
@@ -266,4 +268,27 @@ test("tool outputs and errors never carry Stripe free text or customer ids", asy
   assert.equal(entry.error, "stripe error 500");
   const none = await failing.server.call("list_accounts");
   assert.equal(parseText(none).accounts[0].error, "stripe error 500");
+});
+
+test("subscriptions_summary counts past_due separately and documents that mrr is active only", async () => {
+  const { server } = setup();
+  const [summary] = parseText(await server.call("subscriptions_summary")).accounts;
+  assert.equal(summary.pastDue, 1);
+  assert.equal(summary.byApp.find((item) => item.app === "sage").pastDue, 1);
+  assert.match(server.tools.get("subscriptions_summary").description, /MRR counts active \(paying\) subscriptions only/);
+  assert.match(server.tools.get("subscriptions_summary").description, /trialing and past_due are not in MRR/);
+});
+
+test("records without a currency are left out with a note instead of producing a null dimension", async () => {
+  const data = baseData();
+  data.transactions.push(txn("txn_nc", "2026-11-16T10:00:00Z", "charge", 100, 5, null, chargeObject("ch_nc", { metadata: { appId: "sage" } })));
+  data.subscriptions.push({ ...data.subscriptions[0], id: "sub_nc", currency: null, items: { data: [{ price: { unit_amount: 100, recurring: { interval: "month" } }, quantity: 1 }] } });
+  const { server } = setup(data);
+  const [revenue] = parseText(await server.call("revenue_summary", { from: "2026-11-01", to: "2026-11-18", groupBy: "month" })).accounts;
+  assert.ok(revenue.notes.includes("1 balance transaction without a currency were left out"));
+  assert.ok(revenue.rows.every((row) => /^[A-Z]{3}$/.test(row.currency)));
+  const [summary] = parseText(await server.call("subscriptions_summary")).accounts;
+  assert.ok(summary.notes.includes("1 subscription without a currency were left out of mrr"));
+  assert.ok(summary.mrr.every((row) => /^[A-Z]{3}$/.test(row.currency)));
+  assert.equal(summary.total, 8);
 });

@@ -89,6 +89,7 @@ export function registerTools(server, { config, clients, now = () => new Date() 
         const accounts = await perAccount(account, async (entry, client) => {
           const data = await collectRevenue(client, config, range, groupBy);
           const notes = [...data.warnings];
+          if (data.noCurrency > 0) notes.push(`${data.noCurrency} balance transaction${data.noCurrency === 1 ? "" : "s"} without a currency were left out`);
           if (data.truncated) notes.push(`balance transaction list truncated after ${data.transactionCount} items, older periods are partial`);
           const ignored = ignoredNote(data.ignored);
           if (ignored !== null) notes.push(ignored);
@@ -166,7 +167,7 @@ export function registerTools(server, { config, clients, now = () => new Date() 
 
   server.tool(
     "subscriptions_summary",
-    "Subscription health: counts by status, by app and by price interval, and MRR per currency per app from active and trialing items (unit_amount x quantity normalized to a month; discounts are not applied). Amounts in major units.",
+    "Subscription health: counts by status, by app and by price interval, and MRR per currency per app. MRR counts active (paying) subscriptions only; trialing and past_due are not in MRR and are counted separately (unit_amount x quantity normalized to a month; discounts are not applied; mrr is null when an active price is tiered, metered or has no unit amount). Amounts in major units.",
     { account: accountArg },
     async ({ account }) => {
       try {

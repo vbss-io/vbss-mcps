@@ -147,3 +147,25 @@ test("errorClass reports only a class, the permission and never Stripe's text", 
   assert.equal(errorClass(make(undefined)), "network error");
   assert.equal(errorClass(new Error("Invalid from: 'x' cus_1")), "Invalid from: 'x' [REDACTED]");
 });
+
+test("dayStartMs finds the first instant of the local day, including DST at midnight", () => {
+  assert.equal(new Date(dayStartMs("2026-11-01", "America/Sao_Paulo")).toISOString(), "2026-11-01T03:00:00.000Z");
+  assert.equal(new Date(dayStartMs("2026-02-15", "America/Sao_Paulo")).toISOString(), "2026-02-15T03:00:00.000Z");
+  assert.equal(new Date(dayStartMs("2026-09-05", "America/Santiago")).toISOString(), "2026-09-05T04:00:00.000Z");
+  assert.equal(new Date(dayStartMs("2026-09-06", "America/Santiago")).toISOString(), "2026-09-06T04:00:00.000Z");
+  assert.equal(new Date(dayStartMs("2026-09-07", "America/Santiago")).toISOString(), "2026-09-07T03:00:00.000Z");
+  assert.equal(new Date(dayStartMs("2026-06-10", "Asia/Kolkata")).toISOString(), "2026-06-09T18:30:00.000Z");
+  assert.equal(new Date(dayStartMs("2026-06-10", "UTC")).toISOString(), "2026-06-10T00:00:00.000Z");
+});
+
+test("dayStartMs is the first instant of its local day for every day of a DST year", () => {
+  for (const zone of ["America/Santiago", "America/Sao_Paulo", "Europe/Lisbon", "Australia/Lord_Howe"]) {
+    let day = "2026-01-01";
+    for (let index = 0; index < 365; index += 1) {
+      const start = dayStartMs(day, zone);
+      assert.equal(dayOf(start, zone), day, `${zone} ${day}`);
+      assert.ok(dayOf(start - 1000, zone) < day, `${zone} ${day} previous second`);
+      day = addDays(day, 1);
+    }
+  }
+});
