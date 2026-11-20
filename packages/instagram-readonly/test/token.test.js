@@ -135,7 +135,7 @@ test("a refresh that fails for a reason other than an invalid token keeps the ex
   assert.equal(refreshCalls(ctx).length, 2);
   assert.equal(retried.refreshed, true);
   assert.equal(retried.refreshError, null);
-  assert.deepEqual(viewOf(ctx).refresh, ["1", "1.failed", "1.retry"]);
+  assert.deepEqual(viewOf(ctx).refresh, ["1", "1.failed", "1.retry1"]);
 });
 
 test("a second failed attempt is claimed under a numbered retry name", async () => {
@@ -147,7 +147,7 @@ test("a second failed attempt is claimed under a numbered retry name", async () 
   await ctx.tokens.ensureFresh(account);
   advance(ctx, REFRESH_RETRY_MS + 1000);
   await ctx.tokens.ensureFresh(account);
-  assert.deepEqual(viewOf(ctx).refresh, ["1", "1.failed", "1.retry", "1.retry2"]);
+  assert.deepEqual(viewOf(ctx).refresh, ["1", "1.failed", "1.retry1", "1.retry2"]);
   assert.equal(refreshCalls(ctx).length, 3);
 });
 
@@ -157,7 +157,7 @@ test("a claim whose winner died is retried once after two minutes and a young cl
   const session = await dead.tokens.ensureFresh(account);
   assert.equal(session.refreshed, true);
   assert.equal(refreshCalls(dead).length, 1);
-  assert.deepEqual(viewOf(dead).refresh, ["1", "1.retry"]);
+  assert.deepEqual(viewOf(dead).refresh, ["1", "1.retry1"]);
   const young = makeContext(healthyRoute, { files: { ...stateWith({ ageMs: 50 * DAY, remainingMs: 10 * DAY }), [at("refresh", "ridgeline", "1")]: "{}" } });
   young.fs.mtimes.set(at("refresh", "ridgeline", "1"), NOW.getTime() - 30000);
   const waited = await young.tokens.ensureFresh(account);
@@ -287,7 +287,7 @@ test("seeds: a seed marker whose adopter died before creating the token is rescu
   dead.fs.mtimes.set(marker, NOW.getTime() - CLAIM_DEAD_MS - 1000);
   const session = await dead.tokens.ensureFresh(account);
   assert.equal(session.token, SEED);
-  assert.ok(dead.fs.files.has(`${marker}.retry`));
+  assert.ok(dead.fs.files.has(`${marker}.retry1`));
   assert.equal(JSON.parse(dead.fs.files.get(marker)).seq, 1);
 });
 

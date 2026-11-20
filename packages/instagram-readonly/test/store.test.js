@@ -197,18 +197,24 @@ test("history: one file per day, rewritten in place, listed, read and capped", a
   assert.equal(days.at(-1), "2030-01-01");
 });
 
-test("daily cache merges per day and keeps the newest days", async () => {
+test("daily cache keeps one file per metric per day and prunes the oldest days", async () => {
   const { store, fs } = make();
-  await store.mergeDailyCache("acc", { "2026-11-01": { reach: 1 } });
-  await store.mergeDailyCache("acc", { "2026-11-01": { views: 2 } });
-  assert.deepEqual(await store.readDailyCache("acc", ["2026-11-01", "2026-11-02"]), { "2026-11-01": { reach: 1, views: 2 } });
-  fs.files.set(at("cache", "acc", "daily", "2026-11-05.json"), "[]");
-  assert.deepEqual(await store.readDailyCache("acc", ["2026-11-05"]), {});
-  for (let index = 0; index < DAILY_CACHE_CAP_DAYS + 3; index++) {
-    fs.files.set(at("cache", "cap", "daily", `${addDays("2025-01-01", index)}.json`), "{}");
+  await store.writeDailyValue("acc", "reach", "2026-11-01", 1);
+  await store.writeDailyValue("acc", "views", "2026-11-01", 2);
+  assert.equal(await store.readDailyValue("acc", "reach", "2026-11-01"), 1);
+  assert.equal(await store.readDailyValue("acc", "views", "2026-11-01"), 2);
+  assert.equal(await store.readDailyValue("acc", "views", "2026-11-02"), undefined);
+  assert.deepEqual((await fs.readdir(at("cache", "acc", "daily"))).sort(), ["2026-11-01.reach.json", "2026-11-01.views.json"]);
+  fs.files.set(at("cache", "acc", "daily", "2026-11-05.reach.json"), "[]");
+  assert.equal(await store.readDailyValue("acc", "reach", "2026-11-05"), undefined);
+  const writes = fs.ops.filter((op) => op[0] === "writeFile").length;
+  assert.equal(writes, 2);
+  for (let index = 0; index < DAILY_CACHE_CAP_DAYS * 8 + 3; index++) {
+    fs.files.set(at("cache", "cap", "daily", `${addDays("2025-01-01", Math.floor(index / 8))}.m${index % 8}.json`), "{}");
   }
-  await store.mergeDailyCache("cap", { "2030-01-01": { reach: 1 } });
-  assert.equal((await fs.readdir(at("cache", "cap", "daily"))).length, DAILY_CACHE_CAP_DAYS);
+  await store.writeDailyValue("cap", "reach", "2030-01-01", 1);
+  await store.pruneDailyCache("cap");
+  assert.equal((await fs.readdir(at("cache", "cap", "daily"))).length, DAILY_CACHE_CAP_DAYS * 8);
 });
 
 test("media cache stores rows per media, skips unsafe ids and drops the oldest beyond the cap", async () => {
@@ -358,9 +364,8 @@ test("a missing or unreadable legacy file imports nothing and still marks the im
 test("importLegacy ignores states without accounts and tokens without values", async () => {
   const calls = [];
   const raw = {
-    createToken: async (...args) => calls.push(["token", ...args]),
+    createTokenAt: async (...args) => calls.push(["token", ...args]),
     exclusive: async (...args) => calls.push(["seed", ...args]),
-    writeJson: async (...args) => calls.push(["write", ...args]),
   };
   await importLegacy(raw, null);
   await importLegacy(raw, { accounts: [] });

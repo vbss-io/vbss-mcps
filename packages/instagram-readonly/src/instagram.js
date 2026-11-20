@@ -183,7 +183,7 @@ export async function fetchDailyMetric(client, { token, userId, metric, from, to
   const days = new Map();
   const finalBefore = addDays(today, -2);
   for (const day of daysBetween(from, to)) {
-    const cached = cache.get(day);
+    const cached = await cache.get(day);
     if (cached !== undefined) {
       days.set(day, cached);
       continue;
@@ -191,7 +191,7 @@ export async function fetchDailyMetric(client, { token, userId, metric, from, to
     const value = await fetchDayTotal(client, { token, userId, metric, day, timeZone });
     if (value === null) continue;
     days.set(day, value);
-    if (day < finalBefore) cache.set(day, value);
+    if (day < finalBefore) await cache.set(day, value);
   }
   return { days, source: "per_day_total" };
 }

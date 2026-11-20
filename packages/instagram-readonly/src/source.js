@@ -77,6 +77,7 @@ async function checkAccount(ctx, account, now, today) {
       credential = session.credential;
       facts[`${prefix}.token.expiryKnown`] = session.expiryKnown;
       facts[`${prefix}.token.refreshed`] = session.refreshed;
+      facts[`${prefix}.token.refreshDiscarded`] = session.refreshDiscarded;
       if (session.refreshError !== null) {
         facts[`${prefix}.token.refreshError`] = session.refreshError;
         problems.push(`${account.key}/${account.project}: token refresh failed: ${session.refreshError}`);
@@ -176,8 +177,7 @@ async function collectDaily(ctx, account, token, userId, range, today, notes, la
   const results = new Map();
   const secrets = secretsOf(ctx.config);
   const timeZone = ctx.config.timezone;
-  const cacheState = await ctx.store.readDailyCache(account.key, daysBetween(range.from, range.to));
-  const fresh = {};
+  let wroteCache = false;
   for (const item of DAILY_METRICS) {
     const available = availableDailyRange(item.apiMetric, today);
     const from = range.from > available.min ? range.from : available.min;
@@ -188,9 +188,10 @@ async function collectDaily(ctx, account, token, userId, range, today, notes, la
     if (to < from) continue;
     const flag = `ts-refused-${item.apiMetric}`;
     const cache = {
-      get: (day) => cacheState[day]?.[item.apiMetric],
-      set: (day, value) => {
-        fresh[day] = { ...(fresh[day] ?? {}), [item.apiMetric]: value };
+      get: (day) => ctx.store.readDailyValue(account.key, item.apiMetric, day),
+      set: async (day, value) => {
+        wroteCache = true;
+        await ctx.store.writeDailyValue(account.key, item.apiMetric, day, value);
       },
       skipTimeSeries: await ctx.store.hasFlag(account.key, flag),
       onTimeSeriesRefused: () => ctx.store.setFlag(account.key, flag),
@@ -204,7 +205,7 @@ async function collectDaily(ctx, account, token, userId, range, today, notes, la
       notes.push(`${label}: ${item.metric} query failed: ${messageOf(error, secrets)}`);
     }
   }
-  if (Object.keys(fresh).length > 0) await ctx.store.mergeDailyCache(account.key, fresh);
+  if (wroteCache) await ctx.store.pruneDailyCache(account.key);
   return results;
 }
 

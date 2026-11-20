@@ -146,7 +146,7 @@ const SCENARIOS = {
     assertClean(dir, result);
     assert.equal(result.refreshes.length, 1, "a dead claim is retried at most once");
     const chain = readChain(dir);
-    assert.deepEqual(chain.refresh, ["1", "1.retry"]);
+    assert.deepEqual(chain.refresh, ["1", "1.retry1"]);
     assert.equal(chain.tokens.length, 2);
     assert.equal(chain.tokens[1].token, result.refreshes[0].token);
   },
@@ -163,6 +163,19 @@ const SCENARIOS = {
     assert.deepEqual(chain.invalid, ["1"]);
     assert.equal(chain.tokens.length, 2);
     assert.ok(result.done.every((item) => item.seen.every((entry) => entry.seq === 2 && entry.state === "valid" && entry.token === T2)));
+  },
+  async dueWithNewSeed(dir) {
+    seedBase(dir, { ageMs: 50 * DAY, remainingMs: 10 * DAY });
+    const result = await runWave({ dir, seed: (index) => (index % 2 === 0 ? SEED : SEED_NEW), dayBase: "2026-01-01" });
+    assertClean(dir, result);
+    const chain = readChain(dir);
+    const current = chain.tokens.at(-1);
+    assert.equal(current.token, SEED_NEW, "the new seed ends current");
+    assert.equal(current.source, "seed");
+    assert.equal(chain.tokens.filter((token) => token.tokenHash === sha(SEED_NEW)).length, 1);
+    assert.ok(result.refreshes.length <= 1);
+    for (const token of chain.tokens.filter((item) => item.source === "refresh")) assert.equal(token.seq, token.fromSeq + 1);
+    assert.deepEqual(chain.invalid, []);
   },
   async mixedSeeds(dir) {
     seedBase(dir, { ageMs: 5 * DAY, remainingMs: 40 * DAY });
@@ -181,23 +194,30 @@ const SCENARIOS = {
   },
 };
 
+async function loop(names, rounds) {
+  for (let round = 0; round < rounds; round++) {
+    const name = names[round % names.length];
+    const dir = path.join(HERE, `.tmp-xproc-${randomBytes(4).toString("hex")}`);
+    mkdirSync(dir);
+    try {
+      await SCENARIOS[name](dir);
+    } catch (error) {
+      error.message = `round ${round} (${name}): ${error.message}`;
+      throw error;
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  }
+}
+
 test(
   "real processes: eight workers over many rounds rotate once, retry a dead claim once, ignore stale invalidations, never flip seeds and lose no history",
   { timeout: 600000 },
   async () => {
-    const names = Object.keys(SCENARIOS);
-    for (let round = 0; round < ROUNDS; round++) {
-      const name = names[round % names.length];
-      const dir = path.join(HERE, `.tmp-xproc-${randomBytes(4).toString("hex")}`);
-      mkdirSync(dir);
-      try {
-        await SCENARIOS[name](dir);
-      } catch (error) {
-        error.message = `round ${round} (${name}): ${error.message}`;
-        throw error;
-      } finally {
-        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-      }
-    }
+    await loop(Object.keys(SCENARIOS), 30);
   }
 );
+
+test("real processes: with the old token due, half the workers on the old seed and half on a new one, the new seed always ends current", { timeout: 600000 }, async () => {
+  await loop(["dueWithNewSeed"], 32);
+});

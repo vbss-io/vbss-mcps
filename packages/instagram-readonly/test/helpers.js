@@ -201,7 +201,10 @@ export function viewOf(ctx, key = "ridgeline") {
     flags: under("flags", key).map(([name]) => name.replace(/\.json$/, "")),
   };
   for (const [name, raw] of under("history", key)) if (name.endsWith(".json")) view.history[name.slice(0, -5)] = parse(raw);
-  for (const [name, raw] of under("cache", key, "daily")) view.daily[name.slice(0, -5)] = parse(raw);
+  for (const [name, raw] of under("cache", key, "daily")) {
+    const match = /^(\d{4}-\d{2}-\d{2})\.(.+)\.json$/.exec(name);
+    if (match) view.daily[match[1]] = { ...(view.daily[match[1]] ?? {}), [match[2]]: parse(raw)?.value };
+  }
   for (const [name, raw] of under("cache", key, "media")) view.media[name.slice(0, -5)] = parse(raw);
   return view;
 }
@@ -229,7 +232,9 @@ export function validState({ history = {}, daily = {}, media = {}, key = "ridgel
     ...seedMarker({ key, seed }),
   };
   for (const [day, row] of Object.entries(history)) files[at("history", key, `${day}.json`)] = JSON.stringify(row);
-  for (const [day, row] of Object.entries(daily)) files[at("cache", key, "daily", `${day}.json`)] = JSON.stringify(row);
+  for (const [day, row] of Object.entries(daily)) {
+    for (const [metric, value] of Object.entries(row)) files[at("cache", key, "daily", `${day}.${metric}.json`)] = JSON.stringify({ value });
+  }
   for (const [id, row] of Object.entries(media)) files[at("cache", key, "media", `${id}.json`)] = JSON.stringify(row);
   return files;
 }
