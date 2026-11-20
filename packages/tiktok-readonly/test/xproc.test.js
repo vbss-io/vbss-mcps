@@ -133,7 +133,7 @@ function assertExactSuccessors(chain) {
 
 function expiredClaim(dir, rel) {
   const target = put(dir, rel, { at: "earlier" });
-  const old = new Date(Date.now() - 10 * MIN);
+  const old = new Date(Date.now() - 15 * MIN);
   utimesSync(target, old, old);
 }
 
@@ -194,6 +194,18 @@ const SCENARIOS = {
     assert.deepEqual(chain.invalid, ["1"]);
     assert.equal(chain.tokens.length, 1);
     assert.ok(result.done.every((item) => item.seen.every((entry) => entry.state === "expired" && entry.accessToken === null)));
+  },
+  async seedAfterAuth(dir) {
+    put(dir, "tokens/acc/000001.json", tokenRow(R1, { accessMs: 5 * 3600000 }));
+    const result = await runWave({ dir, seed: SEED });
+    assertClean(dir, result);
+    assert.equal(result.refreshes.length, 0, "an env seed never triggers a refresh over a valid chain");
+    const chain = readChain(dir);
+    assert.equal(chain.tokens.length, 1);
+    assert.equal(chain.tokens[0].source, "auth");
+    assert.deepEqual(chain.seeds, [sha256(SEED)]);
+    assert.equal(JSON.parse(readFileSync(path.join(dir, "seeds", "acc", sha256(SEED)), "utf8")).seq, null);
+    assert.ok(result.done.every((item) => item.errors.length === 0 && item.seen.every((entry) => entry.seq === 1)));
   },
   async seedRace(dir) {
     const result = await runWave({ dir, seed: SEED });

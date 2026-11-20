@@ -477,3 +477,54 @@ test("a month entirely after today is unknown, never 0 or partial", async () => 
   const todayOnly = await collectSourceSnapshot(ctx, { from: "2026-11-18", to: "2026-11-18" }, NOW);
   assert.deepEqual(findSeries(todayOnly, "retro", "videos_published").points[0], { from: "2026-11-18", to: "2026-11-18", value: 0, completeness: "partial" });
 });
+
+function backingOff(extra = {}) {
+  const ctx = makeContext(route(), {
+    accounts: ONE,
+    state: validState({ retro: { accessToken: ACCESS, accessExpiresAt: iso(NOW.getTime() - 1000), refreshToken: REFRESH, refreshExpiresAt: row().refreshExpiresAt } }),
+    ...extra,
+  });
+  ctx.fs.files.set(at("refresh", "retro", "1"), "{}");
+  ctx.fs.mtimes.set(at("refresh", "retro", "1"), ctx.clock.ms - 60 * 60000);
+  ctx.fs.files.set(at("refresh", "retro", "1.failed"), JSON.stringify({ attempt: 0, at: "x", error: "HTTP 429: slow down" }));
+  ctx.fs.mtimes.set(at("refresh", "retro", "1.failed"), ctx.clock.ms - 1000);
+  return ctx;
+}
+
+test("while a refresh is backing off the credential is unknown with the next attempt time, never valid", async () => {
+  const ctx = backingOff();
+  const health = await collectSourceHealth(ctx, NOW);
+  assertHealthShape(health);
+  assert.equal(health.ok, false);
+  assert.equal(health.credential.state, "unknown");
+  assert.equal(health.details["account.retro.credential"], "unknown");
+  assert.equal(health.details["account.retro.reachable"], false);
+  assert.match(health.problems[0], /pending \(HTTP 429: slow down, next attempt at 2026-11-18T12:04:59\.000Z\): no TikTok call was made/);
+  assert.equal(ctx.calls.length, 0);
+});
+
+test("a snapshot with a pending refresh skips the video list, keeps one note and answers unknown", async () => {
+  const ctx = backingOff();
+  const snapshot = await collectSourceSnapshot(ctx, { from: "2026-10-01", to: "2026-11-18" }, NOW);
+  assertSnapshotShape(snapshot);
+  assert.equal(ctx.calls.length, 0);
+  assert.equal(snapshot.notes.filter((note) => note.includes("stats query failed")).length, 1);
+  assert.ok(!snapshot.notes.some((note) => note.includes("video list query failed")));
+  assert.ok(findSeries(snapshot, "retro", "video_views").points.every((point) => point.value === null));
+});
+
+test("a snapshot resolves the token once per account, however many pages it reads", async () => {
+  const pages = Array.from({ length: 10 }, (_, index) => ({ videos: [video(`2026-11-${String(17 - index).padStart(2, "0")}T10:00:00Z`)], cursor: index + 1, has_more: true }));
+  const ctx = makeContext(route({ pages }), { accounts: ONE });
+  await collectSourceSnapshot(ctx, { from: "2026-08-01", to: "2026-11-18" }, NOW);
+  assert.equal(ctx.calls.filter((call) => call.path === "/v2/video/list/").length, 10);
+  assert.equal(ctx.fs.ops.filter((op) => op[0] === "readdir" && op[1] === at("tokens", "retro")).length, 1);
+});
+
+test("a credential failure in a snapshot note names the auth helper exactly once", async () => {
+  const missing = makeContext(route(), { accounts: ONE, state: null });
+  const snapshot = await collectSourceSnapshot(missing, { from: "2026-10-01", to: "2026-11-18" }, NOW);
+  const notes = snapshot.notes.filter((note) => note.includes("auth helper"));
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].split("auth helper").length - 1, 1);
+});

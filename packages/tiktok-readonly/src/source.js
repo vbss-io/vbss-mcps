@@ -26,12 +26,16 @@ const MONTHLY_METRICS = [
   { metric: "video_shares", unit: "shares", field: "share_count" },
 ];
 
+function isPending(error) {
+  return error?.code === "refresh_pending";
+}
+
 function isCredentialFailure(error) {
   return isExpiredCredential(error) || error?.code === "credential_missing" || error?.code === "credential_expired";
 }
 
-async function readTotals(ctx, account, day) {
-  const stats = await ctx.api.fetchUserStats(account.key);
+async function readTotals(ctx, account, day, session = null) {
+  const stats = await ctx.api.fetchUserStats(account.key, session);
   if (REQUIRED_TOTALS.some((field) => stats[field] === null)) {
     throw new Error("user info did not return the stats fields: check that the user.info.stats scope was granted");
   }
@@ -88,7 +92,9 @@ async function checkAccount(ctx, account, now, today) {
       assessment = { state: "expired", expiresAt: assessment.expiresAt };
       facts[`${prefix}.credential`] = "expired";
       problems.push(`${label}: credential rejected by TikTok: ${authHint(account)}`);
-    } else if (error?.code === "refresh_pending") {
+    } else if (isPending(error)) {
+      assessment = { state: "unknown", expiresAt: assessment.expiresAt };
+      facts[`${prefix}.credential`] = "unknown";
       problems.push(`${label}: ${message}`);
     } else if (isScopeError(error)) {
       problems.push(`${label}: a required scope is not granted: authorize user.info.stats and video.list again with the auth helper`);
@@ -222,13 +228,15 @@ async function accountSeries(ctx, account, range, windows, days, now, today, not
   const label = `${account.key}/${account.project}`;
   const secrets = ctx.config.secrets;
   const timeZone = ctx.config.timezone;
-  let credentialFailed = false;
+  let skipVideos = false;
+  const session = ctx.tokens.openSession(account);
   try {
-    await readTotals(ctx, account, today);
+    await readTotals(ctx, account, today, session);
   } catch (error) {
-    credentialFailed = isCredentialFailure(error);
-    const hint = credentialFailed ? `, ${authHint(account)}` : "";
-    notes.push(`${label}: stats query failed: ${messageOf(error, secrets)}${hint}`);
+    skipVideos = isCredentialFailure(error) || isPending(error);
+    const message = messageOf(error, secrets);
+    const hint = isCredentialFailure(error) && !message.includes("auth helper") ? `, ${authHint(account)}` : "";
+    notes.push(`${label}: stats query failed: ${message}${hint}`);
   }
   let history = {};
   try {
@@ -238,7 +246,7 @@ async function accountSeries(ctx, account, range, windows, days, now, today, not
     notes.push(`${label}: history unavailable: ${messageOf(error, secrets)}`);
   }
   const series = dailySeries(account, history, days, today);
-  if (credentialFailed) {
+  if (skipVideos) {
     return [...series, ...unknownContentSeries(account, windows)];
   }
   try {
@@ -246,7 +254,7 @@ async function accountSeries(ctx, account, range, windows, days, now, today, not
       limit: 20,
       maxPages: 10,
       stopBeforeMs: Date.parse(`${range.from}T00:00:00.000Z`) - UTC_SLACK_MS,
-    });
+    }, session);
     const truncated = result.hasMore && !result.boundReached;
     const oldest = result.videos.reduce((min, video) => Math.min(min, Date.parse(video.create_time)), Infinity);
     const oldestDay = result.videos.length > 0 ? localDay(new Date(oldest), timeZone) : null;

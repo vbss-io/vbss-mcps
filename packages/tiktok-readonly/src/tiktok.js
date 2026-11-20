@@ -78,8 +78,13 @@ export function createTiktokApi({ config, tokens, client }) {
     return account;
   }
 
-  function fetchUserStats(key) {
-    return tokens.withToken(accountOf(key), async (token) => {
+  function runner(key, session) {
+    const account = accountOf(key);
+    return session ? session.run : (call) => tokens.withToken(account, call);
+  }
+
+  function fetchUserStats(key, session = null) {
+    return runner(key, session)(async (token) => {
       const payload = await client.request("GET", "/v2/user/info/", {
         query: { fields: USER_FIELDS.join(",") },
         headers: { Authorization: `Bearer ${token}` },
@@ -90,8 +95,8 @@ export function createTiktokApi({ config, tokens, client }) {
     });
   }
 
-  async function fetchVideos(key, { limit = MAX_PAGE_SIZE, cursor = null, maxPages = 1, stopBeforeMs = null } = {}) {
-    const account = accountOf(key);
+  async function fetchVideos(key, { limit = MAX_PAGE_SIZE, cursor = null, maxPages = 1, stopBeforeMs = null } = {}, session = null) {
+    const run = runner(key, session);
     const pageSize = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
     const pageLimit = Math.min(Math.max(1, maxPages), MAX_PAGES);
     const videos = [];
@@ -104,7 +109,7 @@ export function createTiktokApi({ config, tokens, client }) {
     while (pages < pageLimit) {
       const body = { max_count: pageSize };
       if (next !== null) body.cursor = next;
-      const payload = await tokens.withToken(account, (token) =>
+      const payload = await run((token) =>
         client.request("POST", "/v2/video/list/", {
           query: { fields: VIDEO_FIELDS.join(",") },
           headers: { Authorization: `Bearer ${token}` },
