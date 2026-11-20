@@ -13,12 +13,13 @@ import {
   mediaInsightsBody,
   mediaItem,
   NOW,
-  seededState,
   SEED,
-  sha,
-  stateOf,
+  seedMarker,
+  tokenFile,
+  totalBody,
   USER_ID,
   validState,
+  viewOf,
   withRoute,
 } from "./helpers.js";
 
@@ -49,7 +50,7 @@ test("a daily snapshot over 35 days with 30 posts stays far below 100 calls and 
   assert.equal(postInsightCalls(ctx).length, 30);
   assert.ok(coldCalls < 100, `cold snapshot used ${coldCalls} calls`);
   assert.equal(coldCalls, 1 + 5 + 1 + 30);
-  const cache = stateOf(ctx).accounts.ridgeline.mediaCache;
+  const cache = viewOf(ctx).media;
   assert.equal(Object.keys(cache).length, 24);
   assert.ok(!("m1" in cache));
   assert.ok("m7" in cache);
@@ -78,15 +79,11 @@ test("cached post insights are refreshed at most weekly", async () => {
 
 test("posts newer than a week are never served from the cache", async () => {
   const stale = { fetchedAt: new Date(NOW.getTime() - DAY).toISOString(), publishedAt: "2026-11-16T10:00:00.000Z", values: { reach: 1, views: 1, total_interactions: 1 } };
-  const ctx = makeContext(withRoute(mediaRoute([mediaItem("m1", "2026-11-16T10:00:00+0000")])), {
-    files: seededState({
-      ridgeline: { ...JSON.parse(Object.values(validState())[0]).accounts.ridgeline, mediaCache: { m1: stale } },
-    }),
-  });
+  const ctx = makeContext(withRoute(mediaRoute([mediaItem("m1", "2026-11-16T10:00:00+0000")])), { files: validState({ media: { m1: stale } }) });
   const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
   assert.equal(postInsightCalls(ctx).length, 1);
   assert.equal(findSeries(snapshot, "post_reach").points.at(-1).value, 100);
-  assert.ok(!("m1" in stateOf(ctx).accounts.ridgeline.mediaCache) || stateOf(ctx).accounts.ridgeline.mediaCache.m1.values.reach === 1);
+  assert.equal(viewOf(ctx).media.m1.values.reach, 1);
 });
 
 test("only posts published inside the requested window get insight calls", async () => {
@@ -112,10 +109,11 @@ test("once the combined call is refused for a media type the per-metric calls ar
   assert.equal(calls.length, 1 + 3 * 6);
   assert.equal(calls.filter((call) => call.query.metric.includes(",")).length, 1);
   assert.equal(findSeries(snapshot, "post_reach").points.at(-1).value, 18);
-  assert.equal(ctx.splitTypes.size, 1);
-  const again = await collectSourceSnapshot(ctx, RANGE, NOW);
-  assert.ok(again.series.length > 0);
-  assert.equal(postInsightCalls(ctx).filter((call) => call.query.metric.includes(",")).length, 1);
+  assert.equal(viewOf(ctx).flags.filter((name) => name.startsWith("split-")).length, 1);
+  const other = makeContext(route, { sharedFiles: ctx.fs.files, sharedDirs: ctx.fs.dirs, clock: ctx.clock });
+  ctx.clock.now = new Date(NOW.getTime() + 8 * DAY);
+  await collectSourceSnapshot(other, RANGE, ctx.clock.now);
+  assert.equal(postInsightCalls(other).filter((call) => call.query.metric.includes(",")).length, 0);
 });
 
 test("a media type that does not need the split keeps using the combined call", async () => {
@@ -143,9 +141,7 @@ test("health: a seed seen less than 24 hours ago has an unknown expiry and no pr
 
 test("health: a failed first refresh leaves the credential unknown with a problem and retries at most once per hour", async () => {
   const route = withRoute((call) => (call.path === "/refresh_access_token" ? igFail(500, `down access_token=${SEED}`, { code: 1 }) : undefined));
-  const files = seededState({
-    ridgeline: { token: SEED, seedHash: sha(SEED), obtainedAt: new Date(NOW.getTime() - 2 * DAY).toISOString(), expiresAt: null, expiryKnown: false },
-  });
+  const files = { ...tokenFile({ token: SEED, source: "seed", ageMs: 2 * DAY, remainingMs: null }), ...seedMarker() };
   const ctx = makeContext(route, { files });
   const first = await collectSourceHealth(ctx, NOW);
   assertHealthShape(first);
@@ -162,4 +158,42 @@ test("health: a failed first refresh leaves the credential unknown with a proble
   ctx.clock.now = new Date(NOW.getTime() + 61 * 60 * 1000);
   await collectSourceHealth(ctx, ctx.clock.now);
   assert.equal(refreshes(), 2);
+});
+
+const DOCUMENTED = withRoute(mediaRoute(posts(30)), (call) => {
+  if (call.path !== `/v27.0/${USER_ID}/insights`) return undefined;
+  const { metric, metric_type: type } = call.query;
+  if (type === "time_series" && metric !== "reach" && metric !== "follower_count") return igFail(400, `metric_type time_series is not supported for ${metric}`);
+  if (type === "total_value") return json(totalBody(metric, 5));
+  return undefined;
+});
+
+test("under the documented API (time series only for reach and follower_count) the first snapshot is a one-off of about 127 calls and the daily ones about 19", async () => {
+  const ctx = makeContext(DOCUMENTED, { files: validState() });
+  const cold = await collectSourceSnapshot(ctx, RANGE, NOW);
+  const coldCalls = ctx.calls.length;
+  assert.equal(coldCalls, 1 + 2 + 3 * (1 + 30) + 1 + 30);
+  assert.deepEqual(viewOf(ctx).flags.filter((name) => name.startsWith("ts-refused-")).sort(), ["ts-refused-accounts_engaged", "ts-refused-total_interactions", "ts-refused-views"]);
+  assert.equal(findSeries(cold, "views").points.filter((point) => point.value === 5).length, 30);
+  const mark = ctx.calls.length;
+  const warm = await collectSourceSnapshot(ctx, RANGE, NOW);
+  const warmCalls = ctx.calls.length - mark;
+  assert.equal(warmCalls, 1 + 2 + 3 * 3 + 1 + 6);
+  assert.ok(!ctx.calls.slice(mark).some((call) => call.query.metric_type === "time_series" && call.query.metric === "views"));
+  assert.equal(warm.revision, cold.revision);
+  const nextDay = new Date(NOW.getTime() + DAY);
+  ctx.clock.now = nextDay;
+  const before = ctx.calls.length;
+  await collectSourceSnapshot(ctx, { from: "2026-10-16", to: "2026-11-19" }, nextDay);
+  assert.ok(ctx.calls.length - before <= 25, `next day used ${ctx.calls.length - before} calls`);
+});
+
+test("a time series refusal is probed again after the flag expires", async () => {
+  const ctx = makeContext(DOCUMENTED, { files: validState() });
+  await collectSourceSnapshot(ctx, RANGE, NOW);
+  ctx.clock.now = new Date(NOW.getTime() + 8 * DAY);
+  const before = ctx.calls.length;
+  await collectSourceSnapshot(ctx, RANGE, ctx.clock.now);
+  const probes = ctx.calls.slice(before).filter((call) => call.query.metric_type === "time_series" && call.query.metric === "views");
+  assert.equal(probes.length, 1);
 });

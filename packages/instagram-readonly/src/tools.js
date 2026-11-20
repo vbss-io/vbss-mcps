@@ -11,7 +11,7 @@ import {
   resolveInsightsWindow,
 } from "./instagram.js";
 import { collectSourceHealth, collectSourceSnapshot } from "./source.js";
-import { dayInZone, errorResult, messageOf, normalizeDay, textResult, toEpochSeconds, truncatedResult, zonedDayStartMs } from "./util.js";
+import { dayInZone, errorResult, messageOf, normalizeDay, sha256, textResult, toEpochSeconds, truncatedResult, zonedDayStartMs } from "./util.js";
 
 const DEFAULT_MEDIA_METRICS = ["reach", "views", "saved", "shares", "total_interactions"];
 
@@ -136,10 +136,9 @@ export function registerTools(server, { ctx, now = () => new Date() }) {
             };
             if (wanted.length > 0) {
               try {
-                const kind = `${item.mediaType}/${item.mediaProductType}/${wanted.join(",")}`;
-                const splitTypes = (ctx.splitTypes ??= new Set());
-                const result = await fetchMediaInsights(ctx.client, { token, mediaId: item.id, metrics: wanted, split: splitTypes.has(kind) });
-                if (result.split) splitTypes.add(kind);
+                const flag = `split-${sha256(`${item.mediaType}/${item.mediaProductType}/${wanted.join(",")}`).slice(0, 16)}`;
+                const result = await fetchMediaInsights(ctx.client, { token, mediaId: item.id, metrics: wanted, split: await ctx.store.hasFlag(entry.key, flag) });
+                if (result.split) await ctx.store.setFlag(entry.key, flag);
                 row.insights = result.values;
                 row.unsupported_insights = result.unsupported;
               } catch (error) {

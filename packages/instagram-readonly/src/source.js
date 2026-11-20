@@ -9,7 +9,6 @@ import {
   MAX_MEDIA_PAGE,
   SNAPSHOT_MEDIA_METRICS,
 } from "./instagram.js";
-import { entryOf, mergeInsightsCache, mergeMediaCache, recordTotals } from "./state.js";
 import { TokenExpiredError } from "./token.js";
 import {
   addDays,
@@ -19,6 +18,7 @@ import {
   messageOf,
   monthWindows,
   parseRange,
+  sha256,
   toEpochSeconds,
   zonedDayEndMs,
   zonedDayStartMs,
@@ -82,10 +82,7 @@ async function checkAccount(ctx, account, now, today) {
         problems.push(`${account.key}/${account.project}: token refresh failed: ${session.refreshError}`);
       }
       profile = await fetchProfile(ctx.client, token);
-      await ctx.store.transaction(async (state, markDirty) => {
-        recordTotals(entryOf(state, account.key), today, profile);
-        markDirty();
-      });
+      await ctx.store.recordTotals(account.key, today, profile);
       try {
         const page = await fetchMediaPage(ctx.client, { token, userId: profile.userId, limit: 1 });
         latest = page.items[0]?.timestamp ?? null;
@@ -132,8 +129,8 @@ export async function collectSourceHealth(ctx, now = new Date()) {
   }
   let days = [];
   try {
-    const state = await ctx.store.read();
-    days = ctx.config.accounts.flatMap((account) => Object.keys(state.accounts[account.key]?.history ?? {})).sort();
+    for (const account of ctx.config.accounts) days.push(...(await ctx.store.historyDays(account.key)));
+    days.sort();
   } catch (error) {
     const message = messageOf(error, secretsOf(ctx.config));
     if (!problems.some((problem) => problem.includes(message))) problems.push(`state: ${message}`);
@@ -179,7 +176,7 @@ async function collectDaily(ctx, account, token, userId, range, today, notes, la
   const results = new Map();
   const secrets = secretsOf(ctx.config);
   const timeZone = ctx.config.timezone;
-  const cacheState = (await ctx.store.read()).accounts[account.key]?.insightsCache ?? {};
+  const cacheState = await ctx.store.readDailyCache(account.key, daysBetween(range.from, range.to));
   const fresh = {};
   for (const item of DAILY_METRICS) {
     const available = availableDailyRange(item.apiMetric, today);
@@ -189,11 +186,14 @@ async function collectDaily(ctx, account, token, userId, range, today, notes, la
       notes.push(`${label}: ${item.metric} is only available from ${available.min} to ${available.max}, other days in the window are reported as unknown`);
     }
     if (to < from) continue;
+    const flag = `ts-refused-${item.apiMetric}`;
     const cache = {
       get: (day) => cacheState[day]?.[item.apiMetric],
       set: (day, value) => {
         fresh[day] = { ...(fresh[day] ?? {}), [item.apiMetric]: value };
       },
+      skipTimeSeries: await ctx.store.hasFlag(account.key, flag),
+      onTimeSeriesRefused: () => ctx.store.setFlag(account.key, flag),
     };
     try {
       const result = await fetchDailyMetric(ctx.client, { token, userId, metric: item.apiMetric, from, to, timeZone, today }, cache);
@@ -204,17 +204,12 @@ async function collectDaily(ctx, account, token, userId, range, today, notes, la
       notes.push(`${label}: ${item.metric} query failed: ${messageOf(error, secrets)}`);
     }
   }
-  if (Object.keys(fresh).length > 0) {
-    await ctx.store.transaction(async (state, markDirty) => {
-      mergeInsightsCache(entryOf(state, account.key), fresh);
-      markDirty();
-    });
-  }
+  if (Object.keys(fresh).length > 0) await ctx.store.mergeDailyCache(account.key, fresh);
   return results;
 }
 
-function splitKey(item) {
-  return `${item.mediaType}/${item.mediaProductType}/${SNAPSHOT_MEDIA_METRICS.join(",")}`;
+function splitFlag(item) {
+  return `split-${sha256(`${item.mediaType}/${item.mediaProductType}/${SNAPSHOT_MEDIA_METRICS.join(",")}`).slice(0, 16)}`;
 }
 
 async function collectMedia(ctx, account, token, userId, range, notes, label, nowMs) {
@@ -234,7 +229,7 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
     });
     for (const item of page.items) {
       const day = dayInZone(Date.parse(item.timestamp), timeZone);
-      if (day >= range.from && day <= range.to) posts.push({ id: item.id, timestamp: item.timestamp, day, insights: null, kind: splitKey(item) });
+      if (day >= range.from && day <= range.to) posts.push({ id: item.id, timestamp: item.timestamp, day, insights: null, flag: splitFlag(item) });
     }
     after = page.nextAfter;
     if (after === null || page.items.length === 0) break;
@@ -243,9 +238,8 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
       break;
     }
   }
-  const cached = (await ctx.store.read()).accounts[account.key]?.mediaCache ?? {};
+  const cached = await ctx.store.readMediaCache(account.key, posts.map((post) => post.id));
   const fresh = {};
-  const splitTypes = (ctx.splitTypes ??= new Set());
   let withoutInsights = 0;
   for (const post of posts) {
     const finalized = nowMs - Date.parse(post.timestamp) > FINAL_POST_AGE_MS;
@@ -259,9 +253,9 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
         token,
         mediaId: post.id,
         metrics: SNAPSHOT_MEDIA_METRICS,
-        split: splitTypes.has(post.kind),
+        split: await ctx.store.hasFlag(account.key, post.flag),
       });
-      if (result.split) splitTypes.add(post.kind);
+      if (result.split) await ctx.store.setFlag(account.key, post.flag);
       post.insights = result.values;
       if (finalized) fresh[post.id] = { fetchedAt: new Date(nowMs).toISOString(), publishedAt: post.timestamp, values: result.values };
     } catch (error) {
@@ -270,12 +264,7 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
       notes.push(`${label}: insights of one post failed: ${messageOf(error, secrets)}`);
     }
   }
-  if (Object.keys(fresh).length > 0) {
-    await ctx.store.transaction(async (state, markDirty) => {
-      mergeMediaCache(entryOf(state, account.key), fresh);
-      markDirty();
-    });
-  }
+  if (Object.keys(fresh).length > 0) await ctx.store.writeMediaCache(account.key, fresh);
   if (withoutInsights > 0) notes.push(`${label}: ${withoutInsights} posts without insights are left out of the post_* sums`);
   if (truncated) notes.push(`${label}: media list truncated at ${posts.length} posts, older months are partial or unknown`);
   const oldestDay = posts.reduce((min, post) => (post.day < min ? post.day : min), "9999-12-31");
@@ -332,10 +321,7 @@ export async function collectSourceSnapshot(ctx, { from, to }, now = new Date())
     try {
       await ctx.tokens.withToken(account, async (token) => {
         const profile = await fetchProfile(ctx.client, token);
-        await ctx.store.transaction(async (state, markDirty) => {
-          recordTotals(entryOf(state, account.key), today, profile);
-          markDirty();
-        });
+        await ctx.store.recordTotals(account.key, today, profile);
         if (days.length > 0) daily = await collectDaily(ctx, account, token, profile.userId, { from: range.from, to: dayEnd }, today, notes, label);
         try {
           media = await collectMedia(ctx, account, token, profile.userId, range, notes, label, now.getTime());
@@ -349,7 +335,7 @@ export async function collectSourceSnapshot(ctx, { from, to }, now = new Date())
     }
     let history = {};
     try {
-      history = (await ctx.store.read()).accounts[account.key]?.history ?? {};
+      history = await ctx.store.readHistory(account.key, days);
     } catch (error) {
       const message = messageOf(error, secrets);
       if (!notes.some((note) => note.includes(message))) notes.push(`${label}: ${message}`);

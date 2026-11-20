@@ -24,7 +24,7 @@ Adicione no `.mcp.json` do projeto (ou no `~/.claude.json`):
         "INSTAGRAM_ACCOUNTS": "ridgeline:<uuid-do-projeto>,indigo:<uuid-do-projeto>",
         "INSTAGRAM_RIDGELINE_TOKEN": "token-longo-da-conta",
         "INSTAGRAM_INDIGO_TOKEN": "token-longo-da-conta",
-        "INSTAGRAM_STATE_FILE": "C:/caminho/absoluto/instagram-state.json",
+        "INSTAGRAM_STATE_DIR": "C:/caminho/absoluto/instagram-state",
         "INSTAGRAM_TIMEZONE": "America/Sao_Paulo"
       }
     }
@@ -37,12 +37,13 @@ No Windows, use `"command": "cmd"` e `"args": ["/c", "npx", "-y", "@vbss-ai/mcp-
 ## Variáveis de ambiente
 
 - `INSTAGRAM_ACCOUNTS` (obrigatória): lista separada por vírgula de `chave:projeto`. A chave (`[A-Za-z0-9_-]`) nomeia a conta e define a variável do token; o projeto é o id do projeto no Hub (`[A-Za-z0-9_.-]`) e vira a dimensão `project` do snapshot. Só as contas listadas são consultadas.
-- `INSTAGRAM_<CHAVE>_TOKEN` (obrigatória, uma por conta): token longo inicial gerado no painel do app Meta (`ridgeline` vira `INSTAGRAM_RIDGELINE_TOKEN`; traço na chave vira `_`). Serve só de semente: depois do primeiro uso o token vigente passa a viver no arquivo de estado.
-- `INSTAGRAM_STATE_FILE` (obrigatória): caminho absoluto de um arquivo JSON onde o MCP guarda o token rotacionado, as datas de obtenção e expiração e o histórico diário de totais. Fica fora de repositórios (contém token). A pasta do arquivo precisa existir ou ser criável (um nível).
+- `INSTAGRAM_<CHAVE>_TOKEN` (obrigatória, uma por conta): token longo gerado no painel do app Meta (`ridgeline` vira `INSTAGRAM_RIDGELINE_TOKEN`; traço na chave vira `_`). É a semente da conta: o MCP a adota na primeira vez que a vê e, depois disso, o token vigente vive no diretório de estado. Colar um token novo aqui só tem efeito na próxima partida do servidor (veja "Como o token é renovado").
+- `INSTAGRAM_STATE_DIR` (obrigatória): caminho absoluto de um diretório onde o MCP guarda tokens, histórico diário e caches (layout abaixo). Fica fora de repositórios (contém token). O diretório é criado se a pasta pai existir; o MCP nunca cria pastas acima dele.
+- `INSTAGRAM_STATE_FILE` (compatibilidade): se só ela estiver definida (caminho absoluto do arquivo JSON da versão anterior), o estado passa a viver em `<arquivo>.d` e o conteúdo do arquivo antigo é importado uma única vez (tokens, sementes já vistas, histórico e caches). O arquivo antigo não é alterado nem apagado. Com `INSTAGRAM_STATE_DIR` definida ela é ignorada.
 - `INSTAGRAM_TIMEZONE` (opcional, padrão `UTC`): fuso IANA para fechar os dias e os meses. Inválido, o servidor não sobe.
 - `INSTAGRAM_API_VERSION` (opcional, padrão `v27.0`): versão da Graph API em `graph.instagram.com`.
 
-Sem `INSTAGRAM_ACCOUNTS`, sem o token de alguma conta ou sem `INSTAGRAM_STATE_FILE` válido o servidor encerra na partida dizendo o que falta, sem repetir valores. Tokens nunca aparecem em log, resposta de tool, nota, `details` do health nem mensagem de erro (substituídos por `[REDACTED]`, inclusive `access_token=` em URLs).
+Sem `INSTAGRAM_ACCOUNTS`, sem o token de alguma conta ou sem `INSTAGRAM_STATE_DIR` (ou `INSTAGRAM_STATE_FILE`) válido o servidor encerra na partida dizendo o que falta, sem repetir valores. Tokens nunca aparecem em log, resposta de tool, nota, `details` do health nem mensagem de erro (substituídos por `[REDACTED]`, inclusive `access_token=` em URLs).
 
 ## Passo a passo: de conta comum a token
 
@@ -52,19 +53,35 @@ Sem `INSTAGRAM_ACCOUNTS`, sem o token de alguma conta ou sem `INSTAGRAM_STATE_FI
 4. Adicione a conta como Instagram tester (Funções do app, Funções, Testadores do Instagram) e aceite o convite pela própria conta (no app do Instagram, Configurações, Apps e sites, Convites de testador). Em modo de desenvolvimento só contas com função no app geram token.
 5. Nas permissões do app habilite `instagram_business_basic` (perfil, mídia e renovação do token) e `instagram_business_manage_insights` (insights).
 6. No mesmo painel clique em "Generate token" ao lado da conta, entre no Instagram quando pedido e copie o token. Esse token é longo e vale 60 dias.
-7. Cole o token em `INSTAGRAM_<CHAVE>_TOKEN` no `.mcp.json` (ou no cofre de segredos). Aponte `INSTAGRAM_STATE_FILE` para um arquivo fora do repositório.
+7. Cole o token em `INSTAGRAM_<CHAVE>_TOKEN` no `.mcp.json` (ou no cofre de segredos). Aponte `INSTAGRAM_STATE_DIR` para uma pasta fora do repositório.
 8. Chame `source_health`: grava o primeiro dia do histórico e adota a semente; a primeira renovação do token só acontece depois de 24 h.
 
 Repita por conta (`@ridgeline.example.org`, `@indigo.create`): cada uma tem seu token e sua chave.
 
 ## Como o token é renovado
 
-- O token longo vale 60 dias. `GET /refresh_access_token?grant_type=ig_refresh_token` devolve outro token de 60 dias, só para token com pelo menos 24 h de vida e ainda não expirado.
-- A renovação é automática durante `source_health`, `source_snapshot` e as demais tools, quando o token tem mais de 24 h e a expiração está a 20 dias ou menos. O token novo, a data de obtenção e a de expiração são gravados de forma atômica no arquivo de estado (grava `<arquivo>.tmp` e renomeia).
-- Precedência: vale o token do arquivo de estado enquanto ele descende da semente atual do ambiente. Se você colar um token novo em `INSTAGRAM_<CHAVE>_TOKEN`, a semente muda e o ambiente passa a valer (o MCP reconhece a troca por um hash da semente guardado no estado).
-- Semente adotada: a idade conta a partir da primeira vez que o MCP a viu e a expiração fica desconhecida (`credential.state` `unknown`, sem problema) até a primeira renovação, que só é tentada com mais de 24 h. Se essa renovação falhar por motivo que não seja token inválido, a expiração continua desconhecida (não se assume 60 dias), o health traz o problema `token refresh failed` e a renovação é repetida no máximo uma vez por hora. Código 190 na renovação de token com mais de 24 h marca o token como expirado.
-- `credential.state` do health: `valid`; `expiring` (expira em até 14 dias, normalmente só se a renovação estiver falhando); `expired` (data vencida ou a API respondeu token inválido, código 190); `unknown` (expiração ainda não conhecida, ou o arquivo de estado ilegível). Só esses quatro valores são emitidos. Expirado vira problema com a instrução de gerar um novo token no painel e colar em `INSTAGRAM_<CHAVE>_TOKEN`; as tools falham com a mesma mensagem sem insistir na API. Uma resposta 190 só expira o token que de fato falhou: se outro processo já gravou um token mais novo, a chamada é repetida com ele.
-- O arquivo de estado contém tokens: trate como segredo. É gravado com modo 0600 onde o sistema suporta.
+- O token longo vale 60 dias. `GET /refresh_access_token?grant_type=ig_refresh_token` devolve outro token de 60 dias, só para token com pelo menos 24 h de vida e ainda não expirado. O MCP nunca tenta renovar um token com menos de 24 h (a idade conta desde a primeira vez que o viu ou desde a última renovação).
+- A renovação é automática durante `source_health`, `source_snapshot` e as demais tools, quando o token tem mais de 24 h e a expiração está a 20 dias ou menos (ou ainda é desconhecida).
+- Semente: a primeira vez que um valor de `INSTAGRAM_<CHAVE>_TOKEN` é visto vira o token 1 da conta, com expiração desconhecida (`credential.state` `unknown`, sem problema) até a primeira renovação. Uma semente só é adotada na primeira vez em que aparece: quem criar o marcador `seeds/<conta>/<hash>` primeiro (criação exclusiva) adota, e a partir daí qualquer processo com a mesma semente a ignora. Um `.mcp.json` antigo, de outra sessão, não troca o token. Colar um token novo no ambiente faz o novo valor ser adotado uma vez, na próxima partida do servidor, e ele passa a ser o token vigente (o de maior número). Se o adotante morrer entre o marcador e o token, outro processo retoma depois de 2 minutos.
+- Cadeia de tokens: cada token é um arquivo `tokens/<conta>/<seq 6 dígitos>.json` criado uma única vez e nunca reescrito (`tokenHash`, `token`, `obtainedAt`, `expiresAt` ou `null`, `source` `seed` ou `refresh`, `fromSeq`). O token vigente é o de maior número.
+- Renovação a partir do token N: o processo que criar `refresh/<conta>/N` (criação exclusiva) é o único que chama a API e depois cria o token N+1. Os demais esperam até 20 s pelo N+1 e, se ele não vier, seguem com o N (ainda válido: a renovação acontece pelo menos 20 dias antes do vencimento). Claim com mais de 2 minutos sem N+1 é considerado morto e uma única nova tentativa sai por `refresh/<conta>/N.retry` (depois `N.retry2` e assim por diante, sempre uma por claim vencido).
+- Falha de renovação que não seja token inválido: a expiração continua desconhecida (não se assume 60 dias), o health traz o problema `token refresh failed` (a mensagem fica em `refresh/<conta>/N.failed`, sem token) e a próxima tentativa só sai depois de 1 hora. Código 190 na renovação de um token com mais de 24 h marca esse token como inválido.
+- Invalidação: uma resposta 190 com o token de número K cria `invalid/<conta>/K` e só afeta o K, nunca um token mais novo. Se existir token mais novo válido, a chamada é repetida com ele; se o vigente estiver inválido e não houver nada mais novo, a credencial fica `expired`.
+- `credential.state` do health: `valid`; `expiring` (expira em até 14 dias, normalmente só se a renovação estiver falhando); `expired` (data vencida ou token vigente invalidado por 190); `unknown` (expiração ainda não conhecida, ou diretório de estado inutilizável). Só esses quatro valores são emitidos. Expirado vira problema com a instrução de gerar um novo token no painel, colar em `INSTAGRAM_<CHAVE>_TOKEN` e reiniciar o servidor.
+- O diretório de estado contém tokens: trate como segredo. Os arquivos são criados com modo 0600 onde o sistema suporta.
+
+## Diretório de estado
+
+Vários processos compartilham o mesmo diretório (cada sessão do Claude, o coletor do Hub, testes) sem lock: a correção só depende de criação exclusiva (`wx`) e de arquivos pequenos por chave.
+
+- `tokens/<conta>/<seq>.json`: cadeia de tokens, criação exclusiva, nunca reescrita.
+- `refresh/<conta>/<N>`, `<N>.retry...`, `<N>.failed`: claims de renovação e a última falha.
+- `invalid/<conta>/<K>`: tokens invalidados por 190.
+- `seeds/<conta>/<hash>`: sementes já vistas (criação exclusiva) e o número do token que cada uma gerou.
+- `history/<conta>/<AAAA-MM-DD>.json`: totais do dia (seguidores, seguindo, mídia), um arquivo por dia, regravado no mesmo dia (último escritor vence), teto de 1000 dias.
+- `cache/<conta>/daily/<dia>.json` (métricas diárias fechadas, teto de 120 dias), `cache/<conta>/media/<id>.json` (insights de post fechado, teto de 1000) e `flags/<conta>/<nome>.json` (por exemplo `ts-refused-views`: a série temporal foi recusada para a métrica e não é tentada de novo por 7 dias; `split-<hash>`: a chamada combinada de insights foi recusada para um tipo de mídia).
+- Todo arquivo regravável é escrito em `<arquivo>.<pid>.<aleatório>.tmp` e renomeado. EPERM, EBUSY e EACCES na criação exclusiva e no rename são tratados como transitórios (nova tentativa com espera crescente, número limitado); EEXIST significa nome já tomado.
+- Diretório inutilizável (por exemplo pasta pai inexistente): `source_health` devolve `ok: false` com o problema e `credential.state` `unknown`, e `source_snapshot` devolve as notas, sem lançar erro. Arquivo de cache ou histórico corrompido é ignorado e regravado.
 
 ## Tools disponíveis
 
@@ -98,21 +115,19 @@ Métricas de `account_insights`: `reach`, `views`, `accounts_engaged`, `total_in
 
 ## Limites e premissas
 
-- Insights de conta: consulta de no máximo 30 dias; o MCP guarda no estado, por até 120 dias, os valores diários já fechados das métricas sem série temporal para não repetir chamadas.
+- Insights de conta: consulta de no máximo 30 dias; o MCP guarda em `cache/<conta>/daily`, por até 120 dias, os valores diários já fechados (mais de 2 dias atrás) obtidos por consulta diária, para não repeti-los.
 - `follower_count` cobre só os últimos 30 dias e exclui o dia corrente. Contas com menos de 100 seguidores não recebem algumas métricas (a API devolve vazio, que o MCP trata como desconhecido).
-- Métricas de conta: os dados podem atrasar até 48 h e a API só documenta série temporal (`metric_type=time_series`) para `reach`; as demais métricas diárias tentam série temporal e, se a API recusar, caem para uma consulta `total_value` por dia (até 30 chamadas por métrica, reduzidas pelo cache dos dias fechados).
+- Métricas de conta: os dados podem atrasar até 48 h e a API só documenta série temporal (`metric_type=time_series`) para `reach` (e, na referência antiga, `follower_count`); `views`, `accounts_engaged` e `total_interactions` só têm `total_value`. O MCP tenta a série temporal uma vez por métrica; se a API recusar, grava o flag `ts-refused-<métrica>` (vale 7 dias) e passa a fazer uma consulta `total_value` por dia (até 30 por métrica), só para os dias ainda sem cache.
 - Insights de mídia são lifetime, ficam retidos por até 2 anos, e `impressions` não existe para mídia criada depois de 2024-07-02. Stories não entram (só aparecem por 24 h). Mídia de álbum pode não ter insights: vira `null`.
-- O snapshot lista até 300 posts por conta (50 por página) e faz uma consulta de insights por post. Passando disso os meses mais antigos ficam `partial` ou `unknown` e uma nota avisa. Para períodos longos com muitos posts, prefira janelas menores.
+- O snapshot lista até 300 posts por conta (50 por página), só dentro da janela pedida, e faz uma consulta de insights por post que não esteja em cache. Passando disso os meses mais antigos ficam `partial` ou `unknown` e uma nota avisa. Para períodos longos com muitos posts, prefira janelas menores.
 - 429 e códigos de limite de taxa da Meta (4, 17, 32, 613) são repetidos até 2 vezes respeitando `Retry-After`, com teto de 60 s; sem header, espera 5 s e 10 s.
-- Vários processos podem compartilhar o mesmo `INSTAGRAM_STATE_FILE` (cada sessão do Claude, o coletor do Hub, testes). Toda leitura-e-escrita do estado roda sob um lock `<arquivo>.lock` (criado com `wx`, espera com backoff por até 15 s, lock de mais de 60 s é tomado de forma atômica por renomeação para um nome único `.stale.<pid>.<aleatório>`). Dentro do lock o arquivo é relido, só as chaves tocadas mudam (histórico por dia, cache por dia, registro do token da conta) e a renovação do token acontece lá dentro: se outro processo já renovou, o token novo é usado e nada é renovado de novo. Antes do `rename` final o MCP confere se o lock ainda é dele (senão aborta e repete a transação) e cada escritor usa um arquivo temporário próprio (`<arquivo>.<pid>.<aleatório>.tmp`), com nova tentativa em EPERM/EBUSY/EACCES.
-- Volume de chamadas: o insights de cada post já fechado (publicado há mais de 7 dias) fica em cache no estado e é relido no máximo uma vez por semana; só posts dentro da janela pedida são consultados (máximo 300). Um snapshot diário de 35 dias com cerca de 30 posts custa dezenas de chamadas (37 a frio, 13 com o cache). Se a chamada combinada de insights for recusada para um tipo de mídia, os próximos posts desse tipo vão direto para o fallback por métrica.
-- Arquivo de estado corrompido (JSON inválido): o MCP nunca o sobrescreve; `source_health` devolve `ok: false` com o problema e `credential.state` `unknown`, e `source_snapshot` devolve as notas, sem lançar erro.
+- Volume de chamadas de um snapshot de 35 dias com cerca de 30 posts, calculado sob o comportamento documentado da API (série temporal só para `reach` e `follower_count`, 3 métricas por dia): a primeira execução custa uma vez 127 chamadas (1 perfil, 1 de `reach`, 1 de `follower_count`, 3 vezes 1 tentativa recusada mais 30 consultas diárias, 1 página de mídia, 30 de insights de post). Depois disso, um snapshot diário custa cerca de 19 (1 perfil, 1 de `reach`, 1 de `follower_count`, 3 vezes os 3 dias ainda sem cache, 1 página de mídia e os cerca de 6 posts com menos de 7 dias). Se a API aceitar série temporal para todas as métricas, são 37 a frio e 13 com cache. O insights de cada post já fechado (publicado há mais de 7 dias) é relido no máximo uma vez por semana. Se a chamada combinada de insights for recusada para um tipo de mídia, o flag `split-<hash>` faz os próximos posts desse tipo irem direto para o fallback por métrica.
 
 ## Segurança
 
 - Somente `GET`: o cliente recusa qualquer outro método antes de qualquer chamada de rede e nunca chama endpoint de publicação, comentário ou mensagem.
 - O host é fixo em `graph.instagram.com`. Só as contas configuradas são consultadas.
-- O arquivo de estado só é escrito pelo próprio MCP, por `<arquivo>.tmp` e renomeação, e nunca é logado.
+- O diretório de estado só é escrito pelo próprio MCP, por criação exclusiva ou por `<arquivo>.<pid>.<aleatório>.tmp` e renomeação, e seu conteúdo nunca é logado.
 - Nenhum dado pessoal de terceiros sai do MCP.
 
 ## Fontes
@@ -136,6 +151,8 @@ Pontos que a documentação não confirma e que o código trata de forma defensi
 - O limite exato de `since`/`until` por consulta não está documentado; os 30 dias vêm do contrato do pedido e de relatos de uso. A retenção de 90 dias de insights de conta vem da referência antiga.
 - `media_product_type` e `account_type` aparecem na documentação só para o login via Facebook ou sem menção para o login do Instagram: se a API recusar `media_product_type`, a listagem de mídia repete sem o campo.
 - O passo de Instagram tester e as permissões exigidas pelo "Generate token" não estão na página de get-started; confirme no painel.
+- O código de erro que a Meta devolve ao renovar um token com menos de 24 h não está documentado (a página de renovação não lista erros). Por isso o MCP nunca tenta renovar token com menos de 24 h e trata 190 na renovação, só depois desse prazo, como token inválido.
+- Se a API devolve série temporal também para `views`, `accounts_engaged` e `total_interactions` (a documentação lista só `total_value`), o MCP usa a série e o volume cai para 37 chamadas a frio.
 
 ## Alternativa: usar a partir do clone
 
@@ -157,7 +174,7 @@ npm install
       "env": {
         "INSTAGRAM_ACCOUNTS": "ridgeline:<uuid-do-projeto>",
         "INSTAGRAM_RIDGELINE_TOKEN": "token-longo-da-conta",
-        "INSTAGRAM_STATE_FILE": "/caminho/absoluto/instagram-state.json"
+        "INSTAGRAM_STATE_DIR": "/caminho/absoluto/instagram-state"
       }
     }
   }
@@ -171,7 +188,7 @@ npm test -w @vbss-ai/mcp-instagram-readonly
 npm run test:coverage -w @vbss-ai/mcp-instagram-readonly
 ```
 
-Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados; nenhuma chamada real é feita. Dois testes sobem 8 processos reais (`test/xproc.test.js`, com o fixture `test/xproc-child.js`, `fetch` falso e uma pasta temporária `test/.tmp-xproc-*` apagada no fim) contra um lock velho no arquivo de estado e conferem uma renovação por rotação e nenhuma perda de histórico. A cobertura mínima é 90% de linhas e funções e 80% de branches.
+Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados; nenhuma chamada real é feita. Um teste sobe 8 processos reais (`test/xproc.test.js`, com o fixture `test/xproc-child.js`, `fetch` falso e pastas temporárias `test/.tmp-xproc-*` apagadas no fim) por 24 rodadas e confere: uma única chamada de renovação por rotação, no máximo uma nova tentativa para um claim morto, 190 vindo de processo atrasado nunca invalidando o token mais novo, sementes antigas e novas sem troca de token (a nova adotada uma vez) e nenhum histórico perdido. A cobertura mínima é 90% de linhas e funções e 80% de branches.
 
 ## Custo
 

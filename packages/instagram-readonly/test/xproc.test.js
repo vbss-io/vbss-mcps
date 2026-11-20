@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha } from "./helpers.js";
@@ -10,13 +10,58 @@ import { sha } from "./helpers.js";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CHILD = path.join(HERE, "xproc-child.js");
 const SEED = "IGAAseed-token-1234567890abcdef";
-const T0 = "IGAAtoken0-1234567890abcdef";
+const SEED_NEW = "IGAAnewseed-token-1234567890abcdef";
+const T1 = "IGAAtoken1-1234567890abcdef";
+const T2 = "IGAAtoken2-1234567890abcdef";
 const DAY = 86400000;
 const PROCESSES = 8;
-const ITERATIONS = 4;
-const START = new Date("2026-11-18T12:00:00Z");
+const ITERATIONS = 3;
+const ROUNDS = 24;
+const NOW = new Date("2026-11-18T12:00:00Z");
 
-function runWave({ stateFile, fixedNow, dayBase }) {
+function put(dir, rel, content) {
+  const target = path.join(dir, ...rel.split("/"));
+  mkdirSync(path.dirname(target), { recursive: true });
+  writeFileSync(target, typeof content === "string" ? content : JSON.stringify(content));
+  return target;
+}
+
+function tokenRow(token, ageMs, remainingMs, source = "refresh", fromSeq = null) {
+  return {
+    tokenHash: sha(token),
+    token,
+    obtainedAt: new Date(NOW.getTime() - ageMs).toISOString(),
+    expiresAt: remainingMs === null ? null : new Date(NOW.getTime() + remainingMs).toISOString(),
+    source,
+    fromSeq,
+  };
+}
+
+function walk(dir) {
+  const files = [];
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    if (statSync(full).isDirectory()) files.push(...walk(full));
+    else files.push(full);
+  }
+  return files;
+}
+
+function readChain(dir) {
+  const tokens = readdirSync(path.join(dir, "tokens", "acc"))
+    .sort()
+    .map((name) => ({ seq: Number(name.slice(0, 6)), ...JSON.parse(readFileSync(path.join(dir, "tokens", "acc", name), "utf8")) }));
+  const listing = (rel) => {
+    try {
+      return readdirSync(path.join(dir, ...rel.split("/"))).sort();
+    } catch {
+      return [];
+    }
+  };
+  return { tokens, invalid: listing("invalid/acc"), refresh: listing("refresh/acc"), history: listing("history/acc") };
+}
+
+function runWave({ dir, seed, role = () => "worker", staleSeq = "1", dayBase }) {
   return new Promise((resolve, reject) => {
     const refreshes = [];
     const done = [];
@@ -28,12 +73,14 @@ function runWave({ stateFile, fixedNow, dayBase }) {
         stdio: ["ignore", "inherit", "inherit", "ipc"],
         env: {
           ...process.env,
-          STATE_FILE: stateFile,
-          SEED,
+          STATE_DIR: dir,
+          SEED: typeof seed === "function" ? seed(index) : seed,
           CHILD_INDEX: String(index),
           ITERATIONS: String(ITERATIONS),
-          FIXED_NOW: fixedNow.toISOString(),
+          FIXED_NOW: NOW.toISOString(),
           DAY_BASE: dayBase,
+          ROLE: role(index),
+          STALE_SEQ: staleSeq,
         },
       });
       child.on("message", (message) => {
@@ -42,7 +89,7 @@ function runWave({ stateFile, fixedNow, dayBase }) {
       });
       child.on("error", reject);
       child.on("exit", (code) => {
-        assert.equal(code, 0);
+        if (code !== 0) reject(new Error(`child exited with ${code}`));
         exited += 1;
         if (exited === PROCESSES) {
           clearTimeout(timer);
@@ -53,67 +100,104 @@ function runWave({ stateFile, fixedNow, dayBase }) {
   });
 }
 
-async function scenario(lockContent) {
-  const dir = path.join(HERE, `.tmp-xproc-${randomBytes(4).toString("hex")}`);
-  mkdirSync(dir);
-  try {
-    const stateFile = path.join(dir, "state.json");
-    const lockFile = `${stateFile}.lock`;
-    writeFileSync(
-      stateFile,
-      JSON.stringify({
-        version: 1,
-        accounts: {
-          acc: {
-            token: T0,
-            seedHash: sha(SEED),
-            adoptedSeeds: [sha(SEED)],
-            obtainedAt: new Date(START.getTime() - 50 * DAY).toISOString(),
-            expiresAt: new Date(START.getTime() + 10 * DAY).toISOString(),
-            expiryKnown: true,
-            history: { "2025-12-31": { followers: 1, follows: 1, mediaCount: 1 } },
-          },
-        },
-      })
-    );
-    writeFileSync(lockFile, lockContent);
-    const old = new Date(Date.now() - 5 * 60 * 1000);
-    utimesSync(lockFile, old, old);
-
-    const first = await runWave({ stateFile, fixedNow: START, dayBase: "2026-01-01" });
-    assert.deepEqual(first.done.filter((item) => item.error), []);
-    assert.equal(first.done.length, PROCESSES);
-    assert.equal(first.refreshes.length, 1, "one refresh for the first rotation");
-    assert.equal(first.refreshes[0].usedToken, T0);
-    const firstToken = first.refreshes[0].token;
-    for (const item of first.done) assert.ok(item.seen.every((token) => token === firstToken));
-    let saved = JSON.parse(readFileSync(stateFile, "utf8")).accounts.acc;
-    assert.equal(saved.token, firstToken);
-    assert.equal(saved.expiresAt, new Date(START.getTime() + 5184000 * 1000).toISOString());
-    assert.equal(Object.keys(saved.history).length, 1 + PROCESSES * ITERATIONS);
-
-    const later = new Date(START.getTime() + 45 * DAY);
-    const second = await runWave({ stateFile, fixedNow: later, dayBase: "2026-06-01" });
-    assert.deepEqual(second.done.filter((item) => item.error), []);
-    assert.equal(second.refreshes.length, 1, "one refresh for the second rotation");
-    assert.equal(second.refreshes[0].usedToken, firstToken);
-    const secondToken = second.refreshes[0].token;
-    assert.notEqual(secondToken, firstToken);
-    for (const item of second.done) assert.ok(item.seen.every((token) => token === secondToken));
-    saved = JSON.parse(readFileSync(stateFile, "utf8")).accounts.acc;
-    assert.equal(saved.token, secondToken);
-    assert.equal(saved.seedHash, sha(SEED));
-    assert.equal(Object.keys(saved.history).length, 1 + 2 * PROCESSES * ITERATIONS);
-    assert.deepEqual(readdirSync(dir), ["state.json"]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+function assertClean(dir, result) {
+  assert.deepEqual(result.done.filter((item) => item.error), []);
+  assert.equal(result.done.length, PROCESSES);
+  const leftovers = walk(dir).filter((name) => name.endsWith(".tmp"));
+  assert.deepEqual(leftovers, []);
+  for (const name of walk(dir)) {
+    if (name.endsWith(".json")) assert.doesNotThrow(() => JSON.parse(readFileSync(name, "utf8")), name);
   }
+  assert.equal(readChain(dir).history.length, PROCESSES * ITERATIONS);
 }
 
-test("real processes: eight writers behind a stale JSON lock rotate the token once per rotation and lose no history", { timeout: 180000 }, async () => {
-  await scenario(JSON.stringify({ pid: 424242, owner: "dead-process", at: "2026-11-18T11:00:00.000Z" }));
-});
+function seedBase(dir, { ageMs, remainingMs, extra = () => {} }) {
+  put(dir, "tokens/acc/000001.json", tokenRow(T1, ageMs, remainingMs));
+  put(dir, `seeds/acc/${sha(SEED)}`, { at: NOW.toISOString(), seq: 1 });
+  extra();
+}
 
-test("real processes: eight writers behind a garbage lock with an old mtime rotate the token once per rotation and lose no history", { timeout: 180000 }, async () => {
-  await scenario("\u0000\u0000not json at all");
-});
+const SCENARIOS = {
+  async rotation(dir) {
+    seedBase(dir, { ageMs: 50 * DAY, remainingMs: 10 * DAY });
+    const result = await runWave({ dir, seed: SEED, dayBase: "2026-01-01" });
+    assertClean(dir, result);
+    assert.equal(result.refreshes.length, 1, "exactly one refresh call for the rotation");
+    assert.equal(result.refreshes[0].usedToken, T1);
+    const chain = readChain(dir);
+    assert.equal(chain.tokens.length, 2);
+    assert.equal(chain.tokens[1].token, result.refreshes[0].token);
+    assert.equal(chain.tokens[1].fromSeq, 1);
+    assert.deepEqual(chain.refresh, ["1"]);
+    assert.deepEqual(chain.invalid, []);
+    assert.ok(result.done.every((item) => item.seen.every((entry) => entry.state === "valid")));
+  },
+  async deadClaim(dir) {
+    seedBase(dir, {
+      ageMs: 50 * DAY,
+      remainingMs: 10 * DAY,
+      extra: () => {
+        const claim = put(dir, "refresh/acc/1", { at: "2026-11-18T11:00:00.000Z" });
+        const old = new Date(Date.now() - 10 * 60 * 1000);
+        utimesSync(claim, old, old);
+      },
+    });
+    const result = await runWave({ dir, seed: SEED, dayBase: "2026-01-01" });
+    assertClean(dir, result);
+    assert.equal(result.refreshes.length, 1, "a dead claim is retried at most once");
+    const chain = readChain(dir);
+    assert.deepEqual(chain.refresh, ["1", "1.retry"]);
+    assert.equal(chain.tokens.length, 2);
+    assert.equal(chain.tokens[1].token, result.refreshes[0].token);
+  },
+  async staleInvalidation(dir) {
+    seedBase(dir, {
+      ageMs: 20 * DAY,
+      remainingMs: 40 * DAY,
+      extra: () => put(dir, "tokens/acc/000002.json", tokenRow(T2, 1 * DAY / 2, 59 * DAY)),
+    });
+    const result = await runWave({ dir, seed: SEED, role: (index) => (index < 4 ? "stale" : "worker"), staleSeq: "1", dayBase: "2026-01-01" });
+    assertClean(dir, result);
+    assert.equal(result.refreshes.length, 0);
+    const chain = readChain(dir);
+    assert.deepEqual(chain.invalid, ["1"]);
+    assert.equal(chain.tokens.length, 2);
+    assert.ok(result.done.every((item) => item.seen.every((entry) => entry.seq === 2 && entry.state === "valid" && entry.token === T2)));
+  },
+  async mixedSeeds(dir) {
+    seedBase(dir, { ageMs: 5 * DAY, remainingMs: 40 * DAY });
+    const result = await runWave({ dir, seed: (index) => (index < 4 ? SEED : SEED_NEW), dayBase: "2026-01-01" });
+    assertClean(dir, result);
+    assert.equal(result.refreshes.length, 0);
+    const chain = readChain(dir);
+    const adopted = chain.tokens.filter((token) => token.source === "seed" && token.tokenHash === sha(SEED_NEW));
+    assert.equal(adopted.length, 1, "the new seed is adopted exactly once");
+    assert.equal(chain.tokens.filter((token) => token.tokenHash === sha(SEED)).length, 0, "the seen seed is never adopted again");
+    assert.equal(chain.tokens.length, 2);
+    const again = await runWave({ dir, seed: (index) => (index % 2 === 0 ? SEED : SEED_NEW), dayBase: "2026-06-01" });
+    assert.deepEqual(again.done.filter((item) => item.error), []);
+    assert.equal(readChain(dir).tokens.length, 2);
+    assert.ok(again.done.every((item) => item.seen.every((entry) => entry.token === SEED_NEW && entry.seq === 2)));
+  },
+};
+
+test(
+  "real processes: eight workers over many rounds rotate once, retry a dead claim once, ignore stale invalidations, never flip seeds and lose no history",
+  { timeout: 600000 },
+  async () => {
+    const names = Object.keys(SCENARIOS);
+    for (let round = 0; round < ROUNDS; round++) {
+      const name = names[round % names.length];
+      const dir = path.join(HERE, `.tmp-xproc-${randomBytes(4).toString("hex")}`);
+      mkdirSync(dir);
+      try {
+        await SCENARIOS[name](dir);
+      } catch (error) {
+        error.message = `round ${round} (${name}): ${error.message}`;
+        throw error;
+      } finally {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      }
+    }
+  }
+);

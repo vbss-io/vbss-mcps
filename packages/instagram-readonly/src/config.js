@@ -47,20 +47,22 @@ export function loadConfig(env = process.env) {
     if (!seedToken) {
       throw new Error(`${account.envName} environment variable is required (long-lived token of account "${account.key}")`);
     }
-    const force = (env[`${account.envName}_FORCE`] ?? "").trim().toLowerCase();
-    return { ...account, seedToken, forceSeed: force === "1" || force === "true" };
+    return { ...account, seedToken };
   });
-  const stateFile = (env.INSTAGRAM_STATE_FILE ?? "").trim();
-  if (!stateFile) {
-    throw new Error("INSTAGRAM_STATE_FILE environment variable is required (absolute path of the state file)");
+  const stateDirValue = (env.INSTAGRAM_STATE_DIR ?? "").trim();
+  const stateFileValue = (env.INSTAGRAM_STATE_FILE ?? "").trim();
+  if (!stateDirValue && !stateFileValue) {
+    throw new Error("INSTAGRAM_STATE_DIR environment variable is required (absolute path of the state directory)");
   }
-  if (!path.isAbsolute(stateFile)) {
-    throw new Error("INSTAGRAM_STATE_FILE must be an absolute path");
+  const stateDir = stateDirValue || `${stateFileValue}.d`;
+  const legacyStateFile = stateDirValue ? null : stateFileValue;
+  if (!path.isAbsolute(stateDir)) {
+    throw new Error(`${stateDirValue ? "INSTAGRAM_STATE_DIR" : "INSTAGRAM_STATE_FILE"} must be an absolute path`);
   }
   const timezone = validateTimezone((env.INSTAGRAM_TIMEZONE ?? "").trim() || "UTC");
   const apiVersion = (env.INSTAGRAM_API_VERSION ?? "").trim() || DEFAULT_API_VERSION;
   if (!API_VERSION_PATTERN.test(apiVersion)) {
     throw new Error("INSTAGRAM_API_VERSION must look like v27.0");
   }
-  return { accounts, stateFile, timezone, apiVersion };
+  return { accounts, stateDir, legacyStateFile, timezone, apiVersion };
 }

@@ -18,7 +18,7 @@ import {
   profileBody,
   SEED,
   SEED_B,
-  stateOf,
+  viewOf,
   STATE_TOKEN,
   TWO_ACCOUNTS,
   USER_ID,
@@ -64,12 +64,12 @@ test("source_health records today's totals once per day and keeps the earlier da
   await collectSourceHealth(ctx, NOW);
   ctx.clock.now = new Date(NOW.getTime() + 3600 * 1000);
   await collectSourceHealth(ctx, ctx.clock.now);
-  const history = stateOf(ctx).accounts.ridgeline.history;
+  const history = viewOf(ctx).history;
   assert.deepEqual(Object.keys(history).sort(), ["2026-11-17", "2026-11-18"]);
   assert.deepEqual(history["2026-11-18"], { followers: 1200, follows: 80, mediaCount: 42 });
   ctx.clock.now = new Date(NOW.getTime() + 24 * 3600 * 1000);
   const next = await collectSourceHealth(ctx, ctx.clock.now);
-  assert.equal(Object.keys(stateOf(ctx).accounts.ridgeline.history).length, 3);
+  assert.equal(Object.keys(viewOf(ctx).history).length, 3);
   assert.deepEqual(next.coverage, { from: "2026-11-17", to: "2026-11-19" });
 });
 
@@ -126,9 +126,6 @@ test("source_health: one bad account does not hide the other and the worst crede
     accounts: TWO_ACCOUNTS,
     files: { ...validState(), ...validState({ key: "indigo", seed: SEED_B, token: "IGAAstate-b-1234567890abcdef", ageDays: 55, remainingDays: 10 }) },
   });
-  const files = JSON.parse(Object.values(validState())[0]);
-  const second = JSON.parse(Object.values(validState({ key: "indigo", seed: SEED_B, token: "IGAAstate-b-1234567890abcdef", ageDays: 55, remainingDays: 10 }))[0]);
-  ctx.fs.files.set(ctx.config.stateFile, JSON.stringify({ version: 1, accounts: { ...files.accounts, ...second.accounts } }));
   const health = await collectSourceHealth(ctx, NOW);
   assertHealthShape(health);
   assert.equal(health.ok, false);
@@ -329,7 +326,7 @@ test("source_snapshot falls back to per-day totals and caches finalized days in 
   const views = findSeries(snapshot, "views");
   assert.equal(pointOf(views, "2026-11-10").value, 20);
   assert.equal(pointOf(views, "2026-11-18").value, 36);
-  const cache = stateOf(ctx).accounts.ridgeline.insightsCache;
+  const cache = viewOf(ctx).daily;
   assert.equal(cache["2026-11-10"].views, 20);
   assert.equal(cache["2026-11-15"].views, 30);
   assert.ok(!cache["2026-11-16"]);
@@ -359,7 +356,7 @@ test("source_snapshot: a token rejected mid-run is marked expired", async () => 
   const ctx = makeContext(withRoute(insightsOnly("views", () => igFail(400, "Session has expired", { code: 190 }))), { files: validState() });
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-10", to: "2026-11-18" }, NOW);
   assert.ok(snapshot.notes.some((note) => /expired or invalid/.test(note)));
-  assert.equal(stateOf(ctx).accounts.ridgeline.expiresAt, NOW.toISOString());
+  assert.deepEqual(viewOf(ctx).invalid, [1]);
 });
 
 test("source_snapshot: a media listing failure leaves the monthly series unknown", async () => {
@@ -441,16 +438,16 @@ test("source_snapshot uses the configured timezone for today and the history day
   const now = new Date("2026-11-19T02:00:00Z");
   const ctx = makeContext(healthyRoute, { files: validState(), timezone: "America/Sao_Paulo", now });
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-17", to: "2026-11-18" }, now);
-  assert.deepEqual(Object.keys(stateOf(ctx).accounts.ridgeline.history), ["2026-11-18"]);
+  assert.deepEqual(Object.keys(viewOf(ctx).history), ["2026-11-18"]);
   assert.equal(pointOf(findSeries(snapshot, "followers"), "2026-11-18").completeness, "partial");
 });
 
 test("source_snapshot covers every configured account with its own project", async () => {
   const route = withRoute((call) => (call.query.access_token === "IGAAstate-b-1234567890abcdef" && call.path === "/v27.0/me" ? json(profileBody({ followers_count: 5000 })) : undefined));
-  const first = JSON.parse(Object.values(validState())[0]);
-  const second = JSON.parse(Object.values(validState({ key: "indigo", seed: SEED_B, token: "IGAAstate-b-1234567890abcdef" }))[0]);
-  const ctx = makeContext(route, { accounts: TWO_ACCOUNTS });
-  ctx.fs.files.set(ctx.config.stateFile, JSON.stringify({ version: 1, accounts: { ...first.accounts, ...second.accounts } }));
+  const ctx = makeContext(route, {
+    accounts: TWO_ACCOUNTS,
+    files: { ...validState(), ...validState({ key: "indigo", seed: SEED_B, token: "IGAAstate-b-1234567890abcdef" }) },
+  });
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-17", to: "2026-11-18" }, NOW);
   assertSnapshotShape(snapshot);
   assert.equal(pointOf(findSeries(snapshot, "followers", "indigo"), "2026-11-18").value, 5000);

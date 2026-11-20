@@ -2,14 +2,16 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { createClient } from "../src/client.js";
-import { createStateStore } from "../src/state.js";
+import { createStore } from "../src/store.js";
 import { createTokenManager } from "../src/token.js";
 import { addDays } from "../src/util.js";
 
 export const SEED = "IGAAseed-token-1234567890abcdef";
 export const SEED_B = "IGAAseed-token-b-1234567890abcdef";
 export const REFRESHED = "IGAArefreshed-token-1234567890abcdef";
+export const STATE_TOKEN = "IGAAstate-token-1234567890abcdef";
 export const NOW = new Date("2026-11-18T12:00:00Z");
+export const STATE_DIR = path.resolve("/ig-test/state");
 export const STATE_FILE = path.resolve("/ig-test/state.json");
 export const USER_ID = "17841400000000001";
 export const ACCOUNTS = [
@@ -19,6 +21,16 @@ export const TWO_ACCOUNTS = [
   ...ACCOUNTS,
   { key: "indigo", project: "proj-indigo", envName: "INSTAGRAM_INDIGO_TOKEN", seedToken: SEED_B },
 ];
+
+const DAY_MS = 86400000;
+
+export function at(...parts) {
+  return path.join(STATE_DIR, ...parts);
+}
+
+export function sha(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
 
 export function json(body, init = {}) {
   return new Response(JSON.stringify(body), {
@@ -32,45 +44,52 @@ export function igFail(status, message, { code = 100, headers = {} } = {}) {
   return json({ error: { message, type: "OAuthException", code, fbtrace_id: "trace" } }, { status, headers });
 }
 
-export function makeFs(initial = {}, { files = new Map(), clock = { now: NOW } } = {}) {
+export function makeFs(initial = {}, { files = new Map(), dirs = new Set(), clock = { now: NOW } } = {}) {
   for (const [key, value] of Object.entries(initial)) files.set(key, value);
   const mtimes = new Map();
   const ops = [];
-  const failures = new Set();
+  const queued = new Map();
   const stamp = (target) => mtimes.set(target, clock.now.getTime());
-  const notFound = (target) => Object.assign(new Error(`ENOENT ${target}`), { code: "ENOENT" });
+  const error = (code, target) => Object.assign(new Error(`${code} ${target}`), { code });
+  const inject = (method, ...errors) => queued.set(method, [...(queued.get(method) ?? []), ...errors]);
+  const maybeFail = (method, target) => {
+    const queue = queued.get(method);
+    if (queue && queue.length > 0) {
+      const next = queue.shift();
+      if (next !== null) throw error(next, target);
+    }
+  };
   return {
     files,
+    dirs,
     mtimes,
     ops,
-    failures,
+    inject,
     async readFile(target) {
       ops.push(["readFile", target]);
-      if (!files.has(target)) throw notFound(target);
+      maybeFail("readFile", target);
+      if (!files.has(target)) throw error("ENOENT", target);
       return files.get(target);
     },
     async writeFile(target, data) {
       ops.push(["writeFile", target]);
-      if (failures.has("writeFile")) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+      maybeFail("writeFile", target);
       files.set(target, data);
       stamp(target);
     },
     async rename(from, to) {
       ops.push(["rename", from, to]);
-      if (failures.has("rename")) throw Object.assign(new Error("denied"), { code: "EPERM" });
-      if (failures.has("renameOnce")) {
-        failures.delete("renameOnce");
-        throw Object.assign(new Error("busy"), { code: "EBUSY" });
-      }
-      if (!files.has(from)) throw notFound(from);
+      maybeFail("rename", from);
+      if (!files.has(from)) throw error("ENOENT", from);
       files.set(to, files.get(from));
       files.delete(from);
       stamp(to);
     },
     async mkdir(target) {
       ops.push(["mkdir", target]);
-      if (failures.has("mkdirDenied")) throw Object.assign(new Error("denied"), { code: "EACCES" });
-      throw Object.assign(new Error("exists"), { code: "EEXIST" });
+      maybeFail("mkdir", target);
+      if (dirs.has(target)) throw error("EEXIST", target);
+      dirs.add(target);
     },
     async rm(target) {
       ops.push(["rm", target]);
@@ -78,18 +97,30 @@ export function makeFs(initial = {}, { files = new Map(), clock = { now: NOW } }
     },
     async stat(target) {
       ops.push(["stat", target]);
-      if (!files.has(target)) throw notFound(target);
+      maybeFail("stat", target);
+      if (!files.has(target)) throw error("ENOENT", target);
       return { mtimeMs: mtimes.get(target) ?? clock.now.getTime() };
+    },
+    async readdir(target) {
+      ops.push(["readdir", target]);
+      maybeFail("readdir", target);
+      const prefix = target + path.sep;
+      const names = new Set();
+      for (const key of [...files.keys(), ...dirs]) {
+        if (key.startsWith(prefix)) names.add(key.slice(prefix.length).split(path.sep)[0]);
+      }
+      if (names.size === 0 && !dirs.has(target)) throw error("ENOENT", target);
+      return [...names];
     },
     async open(target, flags) {
       ops.push(["open", target, flags]);
-      if (failures.has("openDenied")) throw Object.assign(new Error("denied"), { code: "EACCES" });
-      if (files.has(target)) throw Object.assign(new Error("exists"), { code: "EEXIST" });
+      maybeFail("open", target);
+      if (files.has(target)) throw error("EEXIST", target);
       files.set(target, "");
       stamp(target);
       return {
         async writeFile(data) {
-          if (failures.has("lockWrite")) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+          maybeFail("handleWrite", target);
           files.set(target, data);
         },
         async close() {},
@@ -116,16 +147,20 @@ export function makeFetch(route) {
   return { fetchImpl, calls };
 }
 
-export function makeContext(route, { accounts = ACCOUNTS, files = {}, timezone = "UTC", now = NOW, sharedFiles, clock = { now }, store: storeOptions = {} } = {}) {
+export function makeContext(
+  route,
+  { accounts = ACCOUNTS, files = {}, timezone = "UTC", now = NOW, sharedFiles, sharedDirs, clock = { now }, store: storeOptions = {}, legacyStateFile = null } = {}
+) {
   const { fetchImpl, calls } = makeFetch(route);
-  const fs = makeFs(files, { files: sharedFiles ?? new Map(), clock });
+  const fs = makeFs(files, { files: sharedFiles ?? new Map(), dirs: sharedDirs ?? new Set(), clock });
   const delays = [];
   const sleep = async (ms) => {
     delays.push(ms);
   };
   const client = createClient({ fetchImpl, version: "v27.0", sleep });
-  const store = createStateStore({
-    file: STATE_FILE,
+  const store = createStore({
+    dir: STATE_DIR,
+    legacyFile: legacyStateFile,
     fs,
     sleep: async () => {
       await new Promise((resolve) => setTimeout(resolve, 1));
@@ -134,20 +169,69 @@ export function makeContext(route, { accounts = ACCOUNTS, files = {}, timezone =
     ...storeOptions,
   });
   const tokens = createTokenManager({ store, client, now: () => clock.now });
-  const config = { accounts, stateFile: STATE_FILE, timezone, apiVersion: "v27.0" };
-  return { client, config, store, tokens, fs, calls, delays, clock, splitTypes: new Set() };
+  const config = { accounts, stateDir: STATE_DIR, legacyStateFile, timezone, apiVersion: "v27.0" };
+  return { client, config, store, tokens, fs, calls, delays, clock };
 }
 
-export function sha(value) {
-  return createHash("sha256").update(value).digest("hex");
+export function viewOf(ctx, key = "ridgeline") {
+  const files = ctx.fs.files;
+  const under = (...parts) => {
+    const prefix = at(...parts) + path.sep;
+    return [...files.keys()].filter((name) => name.startsWith(prefix)).map((name) => [name.slice(prefix.length), files.get(name)]);
+  };
+  const parse = (raw) => {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  };
+  const tokens = under("tokens", key)
+    .map(([name, raw]) => ({ seq: Number(name.slice(0, 6)), ...parse(raw) }))
+    .sort((a, b) => a.seq - b.seq);
+  const view = {
+    tokens,
+    current: tokens.at(-1) ?? null,
+    invalid: under("invalid", key).map(([name]) => Number(name)).sort((a, b) => a - b),
+    seeds: under("seeds", key).map(([name]) => name),
+    refresh: under("refresh", key).map(([name]) => name).sort(),
+    history: {},
+    daily: {},
+    media: {},
+    flags: under("flags", key).map(([name]) => name.replace(/\.json$/, "")),
+  };
+  for (const [name, raw] of under("history", key)) if (name.endsWith(".json")) view.history[name.slice(0, -5)] = parse(raw);
+  for (const [name, raw] of under("cache", key, "daily")) view.daily[name.slice(0, -5)] = parse(raw);
+  for (const [name, raw] of under("cache", key, "media")) view.media[name.slice(0, -5)] = parse(raw);
+  return view;
 }
 
-export function stateOf(ctx) {
-  return JSON.parse(ctx.fs.files.get(STATE_FILE));
+export function tokenFile({ key = "ridgeline", seq = 1, token = STATE_TOKEN, ageMs = 5 * DAY_MS, remainingMs = 40 * DAY_MS, source = "refresh", fromSeq = null, now = NOW } = {}) {
+  return {
+    [at("tokens", key, `${String(seq).padStart(6, "0")}.json`)]: JSON.stringify({
+      tokenHash: sha(token),
+      token,
+      obtainedAt: new Date(now.getTime() - ageMs).toISOString(),
+      expiresAt: remainingMs === null ? null : new Date(now.getTime() + remainingMs).toISOString(),
+      source,
+      fromSeq,
+    }),
+  };
 }
 
-export function seededState(entries) {
-  return { [STATE_FILE]: JSON.stringify({ version: 1, accounts: entries }) };
+export function seedMarker({ key = "ridgeline", seed = SEED, seq = 1 } = {}) {
+  return { [at("seeds", key, sha(seed))]: JSON.stringify({ at: NOW.toISOString(), seq }) };
+}
+
+export function validState({ history = {}, daily = {}, media = {}, key = "ridgeline", seed = SEED, ageDays = 5, remainingDays = 40, token = STATE_TOKEN } = {}) {
+  const files = {
+    ...tokenFile({ key, token, ageMs: ageDays * DAY_MS, remainingMs: remainingDays === null ? null : remainingDays * DAY_MS }),
+    ...seedMarker({ key, seed }),
+  };
+  for (const [day, row] of Object.entries(history)) files[at("history", key, `${day}.json`)] = JSON.stringify(row);
+  for (const [day, row] of Object.entries(daily)) files[at("cache", key, "daily", `${day}.json`)] = JSON.stringify(row);
+  for (const [id, row] of Object.entries(media)) files[at("cache", key, "media", `${id}.json`)] = JSON.stringify(row);
+  return files;
 }
 
 export function profileBody(overrides = {}) {
@@ -290,23 +374,6 @@ export function assertSnapshotShape(snapshot) {
 
 export function findSeries(snapshot, metric, account = "ridgeline") {
   return snapshot.series.find((series) => series.metric === metric && series.dimensions.account === account);
-}
-
-export const STATE_TOKEN = "IGAAstate-token-1234567890abcdef";
-
-export function validState({ history = {}, insightsCache = {}, key = "ridgeline", seed = SEED, ageDays = 5, remainingDays = 40, token = STATE_TOKEN } = {}) {
-  const day = 86400000;
-  return seededState({
-    [key]: {
-      token,
-      seedHash: sha(seed),
-      obtainedAt: new Date(NOW.getTime() - ageDays * day).toISOString(),
-      expiresAt: new Date(NOW.getTime() + remainingDays * day).toISOString(),
-      expiryKnown: true,
-      history,
-      insightsCache,
-    },
-  });
 }
 
 export function withRoute(...overrides) {

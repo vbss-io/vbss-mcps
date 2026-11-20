@@ -172,10 +172,13 @@ export async function fetchDailyMetric(client, { token, userId, metric, from, to
   if (metric === "follower_count") {
     return { days: await timeSeriesDaily(client, { token, userId, metric, from, to, timeZone }, [{ metric_type: "time_series" }, {}]), source: "time_series" };
   }
-  try {
-    return { days: await timeSeriesDaily(client, { token, userId, metric, from, to, timeZone }, [{ metric_type: "time_series" }]), source: "time_series" };
-  } catch (error) {
-    if (!isUnsupported(error)) throw error;
+  if (cache.skipTimeSeries !== true) {
+    try {
+      return { days: await timeSeriesDaily(client, { token, userId, metric, from, to, timeZone }, [{ metric_type: "time_series" }]), source: "time_series" };
+    } catch (error) {
+      if (!isUnsupported(error)) throw error;
+      await cache.onTimeSeriesRefused?.();
+    }
   }
   const days = new Map();
   const finalBefore = addDays(today, -2);

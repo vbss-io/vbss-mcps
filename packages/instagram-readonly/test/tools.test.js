@@ -6,6 +6,7 @@ import { createServer } from "../src/server.js";
 import { registerTools } from "../src/tools.js";
 import {
   ACCOUNTS,
+  at,
   assertHealthShape,
   assertSnapshotShape,
   healthyRoute,
@@ -22,8 +23,8 @@ import {
   NOW,
   parseText,
   SEED,
-  seededState,
-  STATE_FILE,
+  sha,
+  STATE_DIR,
   STATE_TOKEN,
   TWO_ACCOUNTS,
   SEED_B,
@@ -47,9 +48,7 @@ test("registers the five tools", () => {
 
 test("list_accounts returns profile totals and reports a failing account inline", async () => {
   const route = withRoute((call) => (call.query.access_token === "IGAAstate-b-1234567890abcdef" ? igFail(400, `denied access_token=${STATE_TOKEN}`) : undefined));
-  const first = JSON.parse(Object.values(validState())[0]);
-  const second = JSON.parse(Object.values(validState({ key: "indigo", seed: SEED_B, token: "IGAAstate-b-1234567890abcdef" }))[0]);
-  const files = { [STATE_FILE]: JSON.stringify({ version: 1, accounts: { ...first.accounts, ...second.accounts } }) };
+  const files = { ...validState(), ...validState({ key: "indigo", seed: SEED_B, token: "IGAAstate-b-1234567890abcdef" }) };
   const { server } = register(route, { accounts: TWO_ACCOUNTS, files });
   const { accounts } = parseText(await server.call("list_accounts"));
   assert.deepEqual(accounts[0], {
@@ -208,25 +207,31 @@ test("source tools turn unexpected failures into redacted error results", async 
   assert.match(badRange.content[0].text, /before from/);
 });
 
-test("a corrupt state file makes source_health report ok false with a problem and the snapshot carry notes, never an error", async () => {
-  const corrupt = register(healthyRoute, { files: { [STATE_FILE]: "{broken" } });
-  const health = parseText(await corrupt.server.call("source_health"));
+function brokenDirectory(ctx) {
+  ctx.fs.mkdir = async () => {
+    throw Object.assign(new Error("EIO"), { code: "EIO" });
+  };
+}
+
+test("an unusable state directory makes source_health report ok false with a problem and the snapshot carry notes, never an error", async () => {
+  const broken = register(healthyRoute);
+  brokenDirectory(broken.ctx);
+  const health = parseText(await broken.server.call("source_health"));
   assertHealthShape(health);
   assert.equal(health.ok, false);
   assert.equal(health.credential.state, "unknown");
-  assert.ok(health.problems.some((problem) => /state file is not valid JSON/.test(problem)));
+  assert.ok(health.problems.some((problem) => /state directory could not be used: EIO/.test(problem)));
   assert.equal(health.details["account.ridgeline.reachable"], false);
-  const snapshot = parseText(await corrupt.server.call("source_snapshot", { from: "2026-11-01", to: "2026-11-18" }));
+  const snapshot = parseText(await broken.server.call("source_snapshot", { from: "2026-11-01", to: "2026-11-18" }));
   assertSnapshotShape(snapshot);
-  assert.ok(snapshot.notes.some((note) => /state file is not valid JSON/.test(note)));
-  assert.equal(snapshot.notes.filter((note) => /state file is not valid JSON/.test(note)).length, 1);
+  assert.equal(snapshot.notes.filter((note) => /state directory could not be used/.test(note)).length, 1);
   assert.ok(findSeries(snapshot, "followers").points.every((point) => point.value === null && point.completeness === "unknown"));
-  assert.ok(!corrupt.ctx.calls.length);
-  assert.equal(corrupt.ctx.fs.files.get(STATE_FILE), "{broken");
+  assert.ok(!broken.ctx.calls.length);
 });
 
-test("the state file path never leaks into tool output", async () => {
-  const ctx = makeContext(healthyRoute, { files: { [STATE_FILE]: "{broken" } });
+test("the state directory path never leaks into tool output", async () => {
+  const ctx = makeContext(healthyRoute);
+  brokenDirectory(ctx);
   const server = makeFakeServer();
   registerTools(server, { ctx, now: () => NOW });
   const result = await server.call("list_accounts");
@@ -235,9 +240,9 @@ test("the state file path never leaks into tool output", async () => {
 
 test("createServer wires config, state and tools end to end over MCP", async () => {
   const { fetchImpl, calls } = makeFetch(healthyRoute);
-  const fs = makeFs(seededState({}));
+  const fs = makeFs();
   const server = createServer({
-    env: { INSTAGRAM_ACCOUNTS: "ridgeline:proj-retro", INSTAGRAM_RIDGELINE_TOKEN: SEED, INSTAGRAM_STATE_FILE: STATE_FILE },
+    env: { INSTAGRAM_ACCOUNTS: "ridgeline:proj-retro", INSTAGRAM_RIDGELINE_TOKEN: SEED, INSTAGRAM_STATE_DIR: STATE_DIR },
     fetchImpl,
     fs,
     now: () => NOW,
@@ -251,11 +256,12 @@ test("createServer wires config, state and tools end to end over MCP", async () 
   const result = await client.callTool({ name: "list_accounts", arguments: {} });
   assert.equal(JSON.parse(result.content[0].text).accounts[0].username, "ridgeline.example.org");
   assert.ok(!calls.some((call) => call.path === "/refresh_access_token"));
-  assert.equal(JSON.parse(fs.files.get(STATE_FILE)).accounts.ridgeline.seedHash.length, 64);
+  assert.ok(fs.files.has(at("seeds", "ridgeline", sha(SEED))));
+  assert.equal(JSON.parse(fs.files.get(at("tokens", "ridgeline", "000001.json"))).token, SEED);
   await client.close();
 });
 
 test("createServer fails fast without the token or the state file", () => {
-  assert.throws(() => createServer({ env: { INSTAGRAM_ACCOUNTS: "a:b", INSTAGRAM_STATE_FILE: STATE_FILE } }), /INSTAGRAM_A_TOKEN/);
-  assert.throws(() => createServer({ env: { INSTAGRAM_ACCOUNTS: "a:b", INSTAGRAM_A_TOKEN: "tok-aaaa" } }), /INSTAGRAM_STATE_FILE/);
+  assert.throws(() => createServer({ env: { INSTAGRAM_ACCOUNTS: "a:b", INSTAGRAM_STATE_DIR: STATE_DIR } }), /INSTAGRAM_A_TOKEN/);
+  assert.throws(() => createServer({ env: { INSTAGRAM_ACCOUNTS: "a:b", INSTAGRAM_A_TOKEN: "tok-aaaa" } }), /INSTAGRAM_STATE_DIR/);
 });
