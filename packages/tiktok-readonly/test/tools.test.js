@@ -43,7 +43,7 @@ test("list_accounts returns totals only and reports per account failures", async
 
   const failing = setup(() => apiFail(500, "internal_error", `boom ${ACCESS}`));
   const failed = parseText(await failing.server.call("list_accounts"));
-  assert.match(failed.accounts[0].error, /HTTP 500/);
+  assert.match(failed.accounts[0].error, /tiktok error 500/);
   assert.ok(!JSON.stringify(failed).includes(ACCESS));
 });
 

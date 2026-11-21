@@ -138,7 +138,7 @@ test("source_health flags an expired refresh token by date and an expiring one w
 
 test("source_health maps a refresh token rejected by TikTok to expired", async () => {
   const ctx = makeContext((call) => (call.path === "/v2/oauth/token/" ? tokenFail(400, "invalid_grant", `revoked ${REFRESH}`) : healthyRoute(call)), {
-    state: validState({ retro: { accessToken: "act.old", accessExpiresAt: "2026-11-18T10:00:00.000Z", refreshToken: REFRESH, refreshExpiresAt: "2027-05-01T00:00:00.000Z" } }),
+    state: validState({ retro: { accessToken: "act.old-token-aaaa", accessExpiresAt: "2026-11-18T10:00:00.000Z", refreshToken: REFRESH, refreshExpiresAt: "2027-05-01T00:00:00.000Z" } }),
   });
   const health = await collectSourceHealth(ctx, NOW);
   assert.equal(health.credential.state, "expired");
@@ -325,7 +325,7 @@ test("a truncated list with no readable video leaves every month unknown", async
   const ctx = makeContext(route({ pages: [{ videos: [{ id: "" }], cursor: 1, has_more: true }, { videos: [], cursor: 2, has_more: true }] }), { accounts: ONE });
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-10-01", to: "2026-11-18" }, NOW);
   assert.ok(findSeries(snapshot, "retro", "videos_published").points.every((point) => point.value === null));
-  assert.ok(snapshot.notes.some((note) => note.includes("1 videos without an id")));
+  assert.ok(snapshot.notes.some((note) => note.includes("1 videos with an unrecognized id or creation time")));
 });
 
 test("the list stops paging once it passed the start of the range and stays complete", async () => {
@@ -389,7 +389,7 @@ test("a missing or rejected credential gives one hint and unknown content series
 
   const rejected = makeContext((call) => (call.path === "/v2/oauth/token/" ? tokenFail(400, "invalid_grant", "revoked") : route()(call)), {
     accounts: ONE,
-    state: validState({ retro: { accessToken: "act.old", accessExpiresAt: "2026-11-18T10:00:00.000Z", refreshToken: REFRESH } }),
+    state: validState({ retro: { accessToken: "act.old-token-aaaa", accessExpiresAt: "2026-11-18T10:00:00.000Z", refreshToken: REFRESH } }),
   });
   const result = await collectSourceSnapshot(rejected, { from: "2026-10-01", to: "2026-11-18" }, NOW);
   assert.equal(rejected.calls.filter((call) => call.path === "/v2/video/list/").length, 0);
@@ -486,7 +486,7 @@ function backingOff(extra = {}) {
   });
   ctx.fs.files.set(at("refresh", "retro", "1"), "{}");
   ctx.fs.mtimes.set(at("refresh", "retro", "1"), ctx.clock.ms - 60 * 60000);
-  ctx.fs.files.set(at("refresh", "retro", "1.failed"), JSON.stringify({ attempt: 0, at: "x", error: "HTTP 429: slow down" }));
+  ctx.fs.files.set(at("refresh", "retro", "1.failed"), JSON.stringify({ attempt: 0, at: "x", error: "rate limited" }));
   ctx.fs.mtimes.set(at("refresh", "retro", "1.failed"), ctx.clock.ms - 1000);
   return ctx;
 }
@@ -499,7 +499,7 @@ test("while a refresh is backing off the credential is unknown with the next att
   assert.equal(health.credential.state, "unknown");
   assert.equal(health.details["account.retro.credential"], "unknown");
   assert.equal(health.details["account.retro.reachable"], false);
-  assert.match(health.problems[0], /pending \(HTTP 429: slow down, next attempt at 2026-11-18T12:04:59\.000Z\): no TikTok call was made/);
+  assert.match(health.problems[0], /pending \(rate limited, next attempt at 2026-11-18T12:04:59\.000Z\): no TikTok call was made/);
   assert.equal(ctx.calls.length, 0);
 });
 

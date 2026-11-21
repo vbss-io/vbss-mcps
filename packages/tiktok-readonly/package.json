@@ -1,6 +1,6 @@
 {
   "name": "@vbss-ai/mcp-tiktok-readonly",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Read-only TikTok MCP server for own-account totals, per-video performance and a source contract v1 snapshot",
   "keywords": [

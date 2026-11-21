@@ -8,7 +8,7 @@ import { loadConfig, parseEnvFile } from "./config.js";
 import { createStore } from "./store.js";
 import { exchangeAuthorizationCode, SCOPES, tokenRecord } from "./tiktok.js";
 import { createTokenManager } from "./token.js";
-import { messageOf } from "./util.js";
+import { SafeError, messageOf } from "./util.js";
 
 export const AUTHORIZE_URL = "https://www.tiktok.com/v2/auth/authorize/";
 const USAGE = "usage: node src/auth.js <accountKey> [--env-file <path>] [--pkce]";
@@ -22,19 +22,19 @@ export function parseArgs(argv) {
     if (arg === "--env-file") {
       envFile = argv[index + 1];
       index += 1;
-      if (!envFile || envFile.startsWith("--")) throw new Error(`--env-file needs a path; ${USAGE}`);
+      if (!envFile || envFile.startsWith("--")) throw new SafeError(`--env-file needs a path; ${USAGE}`);
     } else if (arg.startsWith("--env-file=")) {
       envFile = arg.slice("--env-file=".length);
-      if (envFile === "") throw new Error(`--env-file needs a path; ${USAGE}`);
+      if (envFile === "") throw new SafeError(`--env-file needs a path; ${USAGE}`);
     } else if (arg === "--pkce") {
       pkce = true;
     } else if (arg.startsWith("--")) {
-      throw new Error(`unknown option ${arg}; ${USAGE}`);
+      throw new SafeError(`unknown option ${arg}; ${USAGE}`);
     } else {
       positional.push(arg);
     }
   }
-  if (positional.length !== 1) throw new Error(USAGE);
+  if (positional.length !== 1) throw new SafeError(USAGE);
   return { accountKey: positional[0], envFile, pkce };
 }
 
@@ -54,23 +54,33 @@ export function buildAuthorizeUrl(config, { state, codeChallenge = null }) {
 
 export function parseCallback(input, expectedState) {
   const text = String(input ?? "").trim();
-  if (text === "") throw new Error("nothing was pasted");
+  if (text === "") throw new SafeError("nothing was pasted");
   let params = null;
   if (/^https?:\/\//i.test(text)) {
-    params = new URL(text).searchParams;
+    try {
+      params = new URL(text).searchParams;
+    } catch {
+      throw new SafeError("the pasted text is not a valid URL");
+    }
   } else if (/(^|[?&])code=/.test(text)) {
     params = new URLSearchParams(text.replace(/^\?/, ""));
   }
   if (params === null) {
-    return { code: text.includes("%") ? decodeURIComponent(text) : text, stateChecked: false };
+    try {
+      return { code: text.includes("%") ? decodeURIComponent(text) : text, stateChecked: false };
+    } catch {
+      throw new SafeError("the pasted code is not valid percent-encoding");
+    }
   }
   const denied = params.get("error");
-  if (denied) throw new Error(`authorization was not granted: ${denied}`);
+  if (denied) {
+    throw new SafeError(/^[a-z_]{1,40}$/.test(denied) ? `authorization was not granted: ${denied}` : "authorization was not granted");
+  }
   if (params.get("state") !== expectedState) {
-    throw new Error("state mismatch: the pasted URL does not belong to this authorization, refusing the code");
+    throw new SafeError("state mismatch: the pasted URL does not belong to this authorization, refusing the code");
   }
   const code = params.get("code");
-  if (!code) throw new Error("the pasted URL has no code parameter");
+  if (!code) throw new SafeError("the pasted URL has no code parameter");
   return { code, stateChecked: true };
 }
 
@@ -98,12 +108,20 @@ export async function runAuth({
   let secrets = [];
   try {
     const args = parseArgs(argv);
-    const fileEnv = args.envFile ? parseEnvFile(await readFile(args.envFile)) : {};
+    let fileText = "";
+    if (args.envFile) {
+      try {
+        fileText = await readFile(args.envFile);
+      } catch {
+        throw new SafeError("the env file could not be read");
+      }
+    }
+    const fileEnv = args.envFile ? parseEnvFile(fileText) : {};
     const config = loadConfig({ ...fileEnv, ...env });
     secrets = config.secrets;
     const account = config.accounts.find((item) => item.key === args.accountKey);
     if (!account) {
-      throw new Error(`account "${args.accountKey}" is not configured. Configured: ${config.accounts.map((item) => item.key).join(", ")}`);
+      throw new SafeError(`account "${args.accountKey}" is not configured. Configured: ${config.accounts.map((item) => item.key).join(", ")}`);
     }
     const state = randomBytes(16).toString("hex");
     const usePkce = args.pkce || config.pkce;

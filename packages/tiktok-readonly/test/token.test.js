@@ -137,7 +137,7 @@ test("the refresh call is a single attempt: a 429 is not retried and leaves a fa
   assert.equal(session.seq, 1);
   const view = viewOf(ctx);
   assert.equal(view.tokens.length, 1);
-  assert.match(ctx.tokens.lastEvent("retro").error, /HTTP 429/);
+  assert.match(ctx.tokens.lastEvent("retro").error, /rate limited/);
   assert.equal(JSON.parse(ctx.fs.files.get(at("refresh", "retro", "1.failed"))).attempt, 0);
   assert.deepEqual(view.invalid, []);
 });
@@ -150,7 +150,7 @@ test("after a failure the next attempt waits 5 minutes, then goes through the nu
   const early = await ctx.tokens.ensureAccess(account);
   assert.equal(calls, 1);
   assert.equal(early.seq, 1);
-  assert.match(ctx.tokens.lastEvent("retro").error, /HTTP 503/);
+  assert.match(ctx.tokens.lastEvent("retro").error, /tiktok error 503/);
   ctx.clock.ms += 1000;
   ctx.fs.files.set(at("tokens", "retro", "000001.json"), JSON.stringify(expiredAccess()));
   const retried = await ctx.tokens.ensureAccess(account);
@@ -161,7 +161,7 @@ test("after a failure the next attempt waits 5 minutes, then goes through the nu
 
 test("when the access token is already dead a failing refresh answers with a temporary problem, not a call", async () => {
   const ctx = makeContext(() => tokenFail(503, "server_error", "down"), { files: defaultFiles(chain("retro", expiredAccess())) });
-  await assert.rejects(ctx.tokens.withToken(account, async () => "never"), (error) => error instanceof RefreshPendingError && error.code === "refresh_pending" && /failed \(HTTP 503/.test(error.message) && /next attempt at/.test(error.message) && !/no TikTok call was made/.test(error.message));
+  await assert.rejects(ctx.tokens.withToken(account, async () => "never"), (error) => error instanceof RefreshPendingError && error.code === "refresh_pending" && /failed \(tiktok error 503/.test(error.message) && /next attempt at/.test(error.message) && !/no TikTok call was made/.test(error.message));
   assert.equal(tokenCalls(ctx).length, 1);
   assert.equal(ctx.calls.length, 1);
 });
@@ -173,13 +173,13 @@ test("retries are unbounded but backed off 5 minutes, 15 minutes, then 1 hour, a
     const ctx = makeContext(() => tokenOk(), { files: defaultFiles(chain("retro", expiredAccess())) });
     stamp(ctx, "refresh/retro/1", 5 * 3600000);
     for (let index = 1; index <= attempt; index++) stamp(ctx, `refresh/retro/1.retry${index}`, 5 * 3600000);
-    ctx.fs.files.set(at("refresh", "retro", "1.failed"), JSON.stringify({ attempt, at: "x", error: "HTTP 503: down" }));
+    ctx.fs.files.set(at("refresh", "retro", "1.failed"), JSON.stringify({ attempt, at: "x", error: "tiktok error 503" }));
     ctx.fs.mtimes.set(at("refresh", "retro", "1.failed"), ctx.clock.ms - (wait - 1000));
     const blocked = await ctx.tokens.ensureAccess(account);
     assert.equal(blocked.accessToken, null);
     assert.deepEqual(blocked.credential, { state: "unknown", expiresAt: row().refreshExpiresAt });
     assert.equal(blocked.pending.called, false);
-    assert.match(blocked.pending.detail, new RegExp(`HTTP 503: down, next attempt at ${iso(ctx.clock.ms + 1000)}`));
+    assert.match(blocked.pending.detail, new RegExp(`tiktok error 503, next attempt at ${iso(ctx.clock.ms + 1000)}`));
     assert.equal(ctx.calls.length, 0);
     const error = await ctx.tokens.withToken(account, async () => "never").catch((caught) => caught);
     assert.ok(error instanceof RefreshPendingError);
@@ -514,7 +514,7 @@ test("saveAuthorization creates the next free seq and beats an in-flight refresh
   assert.equal(view.current.source, "auth");
   assert.equal(view.current.refreshHash, sha("rft.helper-refresh-aaaa"));
   assert.equal(await ctx.tokens.saveAuthorization(account, helperResponse), 3);
-  await assert.rejects(ctx.tokens.saveAuthorization(account, { access_token: "act.no-refresh-aaaa" }), /did not return a refresh token/);
+  await assert.rejects(ctx.tokens.saveAuthorization(account, { access_token: "act.no-refresh-aaaa", expires_in: 3600 }), /did not return a refresh token/);
 });
 
 test("a dead claim is rescued through a numbered retry; if the winner had consumed the token the retry gets invalid_grant and marks the seq", async () => {
@@ -576,7 +576,7 @@ test("a 429 after a 70 second wait leaves a failed marker that blocks every othe
   const blocked = await other.tokens.ensureAccess(account);
   assert.equal(other.calls.length, 0);
   assert.equal(blocked.seq, 1);
-  assert.match(other.tokens.lastEvent("retro").error, /HTTP 429/);
+  assert.match(other.tokens.lastEvent("retro").error, /rate limited/);
   clock.ms += BACKOFF_MS[0];
   await other.tokens.ensureAccess(account);
   assert.equal(other.calls.length, 1);

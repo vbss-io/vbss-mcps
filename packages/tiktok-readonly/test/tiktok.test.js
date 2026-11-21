@@ -18,27 +18,32 @@ test("tokenRecord converts lifetimes with the clock, keeps the previous refresh 
     refreshExpiresAt: "2026-11-19T12:00:00.000Z",
     scope: "a,b",
   });
-  const kept = tokenRecord({ access_token: ACCESS }, NOW_MS, { refreshToken: REFRESH, refreshExpiresAt: "2027-01-01T00:00:00.000Z", scope: "old" });
+  const kept = tokenRecord({ access_token: ACCESS, expires_in: 7200 }, NOW_MS, { refreshToken: REFRESH, refreshExpiresAt: "2027-01-01T00:00:00.000Z", scope: "old" });
   assert.equal(kept.refreshToken, REFRESH);
   assert.equal(kept.refreshExpiresAt, "2027-01-01T00:00:00.000Z");
   assert.equal(kept.scope, "old");
   assert.equal(kept.accessExpiresAt, "2026-11-18T14:00:00.000Z");
-  const bare = tokenRecord({ access_token: ACCESS, refresh_token: "" }, NOW_MS);
+  const bare = tokenRecord({ access_token: ACCESS, expires_in: 60 }, NOW_MS);
   assert.deepEqual([bare.refreshToken, bare.refreshExpiresAt, bare.scope], [null, null, null]);
-  assert.throws(() => tokenRecord({}, NOW_MS), /access token/);
-  assert.throws(() => tokenRecord(null, NOW_MS), /access token/);
+  const shape = (error) => error.message === "unrecognized response shape (oauth token)";
+  assert.throws(() => tokenRecord({}, NOW_MS), shape);
+  assert.throws(() => tokenRecord(null, NOW_MS), shape);
+  assert.throws(() => tokenRecord({ access_token: ACCESS }, NOW_MS), shape);
+  assert.throws(() => tokenRecord({ access_token: ACCESS, expires_in: 60, refresh_token: "" }, NOW_MS), shape);
 });
 
 test("user stats send the documented fields with a bearer token and null what is missing", async () => {
-  const ctx = makeContext(() => apiOk({ user: { follower_count: 7, likes_count: "x", display_name: "someone", bio_description: "bio" } }));
+  const ctx = makeContext(() => apiOk({ user: { follower_count: 7, likes_count: null, display_name: "someone", bio_description: "bio" } }));
   const stats = await ctx.api.fetchUserStats("retro");
   assert.deepEqual(stats, { follower_count: 7, following_count: null, likes_count: null, video_count: null });
   const call = ctx.calls[0];
   assert.equal(call.method, "GET");
   assert.equal(call.query.fields, "follower_count,following_count,likes_count,video_count");
   assert.equal(call.headers.Authorization, `Bearer ${ACCESS}`);
+  const bare = makeContext(() => apiOk({ user: {} }));
+  assert.equal((await bare.api.fetchUserStats("retro")).follower_count, null);
   const empty = makeContext(() => apiOk({}));
-  assert.equal((await empty.api.fetchUserStats("retro")).follower_count, null);
+  await assert.rejects(empty.api.fetchUserStats("retro"), (error) => error.message === "unrecognized response shape (user info)");
   assert.throws(() => empty.api.fetchUserStats("ghost"), /not configured/);
 });
 
@@ -101,18 +106,25 @@ test("video list stops when the cursor does not advance, and skips videos withou
   assert.equal((await noCursor.api.fetchVideos("retro", { maxPages: 5 })).pages, 1);
   const messy = makeContext(() =>
     apiOk({
-      videos: [video("2026-11-10T10:00:00Z", { duration: "long", view_count: undefined }), { id: "", create_time: 5 }, { id: "x", create_time: 0 }, { id: 99, create_time: 1700000000 }, null, { id: "y" }],
+      videos: [
+        video("2026-11-10T10:00:00Z", { duration: "long", view_count: undefined }),
+        { id: "", create_time: 1700000000 },
+        { id: "12345", create_time: 0 },
+        { id: "99999", create_time: 1700000000 },
+        null,
+        { id: "12345" },
+        { id: 12345, create_time: 1700000000 },
+      ],
       has_more: false,
     })
   );
   const parsed = await messy.api.fetchVideos("retro");
-  assert.equal(parsed.skipped, 4);
+  assert.equal(parsed.skipped, 5);
   assert.equal(parsed.videos.length, 2);
+  assert.equal(parsed.degraded, 2);
   assert.equal(parsed.videos[0].duration, null);
   assert.equal(parsed.videos[0].view_count, null);
-  assert.equal(parsed.videos[1].id, "99");
-  const notArray = makeContext(() => apiOk({ videos: "nope", has_more: false }));
-  assert.deepEqual((await notArray.api.fetchVideos("retro")).videos, []);
+  assert.equal(parsed.videos[1].id, "99999");
 });
 
 test("video list stops early once a page reaches before the requested bound", async () => {
@@ -148,6 +160,6 @@ test("the code exchange sends the redirect uri, and the verifier only when PKCE 
   assert.equal(calls[2].form.grant_type, "refresh_token");
   const failing = makeFetch(() => apiFail(429, "rate_limit_exceeded", "slow"));
   const failingClient = createClient({ secrets: [], fetchImpl: failing.fetchImpl, sleep: async () => {} });
-  await assert.rejects(refreshAccessToken(failingClient, config, REFRESH), /HTTP 429/);
+  await assert.rejects(refreshAccessToken(failingClient, config, REFRESH), (error) => error.message === "rate limited");
   assert.equal(failing.calls.length, 1);
 });

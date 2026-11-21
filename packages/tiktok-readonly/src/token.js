@@ -1,7 +1,7 @@
 import { TiktokApiError, isExpiredCredential } from "./client.js";
 import { ORPHAN_MS } from "./store.js";
 import { refreshAccessToken, tokenRecord } from "./tiktok.js";
-import { messageOf, sha256 } from "./util.js";
+import { INVALID_MARKER, SafeError, errorClassOf, messageOf, parseInstant, sha256 } from "./util.js";
 
 const MINUTE_MS = 60000;
 const DAY_MS = 86400000;
@@ -40,8 +40,8 @@ export class RefreshPendingError extends TiktokApiError {
 
 export function credentialOf(row, nowMs) {
   if (row === null) return { state: "unknown", expiresAt: null };
-  const parsed = typeof row.refreshExpiresAt === "string" ? Date.parse(row.refreshExpiresAt) : Number.NaN;
-  const expiresAt = Number.isNaN(parsed) ? null : new Date(parsed).toISOString();
+  const expiresAt = parseInstant(row.refreshExpiresAt);
+  const parsed = expiresAt === null ? Number.NaN : Date.parse(expiresAt);
   if (row.invalid === true) return { state: "expired", expiresAt: expiresAt ?? new Date(nowMs).toISOString() };
   if (expiresAt === null) return { state: "valid", expiresAt: null };
   if (parsed <= nowMs) return { state: "expired", expiresAt };
@@ -51,8 +51,13 @@ export function credentialOf(row, nowMs) {
 
 function accessValidFor(row, nowMs, marginMs) {
   if (typeof row.accessToken !== "string" || row.accessToken === "" || row.rejected === true) return false;
-  const expires = Date.parse(row.accessExpiresAt ?? "");
-  return !Number.isNaN(expires) && expires - nowMs > marginMs;
+  const expiresAt = parseInstant(row.accessExpiresAt);
+  return expiresAt !== null && Date.parse(expiresAt) - nowMs > marginMs;
+}
+
+function failedRecord(value) {
+  if (value === null || typeof value !== "object" || !Number.isInteger(value.attempt) || value.attempt < 0) return null;
+  return { attempt: value.attempt, error: value.error === undefined || value.error === null ? null : errorClassOf(value.error) };
 }
 
 function attemptIndex(name, seq) {
@@ -160,7 +165,7 @@ export function createTokenManager({ store, client, config, now = () => new Date
     if (names.length === 0) return { allowed: true, index: 0, name: String(seq), inFlight: false, error: null, nextAttemptAt: null };
     const latest = names.reduce((best, item) => (item[1] > best[1] ? item : best));
     const next = latest[1] + 1;
-    const failed = await store.readJson(`refresh/${key}/${seq}.failed`);
+    const failed = failedRecord(await store.readJson(`refresh/${key}/${seq}.failed`));
     let waitMs;
     let age;
     let inFlight = false;
@@ -168,7 +173,7 @@ export function createTokenManager({ store, client, config, now = () => new Date
     if (failed && failed.attempt === latest[1]) {
       waitMs = backoffFor(failed.attempt);
       age = (await store.ageMs(`refresh/${key}/${seq}.failed`)) ?? 0;
-      error = failed.error ?? null;
+      error = failed.error;
     } else {
       waitMs = CLAIM_DEAD_MS;
       age = (await store.ageMs(`refresh/${key}/${latest[0]}`)) ?? 0;
@@ -229,7 +234,8 @@ export function createTokenManager({ store, client, config, now = () => new Date
         await markInvalid(account.key, current.seq);
         return { refreshed: false, discarded: false, error: null, called: true, nextAttemptAt: null };
       }
-      const message = messageOf(error, [current.refreshToken, current.accessToken, ...config.secrets]);
+      const described = messageOf(error, [current.refreshToken, current.accessToken, ...config.secrets]);
+      const message = errorClassOf(described) === INVALID_MARKER ? "unexpected error" : described;
       await store.writeJson(`refresh/${account.key}/${current.seq}.failed`, { attempt: attempt.index, at: nowIso, error: message }).catch(() => {});
       return {
         refreshed: false,
@@ -332,7 +338,7 @@ export function createTokenManager({ store, client, config, now = () => new Date
     lastEvent: (key) => events.get(key) ?? { refreshed: false, discarded: false, error: null },
     saveAuthorization: async (account, response) => {
       const record = tokenRecord(response, now().getTime());
-      if (record.refreshToken === null) throw new Error("TikTok did not return a refresh token");
+      if (record.refreshToken === null) throw new SafeError("TikTok did not return a refresh token");
       return store.createToken(account.key, {
         ...record,
         refreshHash: sha256(record.refreshToken),

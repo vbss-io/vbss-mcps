@@ -53,7 +53,7 @@ Sem as variáveis obrigatórias válidas o servidor encerra na partida dizendo q
 | Tool | Descrição |
 | --- | --- |
 | `list_accounts` | Totais de cada conta de `TIKTOK_ACCOUNTS`: `follower_count`, `following_count`, `likes_count`, `video_count`. Sem nome, avatar nem bio. Conta que falha vem com `error` |
-| `list_videos` | `account` (chave ou projeto único), `limit` (1 a 20, padrão 20), `cursor` (o `nextCursor` anterior), `max_pages` (1 a 10, padrão 1): `id`, `create_time` (ISO), `duration`, `view_count`, `like_count`, `comment_count`, `share_count`, do mais novo para o mais antigo |
+| `list_videos` | `account` (chave ou projeto único), `limit` (1 a 20, padrão 20), `cursor` (o `nextCursor` anterior), `max_pages` (1 a 10, padrão 1): `id`, `create_time` (ISO), `duration`, `view_count`, `like_count`, `comment_count`, `share_count`, do mais novo para o mais antigo, mais `skipped` (linhas ilegíveis) e `degraded` (vídeos com contador ilegível, que vem `null`) |
 | `source_health` | Documento de saúde (contrato v1): credencial por conta, alcance e totais atuais. Grava os totais de hoje no histórico |
 | `source_snapshot` | Snapshot (contrato v1) de `{ from, to }`: séries diárias e mensais por conta. Grava os totais de hoje no histórico |
 
@@ -69,12 +69,12 @@ Sem as variáveis obrigatórias válidas o servidor encerra na partida dizendo q
 
 `source_snapshot`:
 
-- `period`, `generatedAt`, `rawRef: null`, `revision` (hash do período e das séries, estável quando nada mudou) e `notes`, no mesmo formato dos demais pacotes.
+- `period` (instantes ISO nas meias-noites locais do fuso `TIKTOK_TIMEZONE`), `generatedAt`, `rawRef: null`, `revision` (hash do período e das séries, estável quando nada mudou) e `notes`, no mesmo formato dos demais pacotes.
 - Dimensões de toda série: `{ project, account }`.
 - Séries diárias, uma por dia local do intervalo, lidas do histórico do diretório de estado: `followers`, `likes_total`, `videos`. O dia de hoje é `partial`; dia sem leitura no histórico é `null` com `unknown`; dia futuro é `unknown`. O valor de um dia é a última leitura feita naquele dia.
 - Séries mensais de conteúdo, uma por mês do intervalo: `videos_published` e, somando os vídeos publicados naquele mês, `video_views`, `video_likes`, `video_comments`, `video_shares`. Os contadores são o acumulado de toda a vida do vídeo até o momento da leitura, não o que aconteceu dentro do mês (há uma nota explicando isso).
 - Mês `partial`: o mês corrente, o recortado por `from`/`to` e qualquer mês com vídeo publicado há menos de 7 dias. Mês sem vídeos, com a lista completa, vale 0 (contagem de eventos). Vídeo sem algum contador torna a soma daquele mês `null` com `unknown`.
-- Falha de consulta vira `null` com `unknown` e uma nota. Nunca 0 para dado ausente.
+- Falha de consulta, resposta fora do formato ou valor fora da faixa vira `null` com `unknown` e uma nota. Nunca 0 para dado ausente. Uma passada final garante que todo ponto `null` é `unknown` e nenhum ponto com valor é `unknown`.
 
 ## Diretório de estado
 
@@ -143,10 +143,26 @@ O servidor renova sozinho o access token quando ele vence ou está a menos de 10
 
 ## Segurança
 
+A saída deste MCP é lida por agentes de LLM e guardada pelo Hub, então tudo que vem da API do TikTok ou de um arquivo do diretório de estado é tratado como não confiável.
+
 - Somente chamadas de leitura. O cliente só aceita `GET /v2/user/info/`, `POST /v2/video/list/` (consulta de leitura documentada) e `POST /v2/oauth/token/` (troca e renovação de token); qualquer outra requisição é recusada antes de qualquer rede.
-- Segredos (client secret, tokens, código de autorização, verifier) são removidos de mensagens de erro, notas, `details` e saídas.
-- Nenhum dado pessoal sai do MCP: nada de nome, avatar, bio, título ou descrição de vídeo, comentário ou identidade de quem interagiu.
+- Nenhum texto livre remoto sai do MCP. Erros da API viram só classes: `bad request`, `unauthorized`, `permission denied (<recurso>)`, `not found`, `rate limited`, `tiktok error <status>`, `network error`, `unrecognized response shape (<recurso>)` e `unexpected response (<recurso>)`, com `<recurso>` entre `user info`, `video list` e `oauth token`. `message`, `error_description`, corpo da resposta e mensagens de exceção do JavaScript nunca são copiados (exceção inesperada vira `unexpected error`). O `error` do OAuth só é guardado como código se casar com `^[a-z_]{1,40}$`, e mesmo assim não é impresso. Só os erros de validação próprios (data inválida, conta desconhecida, configuração) mantêm o texto.
+- Toda resposta consumida passa por um schema explícito (zod). Corpo ou linha fora do formato falha fechado: o valor vira `null` com `completeness: "unknown"` e uma nota contada, nunca 0 e nunca omitido em silêncio. Não há `?? 0` nem `?? []` em campo remoto.
+  - Tokens: string só com `[A-Za-z0-9._~*!+/=-]`, de 8 a 2048 caracteres; `expires_in` e `refresh_expires_in` inteiros positivos até 10 anos; `scope` só com `[A-Za-z0-9_.:,-]` até 300 caracteres. Resposta de token fora do formato é recusada inteira e nunca vira o token vigente.
+  - Vídeos: `id` string numérica `^\d{5,25}$`; `create_time` inteiro entre 2000 e 2100 e não mais de 1 dia no futuro; contadores inteiros seguros e não negativos; `has_more` booleano; `cursor` inteiro seguro e não negativo; no máximo 100 linhas por página. Linha com `id` ou `create_time` inválido deixa todas as séries de conteúdo da conta `unknown` (não dá para saber a que mês pertencia) com uma nota; contador inválido torna `unknown` só as somas do mês do vídeo; soma fora do inteiro seguro é `unknown`.
+  - Totais da conta: contadores inteiros seguros e não negativos; campo ausente vira `null` (nunca 0).
+- O que é lido de volta do diretório de estado também é validado: arquivo de token fora do formato (token, datas entre 2000 e 2100, escopo, hash, origem) é ignorado e nunca vira o vigente (vale o anterior válido); totais do histórico fora do formato viram `null`; nome de arquivo de dia que não seja uma data real entre 2000 e 2100 é ignorado; o `error` de `refresh/<conta>/<N>.failed` só é exibido se for uma das classes acima, senão aparece `(invalid)`. Arquivo corrompido ou hostil não injeta texto nem número na saída.
+- Segredos (client secret, tokens, código de autorização, verifier) são removidos de mensagens de erro, notas, `details` e saídas. A semente `TIKTOK_<CHAVE>_REFRESH_TOKEN` com formato inesperado é recusada na partida sem repetir o valor.
+- Nenhum dado pessoal sai do MCP: nada de nome, avatar, bio, título ou descrição de vídeo, comentário ou identidade de quem interagiu. Os ids de vídeo expostos são os dos vídeos da própria conta.
 - Contas fora de `TIKTOK_ACCOUNTS` são recusadas.
+- `period` do snapshot usa as meias-noites locais do fuso configurado em `TIKTOK_TIMEZONE`; `credential.state` é sempre `valid`, `expiring`, `expired` ou `unknown`; `rawRef` é `null`.
+
+Limites conhecidos:
+
+- Uma resposta de renovação de token fora do formato é recusada mesmo que o TikTok já tenha rotacionado o refresh token do lado dele; nesse caso a próxima renovação recebe `invalid_grant` e é preciso rodar o auxiliar de autorização. É o custo de falhar fechado.
+- Conta sem nenhum vídeo: se a Display API omitir `videos` na resposta (em vez de devolver lista vazia), as séries de conteúdo ficam `unknown` com a nota de formato não reconhecido, em vez de 0. Premissa não verificada contra a API real.
+- A lista de vídeos não tem deduplicação por id: o TikTok não documenta repetição entre páginas.
+- O formato de `create_time` (segundos Unix) e do `cursor` (milissegundos) segue a documentação pública e não foi exercitado contra a API real.
 
 ## Alternativa: usar a partir do clone
 
