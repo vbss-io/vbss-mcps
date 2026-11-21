@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { isAuthError, isExpiredCredential, isPermissionError } from "./client.js";
 import { projectFor } from "./ledger.js";
-import { toMajor } from "./money.js";
+import { isSafeMinor, toMajor } from "./money.js";
 import { collectFailedPayments, collectRevenue, collectSubscriptions } from "./revenue.js";
+import { Account, Balance, ProbeList, ProbeTransactions, shapeOf } from "./schemas.js";
 import {
   addDays,
   bucketOf,
@@ -20,17 +21,17 @@ import {
 export const CONTRACT_VERSION = 1;
 
 export const PROBES = [
-  { resource: "balance", path: "/v1/balance", query: {}, permission: "Balance" },
-  { resource: "account", path: "/v1/account", query: {}, permission: "Account" },
-  { resource: "balance_transactions", path: "/v1/balance_transactions", query: { limit: 1 }, permission: "Balance transaction sources" },
-  { resource: "charges", path: "/v1/charges", query: { limit: 1 }, permission: "Charges and Refunds" },
-  { resource: "refunds", path: "/v1/refunds", query: { limit: 1 }, permission: "Charges and Refunds" },
-  { resource: "disputes", path: "/v1/disputes", query: { limit: 1 }, permission: "Disputes" },
-  { resource: "payment_intents", path: "/v1/payment_intents", query: { limit: 1 }, permission: "PaymentIntents" },
-  { resource: "invoices", path: "/v1/invoices", query: { limit: 1 }, permission: "Invoices" },
-  { resource: "subscriptions", path: "/v1/subscriptions", query: { limit: 1, status: "all" }, permission: "Subscriptions" },
-  { resource: "customers", path: "/v1/customers", query: { limit: 1 }, permission: "Customers" },
-  { resource: "payouts", path: "/v1/payouts", query: { limit: 1 }, permission: "Payouts" },
+  { resource: "balance", path: "/v1/balance", query: {}, permission: "Balance", schema: Balance },
+  { resource: "account", path: "/v1/account", query: {}, permission: "Account", schema: Account },
+  { resource: "balance_transactions", path: "/v1/balance_transactions", query: { limit: 1 }, permission: "Balance transaction sources", schema: ProbeTransactions },
+  { resource: "charges", path: "/v1/charges", query: { limit: 1 }, permission: "Charges and Refunds", schema: ProbeList },
+  { resource: "refunds", path: "/v1/refunds", query: { limit: 1 }, permission: "Charges and Refunds", schema: ProbeList },
+  { resource: "disputes", path: "/v1/disputes", query: { limit: 1 }, permission: "Disputes", schema: ProbeList },
+  { resource: "payment_intents", path: "/v1/payment_intents", query: { limit: 1 }, permission: "PaymentIntents", schema: ProbeList },
+  { resource: "invoices", path: "/v1/invoices", query: { limit: 1 }, permission: "Invoices", schema: ProbeList },
+  { resource: "subscriptions", path: "/v1/subscriptions", query: { limit: 1, status: "all" }, permission: "Subscriptions", schema: ProbeList },
+  { resource: "customers", path: "/v1/customers", query: { limit: 1 }, permission: "Customers", schema: ProbeList },
+  { resource: "payouts", path: "/v1/payouts", query: { limit: 1 }, permission: "Payouts", schema: ProbeList },
 ];
 
 const MONEY_METRICS = ["gross", "refunds", "disputes", "fees", "net"];
@@ -50,9 +51,9 @@ async function probeAccount(client, account, details, problems) {
   for (const probe of PROBES) {
     const field = `${prefix}.${probe.resource}`;
     try {
-      const result = await client.get(probe.path, probe.query);
+      const result = shapeOf(probe.schema, await client.get(probe.path, probe.query), probe.resource);
       details[`${field}.readable`] = true;
-      if (probe.resource === "balance_transactions") latest = result?.data?.[0]?.created ?? null;
+      if (probe.resource === "balance_transactions") latest = result.data[0]?.created ?? null;
     } catch (error) {
       details[`${field}.readable`] = false;
       if (isAuthError(error)) {
@@ -124,8 +125,20 @@ function oldestOf(values) {
 
 function addTo(map, key, field, amount) {
   const entry = map.get(key) ?? {};
-  entry[field] = (entry[field] ?? 0) + amount;
+  const current = entry[field] ?? 0;
+  const next = current === null ? null : current + amount;
+  entry[field] = next !== null && isSafeMinor(next) ? next : null;
   map.set(key, entry);
+}
+
+function unknownPoint(window) {
+  return { from: window.from, to: window.to, value: null, completeness: "unknown" };
+}
+
+function sealPoint(point) {
+  const valid = point.value === null || (typeof point.value === "number" && Number.isFinite(point.value));
+  if (!valid || point.value === null || point.completeness === "unknown") return { ...point, value: null, completeness: "unknown" };
+  return point;
 }
 
 async function attempt(fn, resource, account, notes) {
@@ -146,10 +159,8 @@ async function accountSeries(account, context) {
   const money = new Map();
   const counts = new Map();
   const payouts = new Map();
-  const unmappedApps = new Set();
   const track = (currency, app) => {
     const project = projectFor(config, account, app);
-    if (app !== null && !Object.hasOwn(config.appProjects, app)) unmappedApps.add(app);
     combos.set(`${currency}|${project}`, { currency, project });
     return `${currency}|${project}`;
   };
@@ -160,9 +171,6 @@ async function accountSeries(account, context) {
     for (const row of data.rows) {
       const base = track(row.currency, row.app === UNATTRIBUTED ? null : row.app);
       for (const metric of MONEY_METRICS) addTo(money, `${base}|${row.bucket}`, metric, row[metric]);
-    }
-    if (data.noCurrency > 0) {
-      notes.push(`${account.key}: ${data.noCurrency} balance transaction${data.noCurrency === 1 ? "" : "s"} without a currency were left out of the series`);
     }
     for (const row of data.payouts) addTo(payouts, `${row.currency}|${row.bucket}`, "payouts", row.payouts);
     for (const warning of data.warnings) notes.push(`${account.key}: ${warning}`);
@@ -184,12 +192,9 @@ async function accountSeries(account, context) {
       const day = dayOf(seconds * 1000, timeZone);
       return day >= range.from && day <= range.to;
     };
-    let withoutCurrency = 0;
+    let unrecognized = 0;
     for (const item of data.subscriptions) {
-      if (item.currency === null) {
-        withoutCurrency += 1;
-        continue;
-      }
+      if (item.status === "other") unrecognized += 1;
       const base = track(item.currency, item.app);
       if (!NEVER_STARTED.has(item.status) && inRange(item.createdSeconds)) {
         addTo(counts, `${base}|${bucketOf(item.createdSeconds, timeZone, "month")}`, "subscriptions_new", 1);
@@ -205,8 +210,8 @@ async function accountSeries(account, context) {
       if (item.status === "trialing") addTo(point, base, "trialing", 1);
       if (item.status === "past_due") addTo(point, base, "pastDue", 1);
     }
-    if (withoutCurrency > 0) {
-      notes.push(`${account.key}: ${withoutCurrency} subscription${withoutCurrency === 1 ? "" : "s"} without a currency were left out of the series`);
+    if (unrecognized > 0) {
+      notes.push(`${account.key}: ${unrecognized} subscription${unrecognized === 1 ? "" : "s"} with an unrecognized status were not counted in any status series`);
     }
     for (const warning of data.warnings) notes.push(`${account.key}: ${warning}`);
     if (data.truncated) notes.push(`${account.key}: subscription list truncated, counts of older subscriptions are partial or unknown`);
@@ -215,9 +220,6 @@ async function accountSeries(account, context) {
   const invoices = await attempt(() => collectFailedPayments(client, config, range), "invoices", account, notes);
   if (invoices.ok) {
     const data = invoices.value;
-    if (data.noCurrency > 0) {
-      notes.push(`${account.key}: ${data.noCurrency} failed invoice${data.noCurrency === 1 ? "" : "s"} without a currency were left out of the series`);
-    }
     for (const failure of data.failures) {
       const base = track(failure.currency, failure.app);
       addTo(counts, `${base}|${bucketOf(failure.createdSeconds, timeZone, "month")}`, "payments_failed", 1);
@@ -225,13 +227,12 @@ async function accountSeries(account, context) {
     for (const warning of data.warnings) notes.push(`${account.key}: ${warning}`);
     if (data.truncated) notes.push(`${account.key}: invoice list truncated, failed payments of older months are partial or unknown`);
   }
-  if (unmappedApps.size > 0) {
-    notes.push(`${account.key}: appId values without a STRIPE_APP_PROJECTS mapping went to the account default project: ${[...unmappedApps].sort().join(", ")}`);
-  }
 
   const oldestMoney = revenue.ok && revenue.value.truncated ? revenue.value.oldestCreatedSeconds : null;
   const monthly = (window, base, cells, field, unitCurrency, group, meta) => {
-    const value = cells.get(`${base}|${window.key}`)?.[field] ?? 0;
+    const cell = cells.get(`${base}|${window.key}`)?.[field];
+    if (cell === null) return unknownPoint(window);
+    const value = cell ?? 0;
     const converted = unitCurrency === null ? value : toMajor(value, unitCurrency);
     return windowPoint(window, { value: converted, today, timeZone, groupOk: group.ok, ...meta });
   };
@@ -259,7 +260,7 @@ async function accountSeries(account, context) {
       monthly(window, base, counts, "payments_failed", null, invoices, invoiceMeta)));
     if (showPoint) {
       const entry = point.get(base) ?? {};
-      const mrrKnown = subscriptions.ok && (entry.mrrUnknown ?? 0) === 0;
+      const mrrKnown = subscriptions.ok && (entry.mrrUnknown ?? 0) === 0 && entry.mrr !== null;
       const known = (value) => (subscriptions.ok ? value : null);
       const completeness = subscriptions.ok ? "partial" : "unknown";
       const pointOf = (value, ok = subscriptions.ok) => [{ from: today, to: today, value: ok ? value : null, completeness: ok ? completeness : "unknown" }];
@@ -278,7 +279,7 @@ async function accountSeries(account, context) {
     make("payouts", currency, currency, accountProject, windows.map((window) =>
       monthly(window, currency, payouts, "payouts", currency, revenue, moneyMeta)));
   }
-  return series;
+  return series.map((entry) => ({ ...entry, points: entry.points.map(sealPoint) }));
 }
 
 function seriesKey(series) {

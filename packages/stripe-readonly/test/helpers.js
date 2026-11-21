@@ -40,7 +40,7 @@ export function txn(id, iso, reportingCategory, amount, fee, currency, source, e
     reporting_category: reportingCategory,
     description: "Private description",
     source,
-    fee_details: [],
+    fee_detailsX: [],
     ...extra,
   };
 }
@@ -78,7 +78,7 @@ export function subscription(id, status, createdIso, items, extra = {}) {
     status,
     created: seconds(createdIso),
     currency: "brl",
-    customer: "cus_unknown",
+    customer: "cus_unknownX",
     metadata: {},
     ended_at: null,
     canceled_at: null,
@@ -97,58 +97,58 @@ export function baseData() {
     },
     account: { id: "acct_1Private", country: "BR", default_currency: "brl", business_profile: { name: "Private Business" }, email: "owner@example.test" },
     transactions: [
-      txn("txn_t1", "2026-11-05T10:00:00Z", "charge", 10000, 500, "brl", chargeObject("ch_1", { payment_intent: "pi_1", customer: "cus_1" })),
-      txn("txn_t2", "2026-11-06T10:00:00Z", "charge", 5000, 300, "brl", chargeObject("ch_2", { payment_intent: "pi_2", customer: "cus_2" })),
-      txn("txn_t3", "2026-11-07T10:00:00Z", "charge", 2000, 88, "usd", chargeObject("ch_3", { payment_intent: "pi_3", customer: "cus_3", currency: "usd" })),
-      txn("txn_t4", "2026-11-08T10:00:00Z", "charge", 1000, 80, "brl", chargeObject("ch_4", { payment_intent: "pi_4", customer: "cus_4" })),
-      txn("txn_t5", "2026-11-09T10:00:00Z", "refund", -3000, 0, "brl", { id: "re_1", object: "refund", charge: "ch_1", payment_intent: "pi_1" }),
-      txn("txn_t6", "2026-11-10T10:00:00Z", "dispute", -5000, 1500, "brl", { id: "dp_1", object: "dispute", charge: "ch_2", payment_intent: "pi_2" }),
-      txn("txn_t7", "2026-11-11T10:00:00Z", "payout", -8000, 0, "brl", "po_1"),
-      txn("txn_t8", "2026-11-12T10:00:00Z", "fee", -200, 0, "brl", "fee_1", { type: "stripe_fee" }),
-      txn("txn_t9", "2026-11-13T10:00:00Z", "transfer", -100, 0, "brl", "tr_1"),
-      txn("txn_t10", "2026-11-14T10:00:00Z", "charge", 3000, 108, "jpy", chargeObject("ch_5", { metadata: { appId: "sage", userId: "user-secret" }, currency: "jpy" })),
-      txn("txn_t11", "2026-11-15T10:00:00Z", "charge", 4000, 200, "brl", chargeObject("ch_6", { payment_intent: "pi_6" })),
+      txn("txn_t1XXXXXX", "2026-11-05T10:00:00Z", "charge", 10000, 500, "brl", chargeObject("ch_1XXXXXXX", { payment_intent: "pi_1XXXXXXX", customer: "cus_1XXXXXXX" })),
+      txn("txn_t2XXXXXX", "2026-11-06T10:00:00Z", "charge", 5000, 300, "brl", chargeObject("ch_2XXXXXXX", { payment_intent: "pi_2XXXXXXX", customer: "cus_2XXXXXXX" })),
+      txn("txn_t3XXXXXX", "2026-11-07T10:00:00Z", "charge", 2000, 88, "usd", chargeObject("ch_3XXXXXXX", { payment_intent: "pi_3XXXXXXX", customer: "cus_3XXXXXXX", currency: "usd" })),
+      txn("txn_t4XXXXXX", "2026-11-08T10:00:00Z", "charge", 1000, 80, "brl", chargeObject("ch_4XXXXXXX", { payment_intent: "pi_4XXXXXXX", customer: "cus_4XXXXXXX" })),
+      txn("txn_t5XXXXXX", "2026-11-09T10:00:00Z", "refund", -3000, 0, "brl", { id: "re_1XXXXXXX", object: "refund", charge: "ch_1XXXXXXX", payment_intent: "pi_1XXXXXXX" }),
+      txn("txn_t6XXXXXX", "2026-11-10T10:00:00Z", "dispute", -5000, 1500, "brl", { id: "dp_1XXXXXXX", object: "dispute", charge: "ch_2XXXXXXX", payment_intent: "pi_2XXXXXXX" }),
+      txn("txn_t7XXXXXX", "2026-11-11T10:00:00Z", "payout", -8000, 0, "brl", "po_1XXXXXXX"),
+      txn("txn_t8XXXXXX", "2026-11-12T10:00:00Z", "fee", -200, 0, "brl", "fee_1XXXXXXX", { type: "stripe_fee" }),
+      txn("txn_t9XXXXXX", "2026-11-13T10:00:00Z", "transfer", -100, 0, "brl", "tr_1XXXXXXX"),
+      txn("txn_t10XXXXX", "2026-11-14T10:00:00Z", "charge", 3000, 108, "jpy", chargeObject("ch_5XXXXXXX", { metadata: { appId: "sage", userId: "user-secret" }, currency: "jpy" })),
+      txn("txn_t11XXXXX", "2026-11-15T10:00:00Z", "charge", 4000, 200, "brl", chargeObject("ch_6XXXXXXX", { payment_intent: "pi_6XXXXXXX" })),
     ],
     charges: {
-      ch_1: chargeObject("ch_1", { payment_intent: "pi_1", customer: "cus_1" }),
-      ch_2: chargeObject("ch_2", { payment_intent: "pi_2", customer: "cus_2" }),
+      ch_1XXXXXXX: chargeObject("ch_1XXXXXXX", { payment_intent: "pi_1XXXXXXX", customer: "cus_1XXXXXXX" }),
+      ch_2XXXXXXX: chargeObject("ch_2XXXXXXX", { payment_intent: "pi_2XXXXXXX", customer: "cus_2XXXXXXX" }),
     },
     paymentIntents: {
-      pi_1: { id: "pi_1", metadata: { appId: "indigo", userId: "user-secret" }, invoice: null, customer: "cus_1" },
-      pi_2: { id: "pi_2", metadata: {}, invoice: "in_2", customer: "cus_2" },
-      pi_3: { id: "pi_3", metadata: {}, invoice: null, customer: "cus_3" },
-      pi_4: { id: "pi_4", metadata: {}, invoice: null, customer: "cus_4" },
-      pi_6: { id: "pi_6", metadata: { appId: "otherapp" }, invoice: null, customer: null },
+      pi_1XXXXXXX: { id: "pi_1XXXXXXX", metadata: { appId: "indigo", userId: "user-secret" }, invoice: null, customer: "cus_1XXXXXXX" },
+      pi_2XXXXXXX: { id: "pi_2XXXXXXX", metadata: {}, invoice: "in_2XXXXXXX", customer: "cus_2XXXXXXX" },
+      pi_3XXXXXXX: { id: "pi_3XXXXXXX", metadata: {}, invoice: null, customer: "cus_3XXXXXXX" },
+      pi_4XXXXXXX: { id: "pi_4XXXXXXX", metadata: {}, invoice: null, customer: "cus_4XXXXXXX" },
+      pi_6XXXXXXX: { id: "pi_6XXXXXXX", metadata: { appId: "otherapp" }, invoice: null, customer: null },
     },
     invoicesById: {
-      in_2: { id: "in_2", customer: "cus_2", metadata: {}, subscription_details: { metadata: { appId: "sage", userId: "user-secret" } } },
+      in_2XXXXXXX: { id: "in_2XXXXXXX", customer: "cus_2XXXXXXX", metadata: {}, subscription_details: { metadata: { appId: "sage", userId: "user-secret" } } },
     },
     customers: {
-      cus_1: { id: "cus_1", email: "private@example.test", metadata: {} },
-      cus_2: { id: "cus_2", metadata: {} },
-      cus_3: { id: "cus_3", name: "Private Name", metadata: { appId: "ridge-line", userId: "user-secret" } },
-      cus_4: { id: "cus_4", metadata: {} },
-      cus_s2: { id: "cus_s2", metadata: { appId: "sage" } },
-      cus_unknown: { id: "cus_unknown", deleted: true },
+      cus_1XXXXXXX: { id: "cus_1XXXXXXX", email: "private@example.test", metadata: {} },
+      cus_2XXXXXXX: { id: "cus_2XXXXXXX", metadata: {} },
+      cus_3XXXXXXX: { id: "cus_3XXXXXXX", name: "Private Name", metadata: { appId: "ridge-line", userId: "user-secret" } },
+      cus_4XXXXXXX: { id: "cus_4XXXXXXX", metadata: {} },
+      cus_s2XXXXXX: { id: "cus_s2XXXXXX", metadata: { appId: "sage" } },
+      cus_unknownX: { id: "cus_unknownX", deleted: true },
     },
     subscriptions: [
-      subscription("sub_1", "active", "2026-11-02T10:00:00Z", [{ price: price(1000, "month"), quantity: 1 }], { metadata: { appId: "indigo" } }),
-      subscription("sub_2", "active", "2026-10-10T10:00:00Z", [{ price: price(12000, "year"), quantity: 2 }], { customer: "cus_s2" }),
-      subscription("sub_3", "trialing", "2026-11-10T10:00:00Z", [{ price: price(100, "week", 2, "usd"), quantity: 3 }], { currency: "usd", metadata: { appId: "ridge-line" } }),
-      subscription("sub_4", "canceled", "2026-08-01T10:00:00Z", [{ price: price(1000, "month"), quantity: 1 }], { metadata: { appId: "indigo" }, ended_at: seconds("2026-11-07T10:00:00Z"), canceled_at: seconds("2026-11-01T10:00:00Z") }),
-      subscription("sub_5", "incomplete_expired", "2026-11-03T10:00:00Z", [{ price: price(1000, "month"), quantity: 1 }], { metadata: { appId: "indigo" } }),
-      subscription("sub_6", "active", "2026-09-03T10:00:00Z", [{ price: price(null, "month", 1, "brl", { billing_scheme: "tiered" }), quantity: 1 }], { metadata: { appId: "sage" } }),
-      subscription("sub_7", "past_due", "2026-07-03T10:00:00Z", [{ price: price(500, "day", 1), quantity: 1 }], { metadata: { appId: "sage" } }),
+      subscription("sub_1XXXXXXX", "active", "2026-11-02T10:00:00Z", [{ price: price(1000, "month"), quantity: 1 }], { metadata: { appId: "indigo" } }),
+      subscription("sub_2XXXXXXX", "active", "2026-10-10T10:00:00Z", [{ price: price(12000, "year"), quantity: 2 }], { customer: "cus_s2XXXXXX" }),
+      subscription("sub_3XXXXXXX", "trialing", "2026-11-10T10:00:00Z", [{ price: price(100, "week", 2, "usd"), quantity: 3 }], { currency: "usd", metadata: { appId: "ridge-line" } }),
+      subscription("sub_4XXXXXXX", "canceled", "2026-08-01T10:00:00Z", [{ price: price(1000, "month"), quantity: 1 }], { metadata: { appId: "indigo" }, ended_at: seconds("2026-11-07T10:00:00Z"), canceled_at: seconds("2026-11-01T10:00:00Z") }),
+      subscription("sub_5XXXXXXX", "incomplete_expired", "2026-11-03T10:00:00Z", [{ price: price(1000, "month"), quantity: 1 }], { metadata: { appId: "indigo" } }),
+      subscription("sub_6XXXXXXX", "active", "2026-09-03T10:00:00Z", [{ price: price(null, "month", 1, "brl", { billing_scheme: "tiered" }), quantity: 1 }], { metadata: { appId: "sage" } }),
+      subscription("sub_7XXXXXXX", "past_due", "2026-07-03T10:00:00Z", [{ price: price(500, "day", 1), quantity: 1 }], { metadata: { appId: "sage" } }),
     ],
     invoices: [
-      { id: "in_a", status: "open", attempt_count: 2, created: seconds("2026-11-06T10:00:00Z"), currency: "brl", customer: "cus_1", subscription_details: { metadata: { appId: "indigo" } } },
-      { id: "in_b", status: "paid", attempt_count: 1, created: seconds("2026-11-06T11:00:00Z"), currency: "brl", customer: "cus_1", metadata: {} },
-      { id: "in_c", status: "uncollectible", attempt_count: 4, created: seconds("2026-10-06T11:00:00Z"), currency: "brl", customer: "cus_1", parent: { subscription_details: { metadata: { appId: "sage" } } } },
-      { id: "in_d", status: "open", attempt_count: 0, created: seconds("2026-11-07T11:00:00Z"), currency: "brl", customer: "cus_1" },
-      { id: "in_e", status: "open", attempt_count: 1, created: seconds("2026-11-08T11:00:00Z"), currency: "brl", customer: "cus_3" },
+      { id: "in_aXXXXXXX", status: "open", attempt_count: 2, created: seconds("2026-11-06T10:00:00Z"), currency: "brl", customer: "cus_1XXXXXXX", subscription_details: { metadata: { appId: "indigo" } } },
+      { id: "in_bXXXXXXX", status: "paid", attempt_count: 1, created: seconds("2026-11-06T11:00:00Z"), currency: "brl", customer: "cus_1XXXXXXX", metadata: {} },
+      { id: "in_cXXXXXXX", status: "uncollectible", attempt_count: 4, created: seconds("2026-10-06T11:00:00Z"), currency: "brl", customer: "cus_1XXXXXXX", parent: { subscription_details: { metadata: { appId: "sage" } } } },
+      { id: "in_dXXXXXXX", status: "open", attempt_count: 0, created: seconds("2026-11-07T11:00:00Z"), currency: "brl", customer: "cus_1XXXXXXX" },
+      { id: "in_eXXXXXXX", status: "open", attempt_count: 1, created: seconds("2026-11-08T11:00:00Z"), currency: "brl", customer: "cus_3XXXXXXX" },
     ],
     payouts: [
-      { id: "po_1", amount: 8000, currency: "brl", arrival_date: seconds("2026-11-12T00:00:00Z"), status: "paid", destination: "ba_private", description: "private" },
+      { id: "po_1XXXXXXX", amount: 8000, currency: "brl", arrival_date: seconds("2026-11-12T00:00:00Z"), status: "paid", destination: "ba_privateX", description: "private" },
     ],
   };
 }
@@ -174,7 +174,7 @@ export function makeRoute(data, { pageSize = 100, fail = {} } = {}) {
       const filtered = query.type ? data.transactions.filter((item) => item.type === query.type) : data.transactions;
       return pageOf(filtered, query, pageSize);
     }
-    if (path === "/v1/charges") return list([chargeObject("ch_probe")]);
+    if (path === "/v1/charges") return list([chargeObject("ch_probeXXX")]);
     if (path.startsWith("/v1/charges/")) return lookup(data.charges, "/v1/charges/");
     if (path === "/v1/refunds") return list([]);
     if (path === "/v1/disputes") return list([]);

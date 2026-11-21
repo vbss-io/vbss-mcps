@@ -1,9 +1,15 @@
+import { unexpectedResponse } from "./client.js";
 import { toMajor } from "./money.js";
 import { bucketOf, UNATTRIBUTED } from "./util.js";
 
+function plus(total, amount) {
+  const result = total + amount;
+  if (!Number.isSafeInteger(result)) throw unexpectedResponse("balance_transactions");
+  return result;
+}
+
 export function deltasOf(txn) {
-  const amount = Number(txn.amount) || 0;
-  const fee = Number(txn.fee) || 0;
+  const { amount, fee } = txn;
   switch (txn.reporting_category) {
     case "charge":
     case "charge_failure":
@@ -24,44 +30,34 @@ export function deltasOf(txn) {
   }
 }
 
-function netOf(txn) {
-  return Number.isFinite(txn.net) ? txn.net : (Number(txn.amount) || 0) - (Number(txn.fee) || 0);
-}
-
 export function createAggregator({ timeZone, groupBy }) {
   const rows = new Map();
   const payouts = new Map();
   const ignored = new Map();
-  let noCurrency = 0;
 
   function add(txn, app) {
     const deltas = deltasOf(txn);
-    const currency = String(txn.currency ?? "").toUpperCase();
+    const { currency } = txn;
     if (deltas === null) {
-      const category = txn.reporting_category ?? txn.type ?? "unknown";
-      ignored.set(category, (ignored.get(category) ?? 0) + 1);
-      return;
-    }
-    if (currency === "") {
-      noCurrency += 1;
+      ignored.set(txn.reporting_category, (ignored.get(txn.reporting_category) ?? 0) + 1);
       return;
     }
     const bucket = bucketOf(txn.created, timeZone, groupBy);
     if (deltas.payouts !== undefined) {
       const key = `${bucket}|${currency}`;
       const entry = payouts.get(key) ?? { bucket, currency, payouts: 0 };
-      entry.payouts += deltas.payouts;
+      entry.payouts = plus(entry.payouts, deltas.payouts);
       payouts.set(key, entry);
       return;
     }
     const appKey = app ?? UNATTRIBUTED;
     const key = `${bucket}|${currency}|${appKey}`;
     const entry = rows.get(key) ?? { bucket, currency, app: appKey, gross: 0, refunds: 0, disputes: 0, fees: 0, net: 0 };
-    entry.gross += deltas.gross ?? 0;
-    entry.refunds += deltas.refunds ?? 0;
-    entry.disputes += deltas.disputes ?? 0;
-    entry.fees += deltas.fees ?? 0;
-    entry.net += netOf(txn);
+    entry.gross = plus(entry.gross, deltas.gross ?? 0);
+    entry.refunds = plus(entry.refunds, deltas.refunds ?? 0);
+    entry.disputes = plus(entry.disputes, deltas.disputes ?? 0);
+    entry.fees = plus(entry.fees, deltas.fees ?? 0);
+    entry.net = plus(entry.net, txn.net);
     rows.set(key, entry);
   }
 
@@ -69,7 +65,6 @@ export function createAggregator({ timeZone, groupBy }) {
     add,
     rows: () => [...rows.values()],
     payouts: () => [...payouts.values()],
-    noCurrency: () => noCurrency,
     ignored: () => Object.fromEntries([...ignored.entries()].sort()),
   };
 }
