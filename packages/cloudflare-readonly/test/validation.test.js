@@ -284,14 +284,15 @@ test("host rows at the limit are split by day and the groups missing on a capped
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-16", to: "2026-11-17" }, NOW);
   assertSnapshotShape(snapshot);
   const point = (host, metric, day) => snapshot.series.find((item) => item.metric === metric && item.dimensions.host === host).points.find((item) => item.from === day);
-  assert.deepEqual([point("app.example.net", "host_requests", "2026-11-16").value, point("app.example.net", "host_requests", "2026-11-16").completeness], [10000, "partial"]);
+  assert.deepEqual([point("app.example.net", "host_requests", "2026-11-16").value, point("app.example.net", "host_requests", "2026-11-16").completeness], [null, "unknown"]);
+  assert.equal(point("app.example.net", "host_ratio_5xx", "2026-11-16").value, null);
   assert.deepEqual([point("other.example.net", "host_requests", "2026-11-16").value, point("other.example.net", "host_requests", "2026-11-16").completeness], [null, "unknown"]);
   assert.equal(point("other.example.net", "host_requests", "2026-11-17").value, 4);
   assert.equal(point("other.example.net", "host_requests", "2026-11-17").completeness, "complete");
   assert.equal(point("app.example.net", "host_cache_hit_ratio", "2026-11-17").value, 0.5);
-  assert.equal(point("app.example.net", "host_cache_hit_ratio", "2026-11-16").completeness, "partial");
+  assert.equal(point("app.example.net", "host_cache_hit_ratio", "2026-11-16").completeness, "unknown");
   assert.equal(point("other.example.net", "host_cache_hit_ratio", "2026-11-16").value, null);
-  assert.ok(snapshot.notes.some((note) => /host traffic reached the row limit on 1 days, groups missing on those days are unknown/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /host traffic reached the row limit on 1 days, every value of those days is unknown/.test(note)));
   const statusCalls = ctx.calls.filter((call) => call.body?.query?.includes("edgeResponseStatus"));
   assert.deepEqual(statusCalls.map((call) => [call.body.variables.from, call.body.variables.to]), [
     ["2026-11-16", "2026-11-17"],
@@ -309,7 +310,7 @@ test("security rows at the limit are split by day and a group missing on a cappe
   const snapshot = await collectSourceSnapshot(makeContext(featureRoute({ securityRows: route }), { zones: ONE_ZONE }), { from: "2026-11-16", to: "2026-11-17" }, NOW);
   const series = (action) => snapshot.series.find((item) => item.metric === "security_events" && item.dimensions.action === action);
   const point = (action, day) => series(action).points.find((item) => item.from === day);
-  assert.deepEqual([point("block", "2026-11-16").value, point("block", "2026-11-16").completeness], [10000, "partial"]);
+  assert.deepEqual([point("block", "2026-11-16").value, point("block", "2026-11-16").completeness], [null, "unknown"]);
   assert.equal(point("block", "2026-11-17").completeness, "complete");
   assert.deepEqual([point("log", "2026-11-17").value, point("log", "2026-11-17").completeness], [1, "complete"]);
   assert.ok(snapshot.notes.some((note) => /security events reached the row limit on 1 days/.test(note)));
@@ -394,7 +395,7 @@ test("CLOUDFLARE_FEATURES enables the opt-in features and rejects unknown names 
   assert.deepEqual(parseFeatures("", { hosts: [{}], accountId: "acc1" }), { hosts: true, r2: false, security: false, certificates: false, subscriptions: false });
   assert.deepEqual(parseFeatures("r2", { hosts: [], accountId: "acc1" }).r2, true);
   assert.deepEqual(parseFeatures("hosts,r2", { hosts: [{}], accountId: "acc1" }).hosts, true);
-  assert.throws(() => parseFeatures("bogus", none), /Invalid CLOUDFLARE_FEATURES entry "bogus"/);
+  assert.throws(() => parseFeatures("security,bogus", none), /Invalid CLOUDFLARE_FEATURES entry #2/);
   assert.throws(() => parseFeatures("hosts", none), /CLOUDFLARE_HOSTS is not set/);
   assert.throws(() => parseFeatures("r2", none), /CLOUDFLARE_ACCOUNT_ID is not set/);
   const config = loadConfig({ CLOUDFLARE_API_TOKEN: "tok", CLOUDFLARE_ZONES: "aaa:alpha", CLOUDFLARE_FEATURES: "security" });

@@ -245,20 +245,21 @@ export function bucketDay(indexes, bucket, day, kind) {
     if (datasetState(month, "storage", index) !== "rows") return null;
     const row = index.storage.get(key);
     if (row === undefined) return null;
-    return { value: kind === "storage" ? row.payload : row.objects, partial: month.datasets.storage.truncatedDays.has(day) };
+    if (month.datasets.storage.truncatedDays.has(day)) return null;
+    return { value: kind === "storage" ? row.payload : row.objects, partial: false };
   }
   if (kind === "classA" || kind === "classB") {
     if (datasetState(month, "operations", index) === "unknown") return null;
+    if (month.datasets.operations.truncatedDays.has(day)) return null;
     const row = index.operations.get(key);
-    if (row === undefined && month.datasets.operations.truncatedDays.has(day)) return null;
     const values = row === undefined ? [] : kind === "classA" ? row.a : row.b;
-    return { value: sumNullable(values), partial: index.unclassified.size > 0 || month.datasets.operations.truncatedDays.has(day) };
+    return { value: sumNullable(values), partial: index.unclassified.size > 0 };
   }
   if (datasetState(month, "bandwidth", index) === "unknown") return null;
+  if (month.datasets.bandwidth.truncatedDays.has(day)) return null;
   const row = index.bandwidth.get(key);
-  if (row === undefined && month.datasets.bandwidth.truncatedDays.has(day)) return null;
   const values = row === undefined ? [] : kind === "downloaded" ? row.down : row.up;
-  return { value: sumNullable(values), partial: month.datasets.bandwidth.truncatedDays.has(day) };
+  return { value: sumNullable(values), partial: false };
 }
 
 export const R2_DAILY_METRICS = [
@@ -280,6 +281,8 @@ export function estimateMonth({ entry, today, iaDetected }) {
   const daysInMonth = Number(month.monthEnd.slice(8, 10));
   const ready = datasetState(month, "storage", index) === "rows" && datasetState(month, "operations", index) !== "unknown";
   if (!ready || days.some((day) => !index.storageDays.has(day))) return null;
+  const capped = (dataset) => month.datasets[dataset].truncatedDays;
+  if (days.some((day) => capped("storage").has(day) || capped("operations").has(day))) return null;
   const usages = new Map();
   let missingBucketDays = 0;
   for (const bucket of index.buckets) {
@@ -326,8 +329,7 @@ export function estimateMonth({ entry, today, iaDetected }) {
       month.monthEnd >= today ||
       iaDetected !== false ||
       missingBucketDays > 0 ||
-      index.unclassified.size > 0 ||
-      Object.values(month.datasets).some((state) => state.truncatedDays.size > 0),
+      index.unclassified.size > 0,
   };
 }
 

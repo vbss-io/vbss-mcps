@@ -350,7 +350,7 @@ async function hostSeriesFor({ client, config, zone, range, today, window, notes
     if (built.droppedRows > 0) notes.push(`${label}: ${built.droppedRows} host rows with an invalid date were dropped`);
     if (built.unreadableRows > 0) notes.push(`${label}: ${built.unreadableRows} host rows with unreadable numbers, those values are unknown`);
     if (built.cappedDays > 0) {
-      notes.push(`${label}: host traffic reached the row limit on ${built.cappedDays} days, groups missing on those days are unknown and the rest are partial`);
+      notes.push(`${label}: host traffic reached the row limit on ${built.cappedDays} days, every value of those days is unknown`);
     }
     if (traffic.cacheProblem !== null) notes.push(`${label}: host_cache_hit_ratio unavailable: ${traffic.cacheProblem}`);
   } catch (error) {
@@ -377,7 +377,7 @@ async function securitySeriesFor({ client, zone, range, today, window, notes }) 
     if (built.droppedRows > 0) notes.push(`${label}: ${built.droppedRows} security rows with an invalid date were dropped`);
     if (built.unreadableRows > 0) notes.push(`${label}: ${built.unreadableRows} security rows with unreadable numbers, those values are unknown`);
     if (built.cappedDays > 0) {
-      notes.push(`${label}: security events reached the row limit on ${built.cappedDays} days, groups missing on those days are unknown and the rest are partial`);
+      notes.push(`${label}: security events reached the row limit on ${built.cappedDays} days, every value of those days is unknown`);
     }
     return built.series;
   } catch (error) {
@@ -452,7 +452,7 @@ async function r2SeriesFor({ client, config, range, today, notes }) {
     for (const [dataset, state] of Object.entries(month.datasets)) {
       if (state.problem !== null) notes.push(`r2: ${dataset} ${month.key} unavailable: ${state.problem}`);
       if (state.truncatedDays.size > 0) {
-        notes.push(`r2: ${dataset} ${month.key} reached the row limit on ${state.truncatedDays.size} days, those values are partial`);
+        notes.push(`r2: ${dataset} ${month.key} reached the row limit on ${state.truncatedDays.size} days, those values and any monthly aggregate including them are unknown`);
       }
     }
   }

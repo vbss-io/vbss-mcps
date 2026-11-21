@@ -1,4 +1,4 @@
-import { floorDays, sumNullable } from "./util.js";
+import { floorDays, plausibleDays, sumNullable } from "./util.js";
 import { enumValue, parseInstant, planClass, priceOf, SUBSCRIPTION_STATES } from "./validate.js";
 
 const MONTHS_PER_FREQUENCY = { monthly: 1, quarterly: 3, yearly: 12, annually: 12, annual: 12 };
@@ -38,7 +38,7 @@ export function describeSubscription(subscription, nowMs) {
   return {
     planName: planName === null ? null : planClass(planName),
     monthlyUsd,
-    daysToRenewal: renewal === null ? null : floorDays(nowMs, renewal),
+    daysToRenewal: renewal === null ? null : plausibleDays(floorDays(nowMs, renewal)),
     state: typeof subscription.state === "string" ? enumValue(subscription.state, SUBSCRIPTION_STATES) : null,
     issue,
   };

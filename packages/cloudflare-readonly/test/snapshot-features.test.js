@@ -151,7 +151,7 @@ test("a failing cache query keeps the status series and marks the cache ratio un
   assert.ok(snapshot.notes.some((note) => /host_cache_hit_ratio unavailable: dataset unavailable/.test(note)));
 });
 
-test("host rows with missing fields give unknown values and rows at the limit mark partial", async () => {
+test("host rows with missing fields give unknown values and rows at the limit are unknown", async () => {
   const sparse = [
     { count: 10, dimensions: { date: "2026-11-16", clientRequestHTTPHost: "app.example.net" }, sum: {} },
     { count: 5, dimensions: { date: "2026-11-16", clientRequestHTTPHost: "app.example.net", edgeResponseStatus: 200 } },
@@ -172,7 +172,7 @@ test("host rows with missing fields give unknown values and rows at the limit ma
   assert.ok(snapshot.notes.some((note) => /1 host rows with an invalid date were dropped/.test(note)));
   const many = Array.from({ length: 10000 }, () => hostRow("2026-11-16", "app.example.net", 200, 1));
   const full = await collectSourceSnapshot(hostContext({ hostRows: many }), { from: "2026-11-16", to: "2026-11-16" }, NOW);
-  assert.equal(find(full, "host_requests", { host: "app.example.net" }).points[0].completeness, "partial");
+  assert.deepEqual([find(full, "host_requests", { host: "app.example.net" }).points[0].value, find(full, "host_requests", { host: "app.example.net" }).points[0].completeness], [null, "unknown"]);
   assert.ok(full.notes.some((note) => /host traffic reached the row limit/.test(note)));
 });
 
@@ -235,7 +235,7 @@ test("security events report an empty answer and a missing dataset without inven
   assert.ok(snapshot.notes.some((note) => /security_events unavailable: dataset unavailable \(firewallEventsAdaptiveGroups\)/.test(note)));
   const many = Array.from({ length: 10000 }, () => securityRow("2026-11-16", "block", "waf", 1));
   const full = await collectSourceSnapshot(makeContext(featureRoute({ securityRows: many }), { zones: ONE_ZONE }), { from: "2026-11-16", to: "2026-11-16" }, NOW);
-  assert.equal(find(full, "security_events").points[0].completeness, "partial");
+  assert.deepEqual([find(full, "security_events").points[0].value, find(full, "security_events").points[0].completeness], [null, "unknown"]);
   assert.ok(full.notes.some((note) => /security events reached the row limit/.test(note)));
 });
 

@@ -1,4 +1,4 @@
-import { floorDays } from "./util.js";
+import { floorDays, plausibleDays } from "./util.js";
 import { CERT_TYPES, enumValue, isoOf, parseInstant } from "./validate.js";
 
 export const CERT_EXPIRING_DAYS = 14;
@@ -32,10 +32,11 @@ export function summarizeCertificates(packs, nowMs) {
     .map(([type, expiry]) => ({
       type,
       expiresAt: isoOf(expiry),
-      daysToExpiry: floorDays(nowMs, expiry),
+      daysToExpiry: plausibleDays(floorDays(nowMs, expiry)),
     }));
 }
 
 export function soonestDays(summary) {
-  return summary.length === 0 ? null : Math.min(...summary.map((item) => item.daysToExpiry));
+  const known = summary.map((item) => item.daysToExpiry).filter((days) => days !== null);
+  return known.length === 0 ? null : Math.min(...known);
 }

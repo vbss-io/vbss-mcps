@@ -207,11 +207,9 @@ export function buildHostSeries({ zone, range, today, earliest, hostConfig, zone
           if (!status.zoneDays.has(day)) return null;
           const isCache = metric.field === "cacheRatio";
           if (isCache && cache === null) return null;
-          const capped = isCache ? traffic.cacheCappedDays.has(day) : traffic.cappedDays.has(day);
-          const present = isCache ? cacheDays?.has(day) === true : hostDays.has(day);
-          if (capped && !present) return null;
+          if ((isCache ? traffic.cacheCappedDays : traffic.cappedDays).has(day)) return null;
           const values = summarize(hostDays.get(day) ?? ZERO_DAY, cacheDays?.get(day) ?? null);
-          return { value: values[metric.field], partial: capped };
+          return { value: values[metric.field], partial: false };
         }),
       });
     }
@@ -231,10 +229,15 @@ export function hostDailyRows(traffic, hostConfig, zoneName) {
   const hosts = [...status.hosts.keys()].sort().map((host) => ({
     host,
     project: projectForHost(hostConfig, host),
-    days: [...status.hosts.get(host).keys()].sort().map((date) => ({
-      date,
-      ...summarize(status.hosts.get(host).get(date), cache?.hosts.get(host)?.get(date) ?? null),
-    })),
+    days: [...status.hosts.get(host).keys()].sort().map((date) => {
+      const values = summarize(status.hosts.get(host).get(date), cache?.hosts.get(host)?.get(date) ?? null);
+      const statusCapped = traffic.cappedDays.has(date);
+      return {
+        date,
+        ...Object.fromEntries(Object.entries(values).map(([key, value]) => [key, statusCapped ? null : value])),
+        cacheRatio: statusCapped || traffic.cacheCappedDays.has(date) ? null : values.cacheRatio,
+      };
+    }),
   }));
   return {
     hosts,

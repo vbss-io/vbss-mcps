@@ -1,13 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadConfig, parseHosts, parseR2Buckets } from "../src/config.js";
+import { loadConfig, parseFeatures, parseHosts, parseR2Buckets } from "../src/config.js";
 import { collectSourceHealth, collectSourceSnapshot } from "../src/source.js";
 import { registerTools } from "../src/tools.js";
 import { ratioOf, sumNullable } from "../src/util.js";
-import { countOf, dayOfInstant, isBadNumber, parseInstant, priceOf } from "../src/validate.js";
+import { countOf, dayOfInstant, isBadNumber, isoOf, parseDay, parseInstant, priceOf } from "../src/validate.js";
 import {
   accountGql,
   ALL_FEATURES,
+  cacheRow,
+  hubParseHealth,
+  zoneGql,
   assertSnapshotShape,
   bandwidthRow,
   dayRow,
@@ -84,7 +87,7 @@ test("a bucket absent from capped R2 operations or bandwidth rows is unknown, no
   for (const metric of ["r2_class_b_ops", "r2_bytes_downloaded"]) {
     const media = pointsByFrom(find(snapshot, metric, { bucket: "media" }));
     const logs = pointsByFrom(find(snapshot, metric, { bucket: "logs" }));
-    assert.deepEqual([media.get("2026-11-10").value, media.get("2026-11-10").completeness], [LIMIT, "partial"]);
+    assert.deepEqual([media.get("2026-11-10").value, media.get("2026-11-10").completeness], [null, "unknown"]);
     assert.deepEqual([logs.get("2026-11-10").value, logs.get("2026-11-10").completeness], [null, "unknown"]);
     assert.deepEqual([logs.get("2026-11-11").value, logs.get("2026-11-11").completeness], [0, "complete"]);
   }
@@ -293,4 +296,174 @@ test("an account id alone no longer enables R2 and CLOUDFLARE_FEATURES=r2 does",
   const refused = await server.call("r2_usage", RANGE);
   assert.equal(refused.isError, true);
   assert.match(refused.content[0].text, /r2 is disabled: add r2 to CLOUDFLARE_FEATURES/);
+});
+
+function fullRows(length, make) {
+  return Array.from({ length }, make);
+}
+
+test("on a capped host day every value is unknown: present and absent hosts, ratios and the tool output", async () => {
+  const status = (call) => {
+    const day = dayOfCall(call);
+    if (spanDays(call) > 1 || day === "2026-11-16") return zoneGql("httpRequestsAdaptiveGroups", fullRows(LIMIT, () => hostRow("2026-11-16", "app.example.net", 200, 1)));
+    return zoneGql("httpRequestsAdaptiveGroups", [hostRow(day, "app.example.net", 200, 10), hostRow(day, "other.example.net", 200, 4)]);
+  };
+  const cache = (call) => {
+    const day = dayOfCall(call);
+    if (spanDays(call) > 1 || day === "2026-11-17") return zoneGql("httpRequestsAdaptiveGroups", fullRows(LIMIT, () => cacheRow("2026-11-17", "app.example.net", "hit", 1)));
+    return zoneGql("httpRequestsAdaptiveGroups", [cacheRow(day, "app.example.net", "hit", 1), cacheRow(day, "app.example.net", "miss", 1)]);
+  };
+  const ctx = makeContext(featureRoute({ hostRows: status, cacheRows: cache }), { zones: ONE_ZONE, hosts: parseHosts("app.example.net:alpha") });
+  const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-16", to: "2026-11-17" }, NOW);
+  const day = (host, metric, date) => pointsByFrom(find(snapshot, metric, { host })).get(date);
+  for (const host of ["app.example.net", "other.example.net"]) {
+    for (const metric of ["host_requests", "host_bytes", "host_visits", "host_requests_4xx", "host_requests_5xx", "host_requests_52x", "host_ratio_4xx", "host_ratio_5xx", "host_ratio_52x"]) {
+      assert.deepEqual([day(host, metric, "2026-11-16").value, day(host, metric, "2026-11-16").completeness], [null, "unknown"], `${host} ${metric}`);
+    }
+  }
+  assert.equal(day("app.example.net", "host_requests", "2026-11-17").value, 10);
+  assert.equal(day("app.example.net", "host_cache_hit_ratio", "2026-11-17").completeness, "unknown");
+  assert.equal(day("app.example.net", "host_cache_hit_ratio", "2026-11-16").value, 0.5);
+  const server = makeFakeServer();
+  registerTools(server, { client: ctx.client, config: ctx.config, now: () => NOW });
+  const output = parseText(await server.call("host_traffic", { zone: ZONE_A, from: "2026-11-16", to: "2026-11-17" }));
+  const app = output.hosts.find((host) => host.host === "app.example.net").days;
+  assert.ok(Object.entries(app[0]).every(([key, value]) => key === "date" || value === null));
+  assert.equal(app[1].requests, 10);
+  assert.equal(app[1].cacheRatio, null);
+  assert.ok(output.notes.some((note) => /every value of those days is unknown/.test(note)));
+});
+
+test("a capped security day makes the tool counts and totals unknown", async () => {
+  const route = (call) => {
+    const day = dayOfCall(call);
+    if (spanDays(call) > 1 || day === "2026-11-16") return zoneGql("firewallEventsAdaptiveGroups", fullRows(LIMIT, () => securityRow("2026-11-16", "block", "waf", 1)));
+    return zoneGql("firewallEventsAdaptiveGroups", [securityRow(day, "block", "waf", 2)]);
+  };
+  const ctx = makeContext(featureRoute({ securityRows: route }), { zones: ONE_ZONE });
+  const server = makeFakeServer();
+  registerTools(server, { client: ctx.client, config: ctx.config, now: () => NOW });
+  const output = parseText(await server.call("security_events", { zone: ZONE_A, from: "2026-11-16", to: "2026-11-17" }));
+  assert.equal(output.cappedDays, 1);
+  assert.equal(output.groups[0].total, null);
+  assert.deepEqual(output.groups[0].days, [
+    { date: "2026-11-16", count: null },
+    { date: "2026-11-17", count: 2 },
+  ]);
+});
+
+test("a capped R2 storage or operations day makes the month aggregates and r2_usage values unknown, a capped bandwidth day does not", async () => {
+  const stored = Array.from({ length: 31 }, (_, index) => storageRow(`2026-10-${String(index + 1).padStart(2, "0")}T00:00:00Z`, "media", 1e9));
+  const storageCapped = (call) => {
+    const day = dayOfCall(call);
+    if (spanDays(call) > 1 || day === "2026-10-10") return accountGql(fullRows(LIMIT, () => storageRow(`${day}T00:00:00Z`, "media", 1e9)));
+    return accountGql([storageRow(`${day}T00:00:00Z`, "media", 1e9)]);
+  };
+  const opsCapped = (call) => {
+    const day = dayOfCall(call);
+    if (spanDays(call) > 1 || day === "2026-10-12") return accountGql(fullRows(LIMIT, () => opsRow(`${day}T00:00:00Z`, "media", "GetObject", 1)));
+    return accountGql([]);
+  };
+  const bandwidthCapped = (call) => {
+    const day = dayOfCall(call);
+    return accountGql(spanDays(call) > 1 || day === "2026-10-20" ? fullRows(LIMIT, () => bandwidthRow(`${day}T00:00:00Z`, "media", 1)) : []);
+  };
+  const oct = { from: "2026-10-01", to: "2026-10-31" };
+  const run = async (data) => {
+    const ctx = makeContext(featureRoute({ r2Bandwidth: [], ...data }), { zones: ONE_ZONE, accountId: "acc1", r2Buckets: parseR2Buckets("media:alpha") });
+    const snapshot = await collectSourceSnapshot(ctx, oct, NOW);
+    const server = makeFakeServer();
+    registerTools(server, { client: ctx.client, config: ctx.config, now: () => NOW });
+    return { snapshot, usage: parseText(await server.call("r2_usage", oct)) };
+  };
+  for (const data of [
+    { r2Storage: storageCapped, r2Operations: [] },
+    { r2Storage: stored, r2Operations: opsCapped },
+  ]) {
+    const { snapshot, usage } = await run(data);
+    for (const metric of ["r2_storage_gb_month", "r2_cost_estimate_usd"]) {
+      const [point] = find(snapshot, metric, { bucket: "media" }).points;
+      assert.deepEqual([point.value, point.completeness], [null, "unknown"], metric);
+    }
+    assert.deepEqual(usage.months[0], { month: "2026-10", storageGbMonth: null, estimateUsd: null, buckets: [], completeness: "unknown" });
+    assert.ok(usage.problems.some((problem) => /row limit reached on 1 days, values are unknown/.test(problem)));
+  }
+  const ok = await run({ r2Storage: stored, r2Operations: [], r2Bandwidth: bandwidthCapped });
+  assert.equal(find(ok.snapshot, "r2_cost_estimate_usd", { bucket: "media" }).points[0].value, 0);
+  assert.equal(pointsByFrom(find(ok.snapshot, "r2_bytes_downloaded", { bucket: "media" })).get("2026-10-20").value, null);
+  assert.equal(ok.usage.months[0].storageGbMonth, 1);
+});
+
+test("only years 2000 to 2100 are accepted after applying the offset", async () => {
+  assert.equal(parseInstant("2000-01-01T00:00:00Z"), Date.UTC(2000, 0, 1));
+  assert.equal(parseInstant("2100-12-31T23:59:59Z"), Date.UTC(2100, 11, 31, 23, 59, 59));
+  for (const bad of [
+    "9999-12-31T23:59:59-23:59",
+    "10000-01-01T00:00:00Z",
+    "1999-12-31T23:59:59Z",
+    "2000-01-01T00:00:00+23:59",
+    "2100-12-31T23:59:59-00:01",
+    "2101-01-01T00:00:00Z",
+    "2101-01-01",
+    "1999-12-31",
+    "0000-01-01",
+  ]) {
+    assert.equal(parseInstant(bad), null, bad);
+    assert.equal(dayOfInstant(bad), null, bad);
+  }
+  assert.equal(parseDay("2026-11-17"), Date.UTC(2026, 10, 17));
+  assert.equal(parseDay("2026-11-17T00:00:00Z"), null);
+  assert.equal(parseDay("1999-12-31"), null);
+  assert.equal(parseDay(5), null);
+  assert.equal(isoOf(Date.UTC(2026, 10, 17)), "2026-11-17T00:00:00.000Z");
+  for (const bad of [Date.UTC(1999, 11, 31), Date.UTC(2101, 0, 1), 8.64e15, NaN, Infinity, undefined]) assert.equal(isoOf(bad), null);
+  const ctx = makeContext(featureRoute({ verify: { status: "active", expires_on: "9999-12-31T23:59:59-23:59" } }), { zones: ONE_ZONE });
+  const health = hubParseHealth(await collectSourceHealth(ctx, NOW));
+  assert.equal(health.credential.expiresAt, null);
+  assert.equal(health.credential.state, "valid");
+});
+
+test("days to expiry or renewal outside plus or minus 3660 are unknown", async () => {
+  const at = (days) => new Date(NOW.getTime() + days * 86400000).toISOString();
+  const run = async (days) => {
+    const ctx = makeContext(
+      featureRoute({
+        packs: [{ type: "universal", status: "active", certificates: [{ expires_on: at(days) }] }],
+        subscription: { price: 5, currency: "USD", frequency: "monthly", current_period_end: at(days) },
+      }),
+      { zones: ONE_ZONE }
+    );
+    const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
+    const health = await collectSourceHealth(ctx, NOW);
+    return {
+      cert: find(snapshot, "ssl_cert_days_to_expiry", { zone: ZONE_A }).points[0].value,
+      renewal: find(snapshot, "cf_subscription_days_to_renewal", { zone: ZONE_A }).points[0].value,
+      soonest: health.details[`ssl.${ZONE_A}.soonestDaysToExpiry`],
+    };
+  };
+  assert.deepEqual(await run(3660), { cert: 3660, renewal: 3660, soonest: 3660 });
+  assert.deepEqual(await run(3661), { cert: null, renewal: null, soonest: null });
+  assert.deepEqual(await run(-3660), { cert: -3660, renewal: -3660, soonest: -3660 });
+  assert.deepEqual(await run(-3661), { cert: null, renewal: null, soonest: null });
+  const ctx = makeContext(featureRoute({ packs: [{ type: "universal", status: "active", certificates: [{ expires_on: at(3661) }] }] }), { zones: ONE_ZONE });
+  const server = makeFakeServer();
+  registerTools(server, { client: ctx.client, config: ctx.config, now: () => NOW });
+  const output = parseText(await server.call("ssl_certificates", { zone: ZONE_A }));
+  assert.equal(output.soonestDaysToExpiry, null);
+  assert.equal(output.certificates[0].daysToExpiry, null);
+});
+
+test("configuration errors for hosts, buckets and features never echo the entry", () => {
+  const secret = "secret-token-xyz";
+  const runs = [
+    [() => parseHosts(`app.example.net:alpha,${secret}:beta`), /^Invalid CLOUDFLARE_HOSTS entry #2,/],
+    [() => parseHosts("app.example.net:alpha,app.example.net:beta"), /^Duplicate host in CLOUDFLARE_HOSTS entry #2$/],
+    [() => parseHosts(`${secret}.example.net:bad project`), /^Invalid CLOUDFLARE_HOSTS entry #1,/],
+    [() => parseR2Buckets(`media:alpha,${secret}`), /^Invalid CLOUDFLARE_R2_BUCKETS entry #2,/],
+    [() => parseR2Buckets("media:alpha,media:beta"), /^Duplicate bucket in CLOUDFLARE_R2_BUCKETS entry #2$/],
+    [() => parseFeatures(`security,${secret}`, { hosts: [], accountId: null }), /^Invalid CLOUDFLARE_FEATURES entry #2,/],
+  ];
+  for (const [run, expected] of runs) {
+    assert.throws(run, (error) => expected.test(error.message) && !error.message.includes(secret) && !error.message.includes("app.example.net"));
+  }
 });

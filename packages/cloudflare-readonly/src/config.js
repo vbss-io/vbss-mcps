@@ -37,10 +37,10 @@ function splitPairs(value) {
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean)
-    .map((entry) => {
+    .map((entry, index) => {
       const separator = entry.lastIndexOf(":");
       return {
-        entry,
+        position: index + 1,
         key: separator === -1 ? entry : entry.slice(0, separator).trim(),
         project: separator === -1 ? "" : entry.slice(separator + 1).trim(),
       };
@@ -50,13 +50,13 @@ function splitPairs(value) {
 export function parseHosts(value) {
   const hosts = [];
   const seen = new Set();
-  for (const { entry, key, project } of splitPairs(value)) {
+  for (const { position, key, project } of splitPairs(value)) {
     const host = key.toLowerCase();
     if (!HOST_PATTERN.test(host) || !PROJECT_PATTERN.test(project)) {
-      throw new Error(`Invalid CLOUDFLARE_HOSTS entry "${entry}", expected host:project (exact host or *.wildcard)`);
+      throw new Error(`Invalid CLOUDFLARE_HOSTS entry #${position}, expected host:project (exact host or *.wildcard)`);
     }
     if (seen.has(host)) {
-      throw new Error(`Duplicate host "${host}" in CLOUDFLARE_HOSTS`);
+      throw new Error(`Duplicate host in CLOUDFLARE_HOSTS entry #${position}`);
     }
     seen.add(host);
     hosts.push({ host, project, wildcard: host.startsWith("*.") });
@@ -67,12 +67,12 @@ export function parseHosts(value) {
 export function parseR2Buckets(value) {
   const buckets = [];
   const seen = new Set();
-  for (const { entry, key, project } of splitPairs(value)) {
+  for (const { position, key, project } of splitPairs(value)) {
     if (!BUCKET_PATTERN.test(key) || !PROJECT_PATTERN.test(project)) {
-      throw new Error(`Invalid CLOUDFLARE_R2_BUCKETS entry "${entry}", expected bucket:project`);
+      throw new Error(`Invalid CLOUDFLARE_R2_BUCKETS entry #${position}, expected bucket:project`);
     }
     if (seen.has(key)) {
-      throw new Error(`Duplicate bucket "${key}" in CLOUDFLARE_R2_BUCKETS`);
+      throw new Error(`Duplicate bucket in CLOUDFLARE_R2_BUCKETS entry #${position}`);
     }
     seen.add(key);
     buckets.push({ bucket: key, project });
@@ -81,17 +81,16 @@ export function parseR2Buckets(value) {
 }
 
 export function parseFeatures(value, { hosts, accountId }) {
-  const listed = new Set(
-    String(value ?? "")
-      .split(",")
-      .map((item) => item.trim().toLowerCase())
-      .filter(Boolean)
-  );
-  for (const name of listed) {
+  const items = String(value ?? "")
+    .split(",")
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+  items.forEach((name, index) => {
     if (!FEATURE_NAMES.includes(name)) {
-      throw new Error(`Invalid CLOUDFLARE_FEATURES entry "${name}", expected one of ${FEATURE_NAMES.join(", ")}`);
+      throw new Error(`Invalid CLOUDFLARE_FEATURES entry #${index + 1}, expected one of ${FEATURE_NAMES.join(", ")}`);
     }
-  }
+  });
+  const listed = new Set(items);
   if (listed.has("hosts") && hosts.length === 0) throw new Error("CLOUDFLARE_FEATURES lists hosts but CLOUDFLARE_HOSTS is not set");
   if (listed.has("r2") && accountId === null) throw new Error("CLOUDFLARE_FEATURES lists r2 but CLOUDFLARE_ACCOUNT_ID is not set");
   return {

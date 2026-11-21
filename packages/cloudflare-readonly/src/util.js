@@ -178,6 +178,10 @@ export function floorDays(fromMs, toMs) {
   return Math.floor((toMs - fromMs) / 86400000);
 }
 
+export function plausibleDays(days) {
+  return Number.isFinite(days) && days >= -3660 && days <= 3660 ? days : null;
+}
+
 export function dailyPoints(range, { earliest = null, today }, valueAt) {
   const points = [];
   const unknown = (from, to) => points.push({ from, to, value: null, completeness: "unknown" });

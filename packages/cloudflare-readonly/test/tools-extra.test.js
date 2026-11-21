@@ -102,7 +102,7 @@ test("r2_usage returns the estimate per month and bucket with the pricing consta
   assert.ok(Math.abs(october.estimateUsd - (20 * 0.015 + 0.36)) < 1e-9);
   assert.equal(october.completeness, "complete");
   assert.equal(october.buckets[0].bucket, "media");
-  assert.deepEqual(output.months.find((month) => month.month === "2026-11"), { month: "2026-11", estimateUsd: null, completeness: "unknown" });
+  assert.deepEqual(output.months.find((month) => month.month === "2026-11"), { month: "2026-11", storageGbMonth: null, estimateUsd: null, buckets: [], completeness: "unknown" });
   assert.ok(output.series.length > 0);
   assert.deepEqual(output.problems, []);
 });

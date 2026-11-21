@@ -17,7 +17,7 @@ export function parseInstant(value) {
   const match = INSTANT_PATTERN.exec(value);
   if (match === null) return null;
   const [year, month, day, hour, minute, second] = [1, 2, 3, 4, 5, 6].map((index) => Number(match[index] ?? 0));
-  if (year < 1970 || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) return null;
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) return null;
   if (hour > 23 || minute > 59 || second > 59) return null;
   let offsetMs = 0;
   const zone = match[8];
@@ -29,11 +29,24 @@ export function parseInstant(value) {
   }
   const fractionMs = match[7] === undefined ? 0 : Math.floor(Number(`0.${match[7]}`) * 1000);
   const ms = Date.UTC(year, month - 1, day, hour, minute, second, fractionMs) - offsetMs;
-  return Number.isFinite(ms) ? ms : null;
+  return inSupportedYears(ms) ? ms : null;
+}
+
+const MIN_YEAR = 2000;
+const MAX_YEAR = 2100;
+
+function inSupportedYears(ms) {
+  if (!Number.isFinite(ms)) return false;
+  const year = new Date(ms).getUTCFullYear();
+  return year >= MIN_YEAR && year <= MAX_YEAR;
 }
 
 export function isoOf(ms) {
-  return new Date(ms).toISOString();
+  return inSupportedYears(ms) ? new Date(ms).toISOString() : null;
+}
+
+export function parseDay(value) {
+  return typeof value === "string" && DAY_PATTERN.test(value) ? parseInstant(value) : null;
 }
 
 export function normalizeHostname(value) {
@@ -52,7 +65,7 @@ export function bucketName(value) {
 }
 
 export function validDay(value) {
-  return typeof value === "string" && DAY_PATTERN.test(value) && parseInstant(value) !== null;
+  return parseDay(value) !== null;
 }
 
 export function dayOfInstant(value) {

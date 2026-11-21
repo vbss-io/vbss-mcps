@@ -86,7 +86,7 @@ test("an R2 dataset just under the row limit is trusted without splitting", asyn
   assert.equal(ctx.calls.filter((call) => call.body?.query?.includes("r2StorageAdaptiveGroups")).length, 1);
 });
 
-test("an R2 day that still answers exactly the row limit is partial with a note, and so is the estimate", async () => {
+test("an R2 day that still answers exactly the row limit is unknown with a note, and so is the month estimate", async () => {
   const storageRoute = (call) => {
     const day = dayOf(call);
     if (spanDays(call) > 1 || day === "2026-10-10") return accountGql(full(LIMIT, () => storageRow(`${day}T00:00:00Z`, "media", 1e9)));
@@ -101,17 +101,19 @@ test("an R2 day that still answers exactly the row limit is partial with a note,
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-10-01", to: "2026-10-31" }, NOW);
   assertSnapshotShape(snapshot);
   const storage = pointsByFrom(find(snapshot, "r2_storage_bytes", { bucket: "media" }));
-  assert.equal(storage.get("2026-10-10").completeness, "partial");
+  assert.deepEqual([storage.get("2026-10-10").value, storage.get("2026-10-10").completeness], [null, "unknown"]);
   assert.equal(storage.get("2026-10-11").completeness, "complete");
   const classB = pointsByFrom(find(snapshot, "r2_class_b_ops", { bucket: "media" }));
-  assert.equal(classB.get("2026-10-12").completeness, "partial");
-  assert.equal(classB.get("2026-10-12").value, LIMIT);
-  assert.equal(find(snapshot, "r2_cost_estimate_usd", { bucket: "media" }).points[0].completeness, "partial");
-  assert.ok(snapshot.notes.some((note) => /r2: storage 2026-10 reached the row limit on 1 days, those values are partial/.test(note)));
+  assert.deepEqual([classB.get("2026-10-12").value, classB.get("2026-10-12").completeness], [null, "unknown"]);
+  for (const metric of ["r2_cost_estimate_usd", "r2_storage_gb_month"]) {
+    const [month] = find(snapshot, metric, { bucket: "media" }).points;
+    assert.deepEqual([month.value, month.completeness], [null, "unknown"]);
+  }
+  assert.ok(snapshot.notes.some((note) => /r2: storage 2026-10 reached the row limit on 1 days, those values and any monthly aggregate including them are unknown/.test(note)));
   assert.ok(snapshot.notes.some((note) => /r2: operations 2026-10 reached the row limit on 1 days/.test(note)));
 });
 
-test("a bandwidth dataset at the row limit marks the transfer points partial", async () => {
+test("a bandwidth dataset at the row limit makes the transfer values of that day unknown", async () => {
   const bandwidth = (call) => {
     const day = dayOf(call);
     if (spanDays(call) > 1 || day === "2026-11-10") return accountGql(full(LIMIT, () => bandwidthRow(`${day}T00:00:00Z`, "media", 1)));
@@ -119,7 +121,7 @@ test("a bandwidth dataset at the row limit marks the transfer points partial", a
   };
   const snapshot = await collectSourceSnapshot(r2Context({ r2Bandwidth: bandwidth }), { from: "2026-11-09", to: "2026-11-12" }, NOW);
   const downloaded = pointsByFrom(find(snapshot, "r2_bytes_downloaded", { bucket: "media" }));
-  assert.equal(downloaded.get("2026-11-10").completeness, "partial");
+  assert.deepEqual([downloaded.get("2026-11-10").value, downloaded.get("2026-11-10").completeness], [null, "unknown"]);
   assert.equal(downloaded.get("2026-11-11").completeness, "complete");
 });
 

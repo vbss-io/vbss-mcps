@@ -65,9 +65,8 @@ export function buildSecuritySeries({ zone, range, today, earliest, fetched }) {
       dimensions: { project: zone.project, zone: zone.zoneTag, action: group.action, source: group.source },
       points: dailyPoints(range, { earliest, today }, (day) => {
         if (!days.has(day)) return null;
-        const capped = fetched.cappedDays.has(day);
-        if (!group.days.has(day)) return capped ? null : { value: 0, partial: false };
-        return { value: sumNullable(group.days.get(day)), partial: capped };
+        if (fetched.cappedDays.has(day)) return null;
+        return { value: group.days.has(day) ? sumNullable(group.days.get(day)) : 0, partial: false };
       }),
     };
   });

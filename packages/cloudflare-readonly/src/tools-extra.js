@@ -56,7 +56,7 @@ export function registerExtraTools(server, { client, config, now, failure }) {
         if (result.invalidHostNames > 0) notes.push(`${result.invalidHostNames} host names failed validation and are grouped under (invalid host)`);
         if (result.droppedRows > 0) notes.push(`${result.droppedRows} rows with an invalid date were dropped`);
         if (result.unreadableRows > 0) notes.push(`${result.unreadableRows} rows with unreadable numbers, those values are unknown`);
-        if (result.cappedDays > 0) notes.push(`row limit reached on ${result.cappedDays} days: groups missing on those days are unknown, the rest are partial`);
+        if (result.cappedDays > 0) notes.push(`row limit reached on ${result.cappedDays} days: every value of those days is unknown`);
         return truncatedResult({
           zone: target.zoneTag,
           from: window.query.from,
@@ -110,7 +110,7 @@ export function registerExtraTools(server, { client, config, now, failure }) {
             .map(([name, state]) =>
               state.problem !== null
                 ? `${month.key} ${name}: ${state.problem}`
-                : `${month.key} ${name}: row limit reached on ${state.truncatedDays.size} days, values are partial`
+                : `${month.key} ${name}: row limit reached on ${state.truncatedDays.size} days, values are unknown`
             )
         );
         return truncatedResult({
@@ -120,7 +120,7 @@ export function registerExtraTools(server, { client, config, now, failure }) {
           infrequentAccessDetected: r2.iaDetected,
           months: [...built.estimates].map(([month, estimate]) =>
             estimate === null
-              ? { month, estimateUsd: null, completeness: "unknown" }
+              ? { month, storageGbMonth: null, estimateUsd: null, buckets: [], completeness: "unknown" }
               : {
                   month,
                   estimateUsd: estimate.totalCostUsd,
@@ -200,8 +200,8 @@ export function registerExtraTools(server, { client, config, now, failure }) {
           groups: [...groups.values()].map((group) => ({
             action: group.action,
             source: group.source,
-            total: sumNullable([...group.days.values()].flat()),
-            days: [...group.days].map(([date, counts]) => ({ date, count: sumNullable(counts) })),
+            total: fetched.cappedDays.size > 0 ? null : sumNullable([...group.days.values()].flat()),
+            days: [...group.days].map(([date, counts]) => ({ date, count: fetched.cappedDays.has(date) ? null : sumNullable(counts) })),
           })),
         });
       } catch (error) {
