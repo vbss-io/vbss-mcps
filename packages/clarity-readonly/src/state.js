@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { COLLECTION_RESERVE, HARD_DAILY_LIMIT } from "./config.js";
-import { addDays, utcDay } from "./util.js";
+import { instantOf, isExhaustedMarker, normalizeAttempt, normalizeCache, normalizeHistoryEntry } from "./schemas.js";
+import { addDays, isRealDay, localDay, utcDay } from "./util.js";
 
 export const MAX_HISTORY_DAYS = 1000;
 export const MAX_CACHE_ENTRIES = 12;
@@ -77,8 +78,7 @@ export function createState({ store, config, now = () => new Date(), pid = proce
   async function usedToday(key) {
     let used = 0;
     for (const name of await slotNames(key)) {
-      const slot = await store.readJson(`ledger/${utcDay(now())}/${key}/${name}`);
-      if (slot?.purpose !== "exhausted") used += 1;
+      if (!isExhaustedMarker(await store.readJson(`ledger/${utcDay(now())}/${key}/${name}`))) used += 1;
     }
     return used;
   }
@@ -100,8 +100,7 @@ export function createState({ store, config, now = () => new Date(), pid = proce
 
   async function readCache(key, signature) {
     await init();
-    const cached = await store.readJson(cacheFile(key, signature));
-    return cached?.signature === signature && Array.isArray(cached.blocks) ? cached : null;
+    return normalizeCache(await store.readJson(cacheFile(key, signature)), signature, now().getTime());
   }
 
   async function writeCache(key, signature, entry) {
@@ -128,15 +127,32 @@ export function createState({ store, config, now = () => new Date(), pid = proce
 
   async function readAttempt(key) {
     await init();
-    return store.readJson(`attempt/${key}.json`);
+    return normalizeAttempt(await store.readJson(`attempt/${key}.json`), now().getTime());
   }
 
-  async function historyDays(key) {
+  async function historyFileDays(key) {
     await init();
     return (await store.list(`history/${key}`))
       .map((name) => HISTORY_FILE_PATTERN.exec(name)?.[1])
-      .filter(Boolean)
+      .filter((day) => isRealDay(day))
       .sort();
+  }
+
+  async function scanHistory(key) {
+    const today = localDay(now(), config.timezone);
+    const valid = [];
+    const invalidDays = [];
+    for (const day of await historyFileDays(key)) {
+      if (day > today) continue;
+      const normalized = normalizeHistoryEntry(await store.readJson(`history/${key}/${day}.json`), now().getTime());
+      if (normalized === null) invalidDays.push(day);
+      else valid.push({ day, normalized });
+    }
+    return { valid, invalidDays };
+  }
+
+  async function historyDays(key) {
+    return (await scanHistory(key)).valid.map((item) => item.day);
   }
 
   async function writeHistory(key, day, entry) {
@@ -146,22 +162,26 @@ export function createState({ store, config, now = () => new Date(), pid = proce
 
   async function readHistory(key, day) {
     await init();
-    return store.readJson(`history/${key}/${day}.json`);
+    return normalizeHistoryEntry(await store.readJson(`history/${key}/${day}.json`), now().getTime())?.entry ?? null;
   }
 
   async function historyRange(key, from, to) {
-    const result = {};
-    for (const day of await historyDays(key)) {
+    const entries = {};
+    const scan = await scanHistory(key);
+    let invalid = scan.invalidDays.filter((day) => day >= from && day <= to).length;
+    let remapped = 0;
+    for (const { day, normalized } of scan.valid) {
       if (day < from || day > to) continue;
-      const entry = await store.readJson(`history/${key}/${day}.json`);
-      if (entry) result[day] = entry;
+      entries[day] = normalized.entry;
+      invalid += normalized.invalid;
+      remapped += normalized.remapped;
     }
-    return result;
+    return { entries, invalid, remapped };
   }
 
   async function prune(key, today) {
     const historyCutoff = addDays(today, -MAX_HISTORY_DAYS);
-    for (const day of await historyDays(key)) {
+    for (const day of await historyFileDays(key)) {
       if (day < historyCutoff) await store.unlink(`history/${key}/${day}.json`);
     }
     const cutoff = addDays(today, -AUXILIARY_KEEP_DAYS);
@@ -181,14 +201,13 @@ export function createState({ store, config, now = () => new Date(), pid = proce
     await init();
     const text = await store.readText(`claims/${key}/${name}`);
     if (text === null) return null;
-    let at = Number.NaN;
+    let at = null;
     try {
-      at = Date.parse(JSON.parse(text).at);
+      at = instantOf(JSON.parse(text).at, now().getTime());
     } catch {
-      at = Number.NaN;
+      at = null;
     }
-    if (Number.isNaN(at)) at = (await store.mtimeMs(`claims/${key}/${name}`)) ?? now().getTime();
-    return { at };
+    return { at: at ?? (await store.mtimeMs(`claims/${key}/${name}`)) ?? now().getTime() };
   }
 
   async function dropClaim(key, name) {
@@ -203,7 +222,7 @@ export function createState({ store, config, now = () => new Date(), pid = proce
       const match = FAILURE_FILE_PATTERN.exec(name);
       if (!match || !days.includes(match[1])) continue;
       const stored = await store.readJson(`failures/${key}/${name}`);
-      failures.push({ day: match[1], at: Date.parse(stored?.at) });
+      failures.push({ day: match[1], at: instantOf(stored?.at, now().getTime()) ?? Number.NaN });
     }
     return failures;
   }

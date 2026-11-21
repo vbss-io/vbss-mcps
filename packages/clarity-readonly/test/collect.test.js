@@ -99,7 +99,7 @@ test("a reservation that fails for filesystem reasons is reported but is not a c
   };
   const result = await ctx.service.collectDaily(ENTRY);
   assert.equal(result.status, "failed");
-  assert.match(result.error, /cannot reserve a request slot: locked/);
+  assert.equal(result.error, "cannot reserve a request slot: internal error (EPERM)");
   assert.equal(ctx.calls.length, 0);
   assert.deepEqual(NAMES(ctx.fs, "failures"), []);
   assert.deepEqual(NAMES(ctx.fs, "claims"), []);
@@ -136,7 +136,7 @@ test("a failed collection backs off for 3 hours, retries once through the retry 
   const ctx = makeContext({ route: () => json({ message: "nope" }, { status: 500 }) });
   const first = await ctx.service.collectDaily(ENTRY);
   assert.equal(first.status, "failed");
-  assert.match(first.error, /HTTP 500: nope/);
+  assert.match(first.error, /^clarity error 500$/);
   assert.equal(ctx.calls.length, 1);
   const waiting = await ctx.service.collectDaily(ENTRY);
   assert.equal(waiting.status, "backoff");
@@ -177,7 +177,7 @@ test("auth and network failures also back off, and a later success collects", as
   ctx.clock.advanceHours(3.01);
   const network = await ctx.service.collectDaily(ENTRY);
   assert.equal(network.status, "failed");
-  assert.match(network.error, /socket hang up/);
+  assert.equal(network.error, "network error");
   mode = "ok";
   ctx.clock.set("2026-11-19T12:00:00Z");
   assert.equal((await ctx.service.collectDaily(ENTRY)).status, "collected");
@@ -305,11 +305,11 @@ test("a claim that vanishes while checking counts as in progress", async () => {
 test("a failure writing the history entry is reported as a failed collection", async () => {
   const ctx = makeContext();
   ctx.state.writeHistory = async () => {
-    throw new Error("disk gone");
+    throw Object.assign(new Error("disk gone"), { code: "ENOSPC" });
   };
   const result = await ctx.service.collectDaily(ENTRY);
   assert.equal(result.status, "failed");
-  assert.match(result.error, /disk gone/);
+  assert.equal(result.error, "internal error (ENOSPC)");
   assert.deepEqual(NAMES(ctx.fs, "failures"), ["2026-11-18-1"]);
 });
 
@@ -336,7 +336,7 @@ test("while backing off, source tools answer from the stored history and say why
   assert.equal(health.ok, false);
   assert.match(health.problems[0], /indigo\/alpha: collection is failing, last failed attempt at/);
   assert.equal(health.details["project.indigo.collection"], "backoff");
-  assert.match(health.details["project.indigo.lastError"], /HTTP 500/);
+  assert.match(health.details["project.indigo.lastError"], /^clarity error 500$/);
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-17", to: "2026-11-18" }, ctx.clock.now());
   assert.ok(snapshot.notes.some((note) => /collection is failing/.test(note)));
   assert.equal(ctx.calls.length, 2);

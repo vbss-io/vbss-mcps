@@ -1,5 +1,8 @@
 import { randomBytes } from "node:crypto";
 import path from "node:path";
+import { SafeError, systemCode } from "./util.js";
+
+export const MAX_STATE_FILE_CHARS = 5000000;
 
 const TRANSIENT_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const TRANSIENT_ATTEMPTS = 4;
@@ -42,7 +45,7 @@ export function createStore({ dir, fs, sleep = defaultSleep, pid = process.pid }
     if (await exists(root)) return;
     const parent = path.dirname(root);
     if (!(await exists(parent))) {
-      throw new Error(`state directory ${root} does not exist and its parent ${parent} does not exist either, create the parent first`);
+      throw new SafeError(`state directory ${root} does not exist and its parent ${parent} does not exist either, create the parent first`);
     }
     try {
       await fs.mkdir(root);
@@ -81,7 +84,7 @@ export function createStore({ dir, fs, sleep = defaultSleep, pid = process.pid }
       return await withTransientRetry(() => fs.readFile(target, "utf8"));
     } catch (error) {
       if (error?.code === "ENOENT") return null;
-      throw new Error(`cannot read state file: ${error?.code ?? "error"}`);
+      throw new SafeError(`cannot read state file: ${systemCode(error) ?? "error"}`);
     }
   }
 
@@ -89,7 +92,7 @@ export function createStore({ dir, fs, sleep = defaultSleep, pid = process.pid }
 
   async function readJson(relative) {
     const text = await readText(relative);
-    if (text === null) return null;
+    if (text === null || text.length > MAX_STATE_FILE_CHARS) return null;
     try {
       return JSON.parse(text);
     } catch {

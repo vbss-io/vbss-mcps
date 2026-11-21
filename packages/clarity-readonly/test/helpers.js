@@ -234,7 +234,7 @@ export function seedFile(fs, relative, value) {
 }
 
 export function seedHistory(fs, key, day, entry) {
-  seedFile(fs, `history/${key}/${day}.json`, entry);
+  seedFile(fs, `history/${key}/${day}.json`, { window: "last-24h", ...entry });
 }
 
 export function seedClaim(fs, key, name, at) {

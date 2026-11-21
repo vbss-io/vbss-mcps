@@ -26,7 +26,7 @@ test("B collects, A keeps calling with no shared memory, total requests stay wit
   assert.equal(ledgerCount(fs, "2026-11-18", "indigo"), 6);
   assert.deepEqual(historyDaysOf(fs, "indigo"), ["2026-11-17"]);
   assert.equal((await a.service.collectDaily(ENTRY)).status, "already_collected");
-  assert.equal((await a.service.history(ENTRY, { from: "2026-11-01", to: "2026-11-30" }))["2026-11-17"].totals.sessions, 1200);
+  assert.equal((await a.service.history(ENTRY, { from: "2026-11-01", to: "2026-11-30" })).entries["2026-11-17"].totals.sessions, 1200);
 });
 
 test("concurrent callers in two processes never exceed the budget", async () => {
