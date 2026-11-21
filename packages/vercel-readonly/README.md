@@ -1,6 +1,6 @@
 # Vercel Readonly MCP
 
-MCP server somente leitura para Vercel. Lista os projetos e deployments configurados e expõe um snapshot mensal de deployments no contrato de fonte v1. Não usa SDK nem dependência nova: só `fetch` e endpoints REST documentados.
+MCP server somente leitura para Vercel. Lista os projetos e deployments configurados e expõe, no contrato de fonte v1, a saúde de deploy (contagens, duração de build, falhas por código, OOM), Web Analytics, custo de billing, expiração de domínios e certificados e métricas de Observability. Não usa SDK nem dependência nova: só `fetch` e endpoints REST documentados.
 
 ## Uso via npx
 
@@ -35,65 +35,118 @@ No Windows, use `"command": "cmd"` e `"args": ["/c", "npx", "-y", "@vbss-ai/mcp-
 - `VERCEL_TOKEN` (obrigatória): token de acesso. O servidor só lê o valor do ambiente; ele nunca aparece em log, em resposta de tool nem em mensagem de erro (é substituído por `[REDACTED]`).
 - `VERCEL_TEAM_ID` (opcional): ID do time (`team_...`). Quando definido, toda chamada leva `teamId` e a verificação do token usa o time; sem ele vale a conta pessoal.
 - `VERCEL_PROJECTS` (obrigatória): lista separada por vírgula de `projectIdOrName:project`. O primeiro campo é o ID (`prj_...`) ou o nome do projeto na Vercel; o segundo é o nome do projeto VBSS a que ele pertence e vira a dimensão `project` do snapshot. Só os projetos listados são consultados.
+- `VERCEL_FEATURES` (opcional): subconjunto, separado por vírgula, de `web-analytics`, `billing`, `domains`, `observability`; `none` desliga todos. Sem a variável todos ficam ligados e cada um é detectado em tempo de execução: se o plano ou o papel não permitir, o recurso aparece como indisponível em `source_health` e nas notas do snapshot, sem derrubar o resto. Nome desconhecido encerra na partida.
+- `VERCEL_WEB_ANALYTICS_WINDOW_MONTHS` (opcional, 1 a 36): janela de relatório do Web Analytics do plano. Sem ela vale a do plano lido da conta (`hobby` 1, `pro` 12, `enterprise` 24) e, se o plano não vier na resposta, 1 mês (conservador). Use para declarar o add-on Web Analytics Plus (24).
 
-Sem `VERCEL_TOKEN` ou `VERCEL_PROJECTS` válidos o servidor encerra na partida com a mensagem do que falta.
+Sem `VERCEL_TOKEN` ou `VERCEL_PROJECTS` válidos o servidor encerra na partida com a mensagem do que falta. Os dias e meses de todas as séries são UTC.
 
 ## Permissões do token
 
 - Crie o token em Account Settings, Tokens, com escopo no time usado (ou na conta pessoal) e, se possível, com expiração.
-- O servidor só faz `GET`: o token precisa apenas ler projetos e deployments. Nenhuma permissão de escrita é pedida nem usada.
-- A Vercel não distingue um token "somente leitura" na criação; a garantia de leitura vem do cliente, que recusa qualquer método diferente de `GET`. Prefira um membro do time com papel de leitura (Viewer) para o dono do token, quando o plano permitir.
+- O servidor só faz `GET`, com uma única exceção: `POST /v2/observability/query`, uma consulta de leitura documentada, liberada por caminho exato no cliente. Nenhuma permissão de escrita é pedida nem usada.
+- Para os recursos novos o dono do token precisa conseguir ler: deployments, domínios e certificados do time; billing (`GET /v1/billing/charges` exige Owner, Member, Developer, Security, Billing ou Enterprise Viewer); Web Analytics do projeto; e, para as métricas de plataforma de Observability, o time precisa ter Observability Plus (Speed Insights não precisa).
+- A Vercel não distingue um token "somente leitura" na criação; a garantia de leitura vem do cliente, que recusa qualquer método diferente de `GET` (e qualquer `POST` fora do caminho de consulta de Observability). Prefira um membro do time com papel de leitura (Viewer) para o dono do token, quando o plano permitir.
 
 ## Tools disponíveis
 
-| Tool | Descrição |
-| --- | --- |
-| `list_projects` | Projetos de `VERCEL_PROJECTS` com id, nome, framework e datas. Projeto que falha vem com `error` |
-| `list_deployments` | `project` (chave de `VERCEL_PROJECTS` ou o rótulo, se único), `limit` (1 a 200, padrão 20): deployments mais recentes primeiro, com `state`, `createdAt`, `target`, `url` e `id`; `moreAvailable` indica que há mais |
-| `source_health` | Documento de saúde (contrato v1): verificação do token (time ou usuário), cada projeto alcançável e o último deployment |
-| `source_snapshot` | Snapshot (contrato v1) de `{ from, to }`: deployments e deployments com falha por mês e por projeto |
+- `list_projects`: projetos de `VERCEL_PROJECTS` com id, nome, framework e datas. Projeto que falha vem com `error`.
+- `list_deployments`: `project` (chave de `VERCEL_PROJECTS` ou o rótulo, se único), `limit` (1 a 200, padrão 20): deployments mais recentes primeiro, com `state`, `createdAt`, `target`, `url` e `id`; `moreAvailable` indica que há mais.
+- `list_failed_deployments`: `project`, `limit` (1 a 100): deployments em `ERROR` com `errorCode`, flag de OOM, `target` e duração de build. Nunca devolve `errorMessage`, criador nem metadados do git.
+- `source_health`: documento de saúde (contrato v1): token, cada projeto, último deployment e o mapa de capacidades (`capability.*`).
+- `source_snapshot`: snapshot (contrato v1) de `{ from, to }` com todas as séries descritas abaixo.
+- `plan_probe`: mapa de capacidades sem snapshot (versão da API de deployments, Web Analytics, billing, domínios, certificados, Observability, Speed Insights), com a classe do erro quando algo não responde.
+- `web_analytics_summary`: `project`, `from`, `to`: séries de Web Analytics do projeto.
+- `billing_charges_summary`: `from`, `to`: custo por projeto e mês, top serviços e SKUs, sem linhas brutas.
+- `domain_health`: `project`: domínios com `verified`, `misconfigured`, `configuredBy`, dias até o certificado e o registro vencerem, e a lista de problemas (desconfigurado ou vence em menos de 14 dias).
+- `observability_summary`: `project`, `from`, `to`: séries diárias de Observability.
+
+As tools dos recursos novos recusam a chamada quando o recurso está fora de `VERCEL_FEATURES`.
 
 ## Contrato de fonte v1
 
 `source_health`:
 
-- `ok` é `true` só com o token verificado, todos os projetos alcançáveis e a listagem de deployments respondendo.
+- `ok` é `true` só com o token verificado, todos os projetos alcançáveis e a listagem de deployments respondendo. Recurso opcional indisponível não muda o `ok`.
 - `credential.state`: `valid` (a verificação passou); `expiring` (expiração em até 14 dias); `expired` (401/403 com `invalidToken` ou mensagem citando expiração, ou `expiresAt` já passado); `unknown` (qualquer outra falha, inclusive sem permissão no time ou erro de rede).
 - `expiresAt` vem de uma consulta best-effort a `GET /v5/user/tokens/current` (campo `expiresAt`, sem `teamId`), feita só depois da verificação do token. Se o endpoint responder 404, 403, outro erro, ou vier sem `expiresAt`, `expiresAt` fica `null`, o estado segue `valid` e `details["token.expiryKnown"]` é `false`. Não é garantido que a API exponha a expiração: sem ela, o aviso de vencimento depende de você rotacionar o token.
 - Falha na verificação do token pula os projetos (`reachable: false`, `skipped`).
 - `latestDataAt` é a data do deployment mais recente entre os projetos.
-- `details` traz, por projeto, `project.<chave>.reachable`, `name`, `framework`, `deploymentsOk`, `latestDeploymentAt` e `latestDeploymentState`, e `webAnalytics: "not available via API"`.
+- `details` traz, por projeto, `project.<chave>.reachable`, `name`, `framework`, `deploymentsOk`, `latestDeploymentAt` e `latestDeploymentState`, além das chaves de capacidade descritas em "Detecção de capacidades". E-mail e dados pessoais da conta não são devolvidos.
 
 `source_snapshot`:
 
-- Métricas por projeto, com `dimensions: { project, vercelProject }`: `deployments` (todos os deployments criados no mês) e `failed_deployments` (estado `ERROR`), unidade `deployments`.
-- O mês pertence ao instante de criação em UTC.
-- Cada ponto é um mês: `partial` quando o mês inclui hoje ou foi recortado pelo `from`/`to`; `complete` nos demais. Mês sem deployments, com a listagem completa, vale 0 (contagem de eventos, não dado ausente).
-- Falha ao ler o projeto ou os deployments vira `null` com `unknown` e uma nota. Nunca 0 para dado ausente.
-- Web Analytics: a Vercel não documenta endpoint REST para dados de Web Analytics, então nenhum endpoint é inventado e o snapshot traz sempre a nota `web analytics not available via API`.
+- Todas as séries levam `dimensions: { project, vercelProject }` (mais a dimensão própria quando houver). Desconhecido é sempre `null` com `unknown`, nunca 0; contagem de eventos com listagem completa e sem ocorrência vale 0. O período corrente é `partial`.
+- Saúde de deploy, por mês (a partir da listagem de deployments, sem endpoint novo):
+  - `deployments` e `failed_deployments` (estado `ERROR`), como antes, mais `production_deployments` (`target` production) e `oom_deployments` (`oomReport`), unidade `deployments`. O mês pertence ao instante de criação em UTC.
+  - `build_duration_avg_s` e `build_duration_p95_s` (unidade `seconds`): `ready - buildingAt` só de deployments `READY`, percentil por posição (nearest rank). Mês sem build medido vale `null`/`unknown`.
+  - `failed_by_error_code` (dimensão `errorCode`, até 20 códigos por projeto): só códigos no formato `[A-Za-z0-9_.-]{1,64}`; os demais são ignorados.
+  - Cada ponto é um mês: `partial` quando o mês inclui hoje ou foi recortado pelo `from`/`to`; `complete` nos demais. Falha ao ler o projeto ou os deployments vira `null` com `unknown` e uma nota.
+- Web Analytics (`web-analytics`), `GET /v1/query/web-analytics/...`, dados de produção:
+  - `page_views` e `visitors` por mês, e `page_views_daily` e `visitors_daily` por dia. Visitantes mensais vêm de uma consulta `by=month`, nunca da soma dos dias (não é aditivo).
+  - `custom_events` (unidade `events`, dimensão `eventName`): top 20 nomes por mês, só nomes e contagens. Nomes com `@` e o balde `Others` são descartados; caracteres fora de `[A-Za-z0-9_.-]` viram `_`.
+  - Dias e meses antes da janela de relatório do plano ficam `unknown` e sem chamada de rede; o mês cortado pela janela é `partial`. Eventos personalizados não existem no Hobby: a falha vira nota e as séries de visitas continuam.
+- Billing (`billing`), `GET /v1/billing/charges` (FOCUS, JSONL, granularidade de 1 dia, no máximo 365 dias, `to` exclusivo):
+  - `cost_billed` e `cost_effective` (unidade `USD`) por projeto e mês, e `cost_effective_by_service` (dimensão `service`) e `cost_effective_by_sku` (dimensão `sku`), top 8 de cada.
+  - O projeto vem de `Tags.ProjectId` (ou `Tags.ProjectName`) casado com a configuração. Linhas sem tag de projeto são custo do time e só aparecem em nota (contagem e total); linhas de projetos não configurados são ignoradas.
+  - Meses antes da janela de 365 dias ficam `unknown`. Fluxo vazio (ex.: plano sem dados de billing) vira nota, não zeros. Teto de 200000 linhas por consulta, com nota se estourar.
+- Domínios e certificados (`domains`): medidores do instante da coleta, um ponto no dia de hoje (`partial`), só quando o intervalo inclui hoje:
+  - `misconfigured_domains` (unidade `domains`) por projeto; fica `unknown` se alguma configuração de domínio não pôde ser lida.
+  - `domain_days_to_expiry` (registro; só domínios comprados na Vercel têm `expiresAt`) e `cert_days_to_expiry` (menor validade entre os certificados que cobrem o domínio), unidade `days`, dimensão `domain`. Nenhum e-mail ou dado do criador é lido.
+  - Até 25 domínios por projeto.
+- Observability (`observability`), `POST /v2/observability/query`, produção, um ponto por dia (UTC), retenção de 30 dias (dias mais antigos ficam `unknown`):
+  - `function_invocations` e `function_errors_5xx` (unidade `invocations`) e `fast_data_transfer_out` (`bytes`): exigem Observability Plus.
+  - `web_vitals_lcp_p75_ms`, `web_vitals_inp_p75_ms`, `web_vitals_ttfb_p75_ms` (`ms`) e `web_vitals_cls_p75` (`score`): Speed Insights, sem Plus. Dia sem amostra é `unknown`.
+  - Nunca agrupa por IP, user agent, caminho ou visitante.
 - `revision` é o hash do período e das séries (não depende do horário de geração).
+
+## Detecção de capacidades
+
+- `source_health.details` traz, por recurso, `capability.web-analytics`, `capability.billing`, `capability.domains`, `capability.certificates`, `capability.observability` e `capability.speedInsights` com `available`, `disabled`, `unknown: no reachable project` ou `unavailable: <classe>`, mais `account.plan`, `webAnalytics.windowMonths`, `webAnalytics.windowSource` e `deploymentsApi` (`v7` ou `v6`). A chave `webAnalytics` continua existindo, com o mesmo estado de `capability.web-analytics`.
+- As classes de erro são `not found`, `permission denied`, `plan does not include`, `rate limited`, `vercel error <status>`, `network error`, `unrecognized response` e `unrecognized request shape`, sempre com o tipo de recurso entre parênteses. Texto livre e ids da API nunca são copiados para saídas ou notas dos recursos novos.
+- A listagem de deployments usa `GET /v7/deployments` (a versão documentada hoje). Se a Vercel recusar a v7 com 400, 404 ou 410, o cliente cai para `GET /v6/deployments` e lembra a escolha enquanto o processo vive.
+- Observability: a documentação não tipa `scope` nem `granularity` no corpo. O servidor testa, na primeira consulta, as formas candidatas de `granularity` (`{ bucketSeconds: 86400 }`, `{ days: 1 }`, `{ value: 1, unit: "day" }`) e da agregação de contagem (`sum`, `count`) e guarda a primeira que responde. Se nenhuma responder, ou se a resposta não tiver linhas diárias reconhecíveis, o recurso fica `unavailable: unrecognized request shape` (ou `unrecognized response`) e nenhuma série é emitida.
 
 ## Paginação e limites
 
 - A listagem de deployments usa `limit` até 100 por página e segue `pagination.next` como `until`, com `since` limitando ao início do período. Teto de 50 páginas por projeto (5000 deployments).
 - Se o teto estourar (ou o cursor não avançar), os meses mais antigos que o último deployment lido ficam `unknown`, o mês de corte fica `partial` e uma nota informa a truncagem.
 - A Vercel pode apagar deployments antigos conforme a política de retenção; meses antigos podem contar menos do que ocorreu.
+- Web Analytics: janela de relatório do plano; o diário é consultado em blocos de 90 dias (`limit` máximo 100). Observability: retenção de 30 dias. Billing: no máximo 365 dias por consulta.
 - 429 é repetido até 2 vezes respeitando `Retry-After` (ou `x-ratelimit-reset`), com teto de 60 s; sem header, espera 5 s e 10 s.
 
 ## Segurança
 
-- Somente `GET`. Qualquer outro método é recusado no cliente, antes de qualquer chamada de rede.
+- Somente `GET`, mais o `POST` da consulta de Observability, liberado por caminho exato (`/v2/observability/query`). Qualquer outro método ou caminho de `POST` é recusado no cliente, antes de qualquer chamada de rede (coberto por teste).
 - O token só é lido do ambiente e é removido de mensagens de erro e de saídas.
-- E-mail e dados pessoais da conta não são devolvidos pelo `source_health`.
+- Dados pessoais nunca saem: e-mail e criador de deployments e domínios, metadados do git (autor, mensagem de commit), `errorMessage`, valores de variáveis de ambiente, mensagens de log, IPs e linhas de eventos de firewall não são lidos nem devolvidos. Eventos personalizados expõem só o nome e a contagem.
+- Fora de escopo (não implementado): drains, checks, mensagens de log de runtime, valores de variáveis de ambiente e linhas de firewall.
 
 ## Premissas sobre a API
 
-Só endpoints REST documentados:
+Só endpoints REST documentados (documentação consultada em 2026-11-20). O que não foi confirmado fica atrás da detecção em tempo de execução e é listado aqui como não verificado.
 
-- `GET /v2/user` (conta pessoal) ou `GET /v2/teams/{teamId}` (time) para verificar o token.
+- `GET /v2/user` (conta pessoal) ou `GET /v2/teams/{teamId}` (time) para verificar o token. O plano é lido de `billing.plan` da resposta; o campo não está tipado na documentação (não verificado).
 - `GET /v9/projects/{idOrName}` para resolver o projeto (o `id` resolvido é o que vai em `projectId`).
-- `GET /v6/deployments?projectId=&limit=&since=&until=` com `deployments[]` (`uid`, `url`, `created`/`createdAt`, `state`/`readyState`, `target`) e `pagination.next`.
-- Os formatos foram escritos a partir da documentação pública e não foram exercitados contra a API real nesta rodada; a primeira execução com token real deve conferir `source_health`.
+- `GET /v7/deployments?projectId=&limit=&since=&until=&state=` com `deployments[]` (`uid`, `url`, `created`/`createdAt`, `state`/`readyState`, `target`, `buildingAt`, `ready`, `errorCode`, `oomReport`) e `pagination.next`. A equivalência com a v6 foi conferida só pela documentação (mesmos campos e paginação por timestamp); por isso a v6 fica como fallback.
+- `GET /v1/query/web-analytics/visits/aggregate` e `events/aggregate` (`projectId`, `by`, `since`, `until`, `limit`) e `visits/count` na sondagem. `until` é enviado como o dia seguinte ao fim do intervalo para valer se for inclusivo ou exclusivo (não verificado; linhas fora do intervalo são descartadas). A dimensão `eventName` em `by` segue o filtro `eventName` do exemplo da documentação (não verificado).
+- `GET /v1/billing/charges?from=&to=` (JSONL). `Tags` é tratado como objeto com `ProjectId` e `ProjectName` (documentado como objeto); nomes de serviço e SKU não foram verificados contra uma resposta real. Disponibilidade no Hobby não é documentada: detectada em tempo de execução.
+- `GET /v9/projects/{id}/domains` (`name`, `apexName`, `verified`; a página de referência não foi encontrada, formato não verificado), `GET /v6/domains/{domain}/config` (`misconfigured`, `configuredBy`), `GET /v5/domains/{domain}` (`expiresAt`, nulo se o domínio não foi comprado na Vercel) e `GET /v8/certs` (`cns`, `expiresAt`; a paginação não é seguida).
+- `POST /v2/observability/query`: nomes de métricas (`vercel.function_invocation.count`, `vercel.request.fdt_out_bytes`, `vercel.speed_insights.lcp_ms|inp_ms|cls|ttfb_ms`), agregação `p75` e `bucketTimezone` vêm da documentação; para contagem a referência cita `sum` e o exemplo do CLI cita `count`, por isso os dois são testados. O filtro é enviado em OData (`environment eq 'production'`, `httpStatus ge 500`), como no campo `filter` da referência do endpoint, embora o CLI use KQL (não verificado). `scope` é enviado como `{ ownerId, projectIds }` (forma do CLI, não tipada no REST). A resposta é lida de forma tolerante (lista em `data`, `rows`, `results`, `series` ou na raiz, com `timestamp`, `time` ou `bucket` e valor em `value`, na agregação, `sum`, `count` ou `p75`). Nada disso foi exercitado contra a API real; em caso de divergência o resultado esperado é `unavailable`, nunca dado inventado.
+- Os formatos foram escritos a partir da documentação pública; a primeira execução com token real deve conferir `plan_probe` e `source_health`.
+
+## Fontes
+
+- https://vercel.com/docs/rest-api/deployments/list-deployments
+- https://vercel.com/docs/analytics/web-analytics-api
+- https://vercel.com/docs/analytics/limits-and-pricing
+- https://vercel.com/docs/rest-api/billing/list-focus-billing-charges
+- https://vercel.com/docs/rest-api/untagged/createobservabilityquery
+- https://vercel.com/docs/query/reference
+- https://vercel.com/docs/cli/metrics
+- https://vercel.com/docs/rest-api/domains/get-a-domain-s-configuration
+- https://vercel.com/docs/rest-api/domains/get-information-for-a-single-domain
+- https://vercel.com/docs/rest-api/certs/get-certs
+- https://vercel.com/docs/limits
 
 ## Alternativa: usar a partir do clone
 
@@ -132,4 +185,4 @@ Os testes usam um `fetch` falso injetado; nenhuma chamada real é feita. A cober
 
 ## Custo
 
-A API REST da Vercel é gratuita; as chamadas contam no rate limit do token.
+A API REST da Vercel é gratuita; as chamadas contam no rate limit do token (500 por minuto por usuário em deployments). O snapshot completo faz várias chamadas por projeto (visitas, eventos por mês, domínios e até 12 consultas de Observability na primeira detecção); use `VERCEL_FEATURES` para ligar só o que precisa. Observability Plus e Web Analytics Plus são cobrados pela Vercel, não por este servidor.

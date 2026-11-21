@@ -46,6 +46,7 @@ export function makeFetch(route) {
       url: parsed,
       path: parsed.pathname,
       method: init.method,
+      body: init.body === undefined ? null : JSON.parse(init.body),
       headers: init.headers,
       query: Object.fromEntries(parsed.searchParams),
     };
@@ -55,13 +56,13 @@ export function makeFetch(route) {
   return { fetchImpl, calls };
 }
 
-export function makeContext(route, { projects = PROJECTS, teamId = null } = {}) {
+export function makeContext(route, { projects = PROJECTS, teamId = null, features = new Set(), webAnalyticsWindowMonths = null } = {}) {
   const { fetchImpl, calls } = makeFetch(route);
   const delays = [];
   const sleep = async (ms) => {
     delays.push(ms);
   };
-  const config = { token: TOKEN, teamId, projects };
+  const config = { token: TOKEN, teamId, projects, features, webAnalyticsWindowMonths };
   const client = createClient({ token: TOKEN, teamId, fetchImpl, sleep });
   return { client, config, calls, delays };
 }
@@ -81,7 +82,7 @@ export function healthyRoute(call) {
   if (call.path === "/v2/user") return json({ user: { id: "u1", username: "demo-user", email: "demo@example.test" } });
   if (call.path.startsWith("/v2/teams/")) return json({ id: TEAM, slug: "demo-team", name: "Demo" });
   if (call.path.startsWith("/v9/projects/")) return json(projectBody(decodeURIComponent(call.path.split("/")[3])));
-  if (call.path === "/v6/deployments") {
+  if (call.path === "/v7/deployments") {
     return deploymentsPage([deployment("2026-11-17T10:00:00Z"), deployment("2026-11-16T10:00:00Z", "ERROR")]);
   }
   throw new Error(`unexpected ${call.method} ${call.path}`);
@@ -146,4 +147,27 @@ export function assertSnapshotShape(snapshot) {
       if (point.value === null) assert.equal(point.completeness, "unknown");
     }
   }
+}
+
+export function builtDeployment(iso, { state = "READY", target = "production", seconds = null, errorCode, oom = false, extra = {} } = {}) {
+  const created = Date.parse(iso);
+  const buildingAt = created + 1000;
+  return deployment(iso, state, target, {
+    buildingAt,
+    ...(seconds === null ? {} : { ready: buildingAt + seconds * 1000 }),
+    ...(errorCode === undefined ? {} : { errorCode }),
+    ...(oom ? { oomReport: "out-of-memory" } : {}),
+    ...extra,
+  });
+}
+
+export function jsonl(rows) {
+  return new Response(rows.map((row) => (typeof row === "string" ? row : JSON.stringify(row))).join("\n"), {
+    status: 200,
+    headers: { "content-type": "application/jsonl" },
+  });
+}
+
+export function allFeatures() {
+  return new Set(["web-analytics", "billing", "domains", "observability"]);
 }

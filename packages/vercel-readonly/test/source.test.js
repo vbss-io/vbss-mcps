@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { collectSourceHealth, collectSourceSnapshot, WEB_ANALYTICS_NOTE } from "../src/source.js";
+import { collectSourceHealth, collectSourceSnapshot } from "../src/source.js";
 import {
   assertHealthShape,
   assertSnapshotShape,
@@ -25,7 +25,9 @@ test("source_health in user mode reports a valid token, reachable projects and t
   assert.equal(health.latestDataAt, "2026-11-17T10:00:00.000Z");
   assert.equal(health.details["account.mode"], "user");
   assert.equal(health.details["account.name"], "demo-user");
-  assert.equal(health.details.webAnalytics, "not available via API");
+  assert.equal(health.details.webAnalytics, "disabled");
+  assert.equal(health.details["capability.billing"], "disabled");
+  assert.equal(health.details.deploymentsApi, "v7");
   assert.equal(health.details["project.web-app.reachable"], true);
   assert.equal(health.details["project.web-app.framework"], "nextjs");
   assert.equal(health.details["project.web-app.latestDeploymentState"], "READY");
@@ -54,7 +56,7 @@ test("source_health tolerates sparse account and project answers", async () => {
   const ctx = makeContext(
     (call) => {
       if (call.path.startsWith("/v2/teams/")) return json({ name: "Only Name" });
-      if (call.path === "/v6/deployments") return deploymentsPage([]);
+      if (call.path === "/v7/deployments") return deploymentsPage([]);
       return healthyRoute(call);
     },
     { teamId: TEAM }
@@ -97,7 +99,7 @@ test("source_health maps other auth and server failures to unknown", async () =>
 test("source_health marks an unreachable project and a failing deployments query as problems", async () => {
   const ctx = makeContext((call) => {
     if (call.path === "/v9/projects/prj_bbb222") return vercelFail(404, "Project not found", { code: "not_found" });
-    if (call.path === "/v6/deployments") return vercelFail(500, `boom ${TOKEN}`, { code: "internal_server_error" });
+    if (call.path === "/v7/deployments") return vercelFail(500, `boom ${TOKEN}`, { code: "internal_server_error" });
     return healthyRoute(call);
   });
   const health = await collectSourceHealth(ctx, NOW);
@@ -113,7 +115,7 @@ test("source_health marks an unreachable project and a failing deployments query
 });
 
 function snapshotRoute(call) {
-  if (call.path !== "/v6/deployments") return healthyRoute(call);
+  if (call.path !== "/v7/deployments") return healthyRoute(call);
   if (call.query.projectId === "prj_web-app") {
     return deploymentsPage([
       deployment("2026-11-17T10:00:00Z"),
@@ -134,7 +136,7 @@ test("source_snapshot counts deployments and failed deployments per month per pr
   assert.equal(snapshot.period.from, "2026-10-01T00:00:00.000Z");
   assert.equal(snapshot.period.to, "2026-11-18T23:59:59.000Z");
   assert.equal(snapshot.rawRef, null);
-  assert.equal(snapshot.series.length, 4);
+  assert.equal(snapshot.series.length, 12);
   const find = (metric, project) => snapshot.series.find((s) => s.metric === metric && s.dimensions.project === project);
   assert.deepEqual(find("deployments", "alpha").dimensions, { project: "alpha", vercelProject: "web-app" });
   assert.equal(find("deployments", "alpha").unit, "deployments");
@@ -147,11 +149,10 @@ test("source_snapshot counts deployments and failed deployments per month per pr
     [0, "complete"],
     [0, "partial"],
   ]);
-  assert.ok(snapshot.notes.includes(WEB_ANALYTICS_NOTE));
-  assert.match(WEB_ANALYTICS_NOTE, /web analytics not available via API/);
+  assert.deepEqual(snapshot.notes, []);
   const keys = snapshot.series.map((s) => `${s.dimensions.project}|${s.dimensions.vercelProject}|${s.metric}`);
   assert.deepEqual(keys, [...keys].sort());
-  const listing = ctx.calls.find((call) => call.path === "/v6/deployments");
+  const listing = ctx.calls.find((call) => call.path === "/v7/deployments");
   assert.equal(listing.query.since, String(Date.parse("2026-10-01T00:00:00.000Z")));
   assert.equal(listing.query.until, String(Date.parse("2026-11-18T23:59:59.999Z")));
   assert.ok(ctx.calls.every((call) => call.method === "GET"));
@@ -160,14 +161,14 @@ test("source_snapshot counts deployments and failed deployments per month per pr
 test("source_snapshot marks a clipped past month as partial", async () => {
   const ctx = makeContext(snapshotRoute, { projects: [{ key: "web-app", project: "alpha" }] });
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-10-05", to: "2026-10-31" }, NOW);
-  assert.equal(snapshot.series[0].points[0].completeness, "partial");
-  assert.equal(snapshot.series[0].points[0].value, 1);
+  assert.equal(snapshot.series.find((s) => s.metric === "deployments").points[0].completeness, "partial");
+  assert.equal(snapshot.series.find((s) => s.metric === "deployments").points[0].value, 1);
 });
 
 test("source_snapshot truncation turns the months it did not reach into unknown, never zero", async () => {
   const ctx = makeContext(
     (call, n) => {
-      if (call.path !== "/v6/deployments") return healthyRoute(call);
+      if (call.path !== "/v7/deployments") return healthyRoute(call);
       const day = new Date(Date.parse("2026-11-17T10:00:00Z") - (n - 2) * 86400000).toISOString();
       return deploymentsPage([deployment(day)], 5000 + n);
     },
@@ -186,7 +187,7 @@ test("source_snapshot truncation turns the months it did not reach into unknown,
     ]
   );
   assert.ok(snapshot.notes.some((note) => /deployment list truncated after 50 pages/.test(note)));
-  assert.equal(ctx.calls.filter((call) => call.path === "/v6/deployments").length, 50);
+  assert.equal(ctx.calls.filter((call) => call.path === "/v7/deployments").length, 50);
 });
 
 test("source_snapshot reports project and deployment failures as unknown points with redacted notes", async () => {
@@ -197,26 +198,26 @@ test("source_snapshot reports project and deployment failures as unknown points 
   assert.equal(a.notes.filter((note) => /deployments query failed/.test(note)).length, 2);
 
   const rateLimited = makeContext((call) =>
-    call.path === "/v6/deployments" ? vercelFail(429, `slow ${TOKEN}`, { code: "rate_limited" }) : healthyRoute(call)
+    call.path === "/v7/deployments" ? vercelFail(429, `slow ${TOKEN}`, { code: "rate_limited" }) : healthyRoute(call)
   );
   const b = await collectSourceSnapshot(rateLimited, { from: "2026-10-01", to: "2026-11-18" }, NOW);
   assert.ok(b.series.every((s) => s.points.every((p) => p.value === null)));
   assert.ok(!JSON.stringify(b).includes(TOKEN));
-  assert.equal(rateLimited.calls.filter((call) => call.path === "/v6/deployments").length, 6);
+  assert.equal(rateLimited.calls.filter((call) => call.path === "/v7/deployments").length, 6);
   assert.deepEqual(rateLimited.delays.slice(0, 2), [5000, 10000]);
 });
 
 test("source_snapshot notes entries without a creation time", async () => {
   const ctx = makeContext(
     (call) =>
-      call.path === "/v6/deployments"
+      call.path === "/v7/deployments"
         ? json({ deployments: [{ uid: "x", created: "n/a" }, deployment("2026-10-10T00:00:00Z")] })
         : healthyRoute(call),
     { projects: [{ key: "web-app", project: "alpha" }] }
   );
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-10-01", to: "2026-10-31" }, NOW);
   assert.ok(snapshot.notes.some((note) => /1 deployments without a creation time were ignored/.test(note)));
-  assert.equal(snapshot.series[0].points[0].value, 1);
+  assert.equal(snapshot.series.find((s) => s.metric === "deployments").points[0].value, 1);
 });
 
 test("source_snapshot revision is stable for equal data and changes with the data", async () => {
@@ -228,7 +229,7 @@ test("source_snapshot revision is stable for equal data and changes with the dat
   );
   assert.equal(first.revision, later.revision);
   const changed = await collectSourceSnapshot(
-    makeContext((call) => (call.path === "/v6/deployments" ? deploymentsPage([deployment("2026-11-02T00:00:00Z")]) : healthyRoute(call))),
+    makeContext((call) => (call.path === "/v7/deployments" ? deploymentsPage([deployment("2026-11-02T00:00:00Z")]) : healthyRoute(call))),
     { from: "2026-10-01", to: "2026-11-18" },
     NOW
   );
@@ -242,7 +243,7 @@ test("source_snapshot rejects an invalid range and handles no configured project
   const empty = makeContext(snapshotRoute, { projects: [] });
   const snapshot = await collectSourceSnapshot(empty, { from: "2026-10-01", to: "2026-10-31" }, NOW);
   assert.deepEqual(snapshot.series, []);
-  assert.deepEqual(snapshot.notes, [WEB_ANALYTICS_NOTE]);
+  assert.deepEqual(snapshot.notes, []);
 });
 
 function withTokenMetadata(body, status = 200) {
@@ -285,7 +286,7 @@ test("source_health keeps expiresAt null when the metadata endpoint is unavailab
 
 test("a body read failure never leaks the token into health details or snapshot notes", async () => {
   const leaky = (call) => {
-    if (call.path === "/v6/deployments") {
+    if (call.path === "/v7/deployments") {
       return {
         ok: true,
         status: 200,

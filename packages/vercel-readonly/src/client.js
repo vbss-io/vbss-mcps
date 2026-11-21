@@ -1,6 +1,8 @@
 import { defaultSleep, messageOf, parseRetryAfter, redact, withRetry } from "./util.js";
 
 export const BASE_URL = "https://api.vercel.com";
+export const POST_ALLOWLIST = new Set(["/v2/observability/query"]);
+export const MAX_JSONL_ROWS = 200000;
 
 export class VercelApiError extends Error {
   constructor(message, { status = null, code = null, invalidToken = false, retryAfterMs = null } = {}) {
@@ -29,6 +31,26 @@ function retryDelay(headers) {
   return null;
 }
 
+function parseJsonl(text) {
+  const rows = [];
+  let invalid = 0;
+  let truncated = false;
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "") continue;
+    if (rows.length >= MAX_JSONL_ROWS) {
+      truncated = true;
+      break;
+    }
+    try {
+      rows.push(JSON.parse(trimmed));
+    } catch {
+      invalid += 1;
+    }
+  }
+  return { rows, invalid, truncated };
+}
+
 function hasDotSegment(path) {
   return path.split("/").some((segment) => {
     try {
@@ -43,8 +65,9 @@ function hasDotSegment(path) {
 export function createClient({ token, teamId = null, fetchImpl = globalThis.fetch, baseUrl = BASE_URL, sleep = defaultSleep, timeoutMs = 30000 }) {
   const secrets = [token];
 
-  async function send(method, path, { query, team = true } = {}) {
-    if (method !== "GET") {
+  async function send(method, path, { query, team = true, body, format = "json" } = {}) {
+    const allowedPost = method === "POST" && POST_ALLOWLIST.has(path);
+    if (method !== "GET" && !allowedPost) {
       throw new VercelApiError(`Method ${method} ${path} is not allowed: this client is read-only`);
     }
     if (hasDotSegment(path)) {
@@ -55,11 +78,12 @@ export function createClient({ token, teamId = null, fetchImpl = globalThis.fetc
       if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
     }
     if (teamId !== null && team) url.searchParams.set("teamId", teamId);
-    const init = {
-      method,
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
-    };
+    const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+    const init = { method, headers, signal: AbortSignal.timeout(timeoutMs) };
+    if (allowedPost) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body ?? {});
+    }
     let response;
     try {
       response = await fetchImpl(url.toString(), init);
@@ -67,8 +91,9 @@ export function createClient({ token, teamId = null, fetchImpl = globalThis.fetc
       throw new VercelApiError(`request failed: ${messageOf(error, secrets)}`);
     }
     let payload = null;
+    let text = "";
     try {
-      const text = await response.text();
+      text = await response.text();
       payload = text ? JSON.parse(text) : null;
     } catch (error) {
       if (error instanceof SyntaxError) {
@@ -86,6 +111,7 @@ export function createClient({ token, teamId = null, fetchImpl = globalThis.fetc
         retryAfterMs: retryDelay(response.headers),
       });
     }
+    if (format === "jsonl") return parseJsonl(text);
     if (payload === null) {
       throw new VercelApiError("response was not valid JSON", { status: response.status });
     }
@@ -96,5 +122,9 @@ export function createClient({ token, teamId = null, fetchImpl = globalThis.fetc
     return withRetry(() => send("GET", path, { query, ...options }), { sleep });
   }
 
-  return { get, request: send, secrets };
+  function post(path, body, query, options = {}) {
+    return withRetry(() => send("POST", path, { query, body, ...options }), { sleep });
+  }
+
+  return { get, post, request: send, secrets };
 }

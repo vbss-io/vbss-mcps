@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadConfig, parseProjects } from "../src/config.js";
+import { FEATURES, loadConfig, parseFeatures, parseProjects, parseWindowMonths } from "../src/config.js";
 
 test("parseProjects reads key:project pairs, ids and names, and trims spaces", () => {
   assert.deepEqual(parseProjects(" web-app:alpha , prj_abc123:beta.site "), [
@@ -31,6 +31,8 @@ test("loadConfig requires the token and projects and reads the optional team", (
     token: "tok",
     teamId: null,
     projects: [{ key: "a", project: "b" }],
+    features: new Set(FEATURES),
+    webAnalyticsWindowMonths: null,
   });
   assert.equal(loadConfig({ VERCEL_TOKEN: "tok", VERCEL_PROJECTS: "a:b", VERCEL_TEAM_ID: "team_1" }).teamId, "team_1");
 });
@@ -47,4 +49,21 @@ test("loadConfig reads process.env by default", () => {
     if (saved.projects === undefined) delete process.env.VERCEL_PROJECTS;
     else process.env.VERCEL_PROJECTS = saved.projects;
   }
+});
+
+test("parseFeatures defaults to every feature, accepts a subset or none and rejects unknown names", () => {
+  assert.deepEqual([...parseFeatures(undefined)], FEATURES);
+  assert.deepEqual([...parseFeatures("  ")], FEATURES);
+  assert.deepEqual([...parseFeatures("billing, Domains")], ["billing", "domains"]);
+  assert.equal(parseFeatures("none").size, 0);
+  assert.throws(() => parseFeatures("billing,logs"), /Invalid VERCEL_FEATURES entry "logs"/);
+});
+
+test("parseWindowMonths is optional and bounded", () => {
+  assert.equal(parseWindowMonths(undefined), null);
+  assert.equal(parseWindowMonths(" 12 "), 12);
+  for (const value of ["0", "37", "1.5", "abc"]) assert.throws(() => parseWindowMonths(value), /between 1 and 36/);
+  const config = loadConfig({ VERCEL_TOKEN: "tok", VERCEL_PROJECTS: "a:b", VERCEL_FEATURES: "billing", VERCEL_WEB_ANALYTICS_WINDOW_MONTHS: "24" });
+  assert.deepEqual([...config.features], ["billing"]);
+  assert.equal(config.webAnalyticsWindowMonths, 24);
 });

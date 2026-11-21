@@ -132,3 +132,78 @@ export function monthWindows(fromDay, toDay) {
 export function isPartialWindow(window, today) {
   return window.from !== window.monthStart || window.to !== window.monthEnd || window.to >= today;
 }
+
+const DAY_MS = 86400000;
+
+export function addDays(day, count) {
+  return new Date(Date.parse(`${day}T00:00:00Z`) + count * DAY_MS).toISOString().slice(0, 10);
+}
+
+export function addMonths(day, count) {
+  const source = new Date(`${day}T00:00:00Z`);
+  const target = new Date(Date.UTC(source.getUTCFullYear(), source.getUTCMonth() + count, 1));
+  const last = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
+  target.setUTCDate(Math.min(source.getUTCDate(), last));
+  return target.toISOString().slice(0, 10);
+}
+
+export function maxDay(a, b) {
+  return a > b ? a : b;
+}
+
+export function minDay(a, b) {
+  return a < b ? a : b;
+}
+
+export function daysInRange(from, to) {
+  const days = [];
+  for (let day = from; day <= to; day = addDays(day, 1)) days.push(day);
+  return days;
+}
+
+export function chunkRange(from, to, size) {
+  const chunks = [];
+  for (let start = from; start <= to; start = addDays(start, size)) {
+    chunks.push({ from: start, to: minDay(addDays(start, size - 1), to) });
+  }
+  return chunks;
+}
+
+export function percentile(values, fraction) {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = Math.max(1, Math.ceil(fraction * sorted.length));
+  return sorted[rank - 1];
+}
+
+export function average(values) {
+  if (values.length === 0) return null;
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+export function round(value, digits = 3) {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+export function sanitizeLabel(value, max = 64) {
+  if (typeof value !== "string") return null;
+  const text = value.trim().replace(/[^A-Za-z0-9_.-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, max);
+  return text === "" ? null : text;
+}
+
+export function errorClass(error, resource) {
+  if (error?.name !== "VercelApiError") return `${resource} error`;
+  const status = error.status ?? null;
+  if (status === null) return `network error (${resource})`;
+  if (status === 200) return `unrecognized response (${resource})`;
+  if (status === 404) return `not found (${resource})`;
+  if (status === 401 || status === 403) return `permission denied (${resource})`;
+  if (status === 402) return `plan does not include (${resource})`;
+  if (status === 429) return `rate limited (${resource})`;
+  return `vercel error ${status} (${resource})`;
+}
+
+export function isGateError(error) {
+  return [401, 402, 403, 404].includes(error?.status);
+}

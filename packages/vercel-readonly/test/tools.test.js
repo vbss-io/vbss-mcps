@@ -19,6 +19,19 @@ import {
   vercelFail,
 } from "./helpers.js";
 
+const ALL_TOOLS = [
+  "billing_charges_summary",
+  "domain_health",
+  "list_deployments",
+  "list_failed_deployments",
+  "list_projects",
+  "observability_summary",
+  "plan_probe",
+  "source_health",
+  "source_snapshot",
+  "web_analytics_summary",
+];
+
 function register(route, options) {
   const ctx = makeContext(route, options);
   const server = makeFakeServer();
@@ -26,9 +39,9 @@ function register(route, options) {
   return { server, ctx };
 }
 
-test("registers the four tools", () => {
+test("registers the original tools and the new read-only ones", () => {
   const { server } = register(healthyRoute);
-  assert.deepEqual([...server.tools.keys()].sort(), ["list_deployments", "list_projects", "source_health", "source_snapshot"]);
+  assert.deepEqual([...server.tools.keys()].sort(), ALL_TOOLS);
 });
 
 test("list_projects returns only configured projects and reports a failing project inline", async () => {
@@ -49,7 +62,7 @@ test("list_projects returns only configured projects and reports a failing proje
 
 test("list_deployments returns state, createdAt and target for a configured project", async () => {
   const { server, ctx } = register((call) =>
-    call.path === "/v6/deployments"
+    call.path === "/v7/deployments"
       ? deploymentsPage([deployment("2026-11-17T10:00:00Z", "READY", "production"), deployment("2026-11-16T10:00:00Z", "ERROR", null)])
       : healthyRoute(call)
   );
@@ -63,14 +76,14 @@ test("list_deployments returns state, createdAt and target for a configured proj
   assert.equal(output.deployments[0].target, "production");
   assert.equal(output.deployments[1].target, null);
   assert.equal(output.deployments[0].createdAt, "2026-11-17T10:00:00.000Z");
-  const listing = ctx.calls.find((call) => call.path === "/v6/deployments");
+  const listing = ctx.calls.find((call) => call.path === "/v7/deployments");
   assert.equal(listing.query.limit, "5");
   assert.equal(listing.query.projectId, "prj_web-app");
 });
 
 test("list_deployments accepts the project label and paginates up to the limit", async () => {
   const { server, ctx } = register((call, n) => {
-    if (call.path !== "/v6/deployments") return healthyRoute(call);
+    if (call.path !== "/v7/deployments") return healthyRoute(call);
     const page = n === 2 ? [deployment("2026-11-17T00:00:00Z"), deployment("2026-11-16T00:00:00Z")] : [deployment("2026-11-15T00:00:00Z"), deployment("2026-11-14T00:00:00Z")];
     return deploymentsPage(page, 7000 + n);
   });
@@ -78,7 +91,7 @@ test("list_deployments accepts the project label and paginates up to the limit",
   assert.equal(output.key, "prj_bbb222");
   assert.equal(output.count, 3);
   assert.equal(output.moreAvailable, true);
-  assert.equal(ctx.calls.filter((call) => call.path === "/v6/deployments").length, 2);
+  assert.equal(ctx.calls.filter((call) => call.path === "/v7/deployments").length, 2);
 });
 
 test("list_deployments refuses unconfigured and ambiguous projects without calling the API", async () => {
@@ -113,7 +126,7 @@ test("source_health and source_snapshot tools return contract documents", async 
   assert.equal(health.ok, true);
   const snapshot = parseText(await server.call("source_snapshot", { from: "2026-10-01", to: "2026-11-18" }));
   assertSnapshotShape(snapshot);
-  assert.equal(snapshot.series.length, 4);
+  assert.equal(snapshot.series.length, 12);
 });
 
 test("source_snapshot returns an error result for an invalid range", async () => {
@@ -143,10 +156,10 @@ test("createServer wires config, client and tools over an in-memory MCP session"
   const client = new Client({ name: "test", version: "1.0.0" });
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   const listed = await client.listTools();
-  assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), ["list_deployments", "list_projects", "source_health", "source_snapshot"]);
+  assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), ALL_TOOLS);
   const result = await client.callTool({ name: "list_deployments", arguments: { project: "web-app" } });
   assert.equal(JSON.parse(result.content[0].text).count, 2);
-  assert.equal(calls.find((call) => call.path === "/v6/deployments").query.limit, "20");
+  assert.equal(calls.find((call) => call.path === "/v7/deployments").query.limit, "20");
   await client.close();
 });
 
