@@ -75,7 +75,7 @@ O servidor sobe mesmo com a pasta ausente ou o mapeamento inválido: o estado ap
 - `dateField` e `dateFormat`: `YYYY-MM-DD`, `DD/MM/YYYY` ou `ISO` (data ou data e hora, com ou sem fuso; com `Z` ou offset vale a data no fuso de `LOCAL_DATA_TIMEZONE`).
 - `valueField`: coluna numérica somada.
 - `unit`: unidade da métrica (ex.: `BRL`).
-- `dimensions`: colunas que viram dimensões da série (padrão: nenhuma). Valor vazio ou ausente vira `(none)`.
+- `dimensions`: colunas que viram dimensões da série (padrão: nenhuma). Valor vazio ou ausente vira `(none)`. No `source_snapshot`, valor fora da allowlist de valores vira `(other)` (veja "Segurança").
 - `filters` (opcional): lista de `{ field, equals }` ou `{ field, notEquals }`, comparando o texto da célula sem espaços nas pontas. Todos precisam passar.
 - `metric`: nome da métrica no snapshot. Único entre os datasets.
 
@@ -100,6 +100,24 @@ Campos desconhecidos, nomes ou métricas repetidos e globs fora da pasta são er
 - Todo caminho é resolvido com `realpath` e precisa ficar dentro de `LOCAL_DATA_DIR`. Link simbólico, junction ou `..` que escapam são rejeitados: aparecem em `rejected` no `list_files` e em `problems` no health, e nunca são lidos. O alvo de um link é lido pelo caminho real, que também precisa estar dentro da pasta.
 - O servidor só lê. Não há tool de escrita e nenhum caminho de escrita no código.
 - O arquivo de mapeamento padrão também precisa estar dentro da pasta. Com `LOCAL_DATA_CONFIG` o operador escolhe o caminho livremente.
+
+## Segurança
+
+O conteúdo dos arquivos é tratado como não confiável: o Hub e agentes com acesso só a snapshots leem `source_health` e `source_snapshot` sem supervisão, e uma célula pode trazer texto escolhido por terceiros. `list_files` e `read_rows` continuam devolvendo o que está nos arquivos, por desenho; as regras abaixo valem para o snapshot, a saúde e as notas.
+
+- Allowlist de valores de dimensão: texto só sai se casar `^[A-Za-z0-9][A-Za-z0-9 ._:/()+-]{0,63}$`, com no máximo 6 dígitos seguidos, sem `@`, sem trecho com 24 ou mais alfanuméricos misturando letras e dígitos e com no máximo 4 palavras. Booleano e inteiro seguro (JSON) passam. Qualquer outro valor (quebra de linha, instrução embutida, e-mail, texto longo, acento, número fracionário, objeto, array) vai para o grupo `(other)`, é contado na nota `N rows had dimension values outside the allowed shape; folded into (other)` e nunca é reproduzido; nada é limpo nem truncado. Valor vazio ou ausente continua `(none)` e um valor real `(other)` sai como `(other: value)`.
+- Nomes de coluna, de dataset, de métrica e unidade vêm do arquivo de mapeamento do operador. Nomes de campo desconhecido ou métrica duplicada que não casam `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` aparecem como `(invalid)` nos problemas do mapeamento.
+- Números estritos: valor precisa seguir um dos formatos numéricos reconhecidos, ser finito e ter módulo até 1e15 (`1e308`, `NaN`, `Infinity`, texto, vazio, booleano, array ou objeto são recusados). A linha recusada é contada ("value is not a number") e rebaixa o mês dela para `partial`; nunca vira 0. Total mensal que estoura a faixa depois de somar vira `null` com `unknown` e a nota `N totals were not finite or out of range and are unknown`.
+- Linha malformada (número de células diferente do cabeçalho, item JSON que não é objeto) é contada e rebaixa todos os meses do dataset; datas fora de 2000..2100 ou fora do formato contam como data ilegível.
+- Mensagens de erro nunca vêm do conteúdo ou da exceção: arquivo que não parseia sai `cannot be parsed: not valid JSON` (ou a mensagem fixa do próprio parser CSV, com o número da linha), arquivo ilegível sai `cannot be read: <classe>` (`not found`, `permission denied`, `unreadable`...). Caminhos de arquivo só aparecem nas notas e problemas se casarem `^[A-Za-z0-9][A-Za-z0-9 ._()+/-]{0,199}$`; senão saem `(unsafe path)`.
+- Confinamento a `LOCAL_DATA_DIR`, só leitura, limite de 20 MB por arquivo e 2000 arquivos continuam como antes.
+
+Limites conhecidos:
+
+- Um valor legítimo fora da allowlist (acento, mais de 64 caracteres, mais de 4 palavras) aparece como `(other)`; normalize o dado na origem para publicá-lo.
+- Frase curta que casa o formato (até 4 palavras sem `@` nem números longos) passa; a allowlist reduz, não elimina, o risco. Use só colunas de vocabulário pequeno e conhecido como dimensão.
+- `dataDir` e `configPath` em `details` e o texto do problema de pasta ou fuso inválido vêm das variáveis de ambiente do operador e não passam pela allowlist.
+- `list_files` e `read_rows` não foram alteradas, exceto que linhas com número fora de 1e15 ou data fora de 2000..2100 passam a ser contadas como ilegíveis também ali.
 
 ## Tools disponíveis
 

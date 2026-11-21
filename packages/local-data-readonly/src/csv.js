@@ -1,3 +1,5 @@
+import { OwnError } from "./safe.js";
+
 const BOM = "﻿";
 const CANDIDATES = [",", ";", "\t", "|"];
 
@@ -84,7 +86,7 @@ export function parseCsv(text, delimiter = ",") {
       field += ch;
     }
   }
-  if (inQuotes) throw new Error(`unterminated quoted field starting at line ${quoteLine}`);
+  if (inQuotes) throw new OwnError(`unterminated quoted field starting at line ${quoteLine}`);
   if (row.length > 0 || field !== "" || quoted) endRow();
   return rows;
 }

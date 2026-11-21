@@ -3,18 +3,17 @@ import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { DEFAULT_CONFIG_NAME, validateMapping } from "./config.js";
 import { csvToRecords, stripBom } from "./csv.js";
+import { OTHER_GROUP, OwnError, REAL_OTHER, errorClass, inRange, safeDimensionText, shownPath } from "./safe.js";
 
 export const MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const MAX_FILES = 2000;
 export const MAX_DEPTH = 8;
 export const DEFAULT_TIME_ZONE = "UTC";
 export const NO_DIMENSION = "(none)";
+const MIN_YEAR = 2000;
+const MAX_YEAR = 2100;
 const SKIPPED_DIRECTORIES = new Set([".git", "node_modules"]);
 const DATA_EXTENSIONS = new Set([".csv", ".json"]);
-
-function messageOf(error) {
-  return error?.message ? String(error.message) : String(error);
-}
 
 function normalizeCase(value) {
   return process.platform === "win32" ? value.toLowerCase() : value;
@@ -29,15 +28,15 @@ export function isInside(root, candidate) {
 
 export async function resolveInside(realRoot, relativePath) {
   if (typeof relativePath !== "string" || relativePath === "" || relativePath.includes("\0")) {
-    throw new Error("invalid path");
+    throw new OwnError("invalid path");
   }
   if (path.isAbsolute(relativePath) || /^[A-Za-z]:/.test(relativePath)) {
-    throw new Error(`path must be relative to the data directory: ${relativePath}`);
+    throw new OwnError(`path must be relative to the data directory: ${relativePath}`);
   }
   const joined = path.resolve(realRoot, relativePath);
-  if (!isInside(realRoot, joined)) throw new Error(`path escapes the data directory: ${relativePath}`);
+  if (!isInside(realRoot, joined)) throw new OwnError(`path escapes the data directory: ${relativePath}`);
   const real = await realpath(joined);
-  if (!isInside(realRoot, real)) throw new Error(`path escapes the data directory: ${relativePath}`);
+  if (!isInside(realRoot, real)) throw new OwnError(`path escapes the data directory: ${relativePath}`);
   return real;
 }
 
@@ -228,7 +227,7 @@ export async function openSource(env = process.env) {
   } catch (error) {
     const missing = error?.code === "ENOENT";
     state.problems.push(
-      missing ? `mapping file not found: ${state.configPath}` : `mapping file rejected: ${messageOf(error)}`
+      missing ? `mapping file not found: ${state.configPath}` : `mapping file rejected: ${errorClass(error)}`
     );
   }
   if (configReal !== null) {
@@ -238,14 +237,16 @@ export async function openSource(env = process.env) {
       state.mapping = mapping;
       errors.forEach((error) => state.problems.push(`mapping: ${error}`));
     } catch (error) {
-      state.problems.push(`mapping file is not valid JSON: ${messageOf(error)}`);
+      state.problems.push(
+        error instanceof SyntaxError ? "mapping file is not valid JSON" : `mapping file cannot be read: ${errorClass(error)}`
+      );
     }
   }
 
   try {
     await walk(realRoot, configReal, state);
   } catch (error) {
-    state.problems.push(`cannot list the data directory: ${messageOf(error)}`);
+    state.problems.push(`cannot list the data directory: ${errorClass(error)}`);
   }
   return state;
 }
@@ -312,6 +313,13 @@ export function dateInZone(instant, timeZone = DEFAULT_TIME_ZONE) {
 }
 
 export function parseDate(raw, format, timeZone = DEFAULT_TIME_ZONE) {
+  const date = parseDateShape(raw, format, timeZone);
+  if (date === null) return null;
+  const year = Number(date.slice(0, 4));
+  return year >= MIN_YEAR && year <= MAX_YEAR ? date : null;
+}
+
+function parseDateShape(raw, format, timeZone) {
   if (typeof raw !== "string") return null;
   const text = raw.trim();
   if (format === "YYYY-MM-DD") {
@@ -336,7 +344,7 @@ export function parseDate(raw, format, timeZone = DEFAULT_TIME_ZONE) {
 }
 
 export function parseDateInput(raw, timeZone = DEFAULT_TIME_ZONE) {
-  return parseDate(raw, "ISO", timeZone);
+  return parseDateShape(raw, "ISO", timeZone);
 }
 
 const CURRENCY = String.raw`(?:R\$|US\$|\$|€)`;
@@ -416,7 +424,7 @@ function decode(buffer) {
 
 function parseJsonRecords(text) {
   const parsed = JSON.parse(stripBom(text));
-  if (!Array.isArray(parsed)) throw new Error("JSON file must contain an array of objects");
+  if (!Array.isArray(parsed)) throw new OwnError("JSON file must contain an array of objects");
   const header = new Set();
   const records = [];
   let malformed = 0;
@@ -435,6 +443,14 @@ function textOf(value) {
   if (typeof value === "string") return value.trim();
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   return "";
+}
+
+function foldDimension(raw) {
+  if (raw === undefined || raw === null) return NO_DIMENSION;
+  const value = typeof raw === "string" ? raw.trim() : raw;
+  if (value === "") return NO_DIMENSION;
+  if (value === OTHER_GROUP) return REAL_OTHER;
+  return safeDimensionText(value) ?? OTHER_GROUP;
 }
 
 function passesFilters(dataset, values) {
@@ -466,15 +482,21 @@ function collectRows(dataset, filePath, parsed, result, timeZone) {
       continue;
     }
     const value = parseNumber(record.values[dataset.valueField], dataset.decimal);
-    if (value === null) {
+    if (value === null || !inRange(value)) {
       skipped.invalidValue += 1;
       const month = date.slice(0, 7);
       incomplete.months.set(month, (incomplete.months.get(month) ?? 0) + 1);
       continue;
     }
     const dimensions = {};
-    for (const field of dataset.dimensions) dimensions[field] = textOf(record.values[field]) || NO_DIMENSION;
-    result.rows.push({ file: filePath, row: record.row, date, value, dimensions });
+    const safeDimensions = {};
+    for (const field of dataset.dimensions) {
+      dimensions[field] = textOf(record.values[field]) || NO_DIMENSION;
+      safeDimensions[field] = foldDimension(record.values[field]);
+    }
+    const row = { file: filePath, row: record.row, date, value, dimensions };
+    Object.defineProperty(row, "safeDimensions", { value: safeDimensions, enumerable: false });
+    result.rows.push(row);
   }
   if (parsed.malformed > 0) {
     skipped.malformed += parsed.malformed;
@@ -516,7 +538,7 @@ export async function loadDataset(state, dataset) {
   };
   for (const file of matched) {
     if (file.bytes > MAX_FILE_BYTES) {
-      lose(`${file.path}: larger than ${MAX_FILE_BYTES} bytes, skipped`);
+      lose(`${shownPath(file.path)}: larger than ${MAX_FILE_BYTES} bytes, skipped`);
       continue;
     }
     let buffer;
@@ -530,7 +552,7 @@ export async function loadDataset(state, dataset) {
       if (key !== null) byIdentity.set(key, file.path);
       buffer = await readFile(real);
     } catch (error) {
-      lose(`${file.path}: cannot be read: ${messageOf(error)}`);
+      lose(`${shownPath(file.path)}: cannot be read: ${errorClass(error)}`);
       continue;
     }
     const hash = createHash("sha256").update(buffer).digest("hex");
@@ -540,7 +562,7 @@ export async function loadDataset(state, dataset) {
       const text = decode(buffer);
       parsed = dataset.format === "json" ? parseJsonRecords(text) : csvToRecords(text, dataset.delimiter);
     } catch (error) {
-      lose(`${file.path}: cannot be parsed: ${messageOf(error)}`);
+      lose(`${shownPath(file.path)}: cannot be parsed: ${errorClass(error)}`);
       continue;
     }
     if (parsed.records.length + parsed.malformed > 0) {
@@ -550,7 +572,7 @@ export async function loadDataset(state, dataset) {
     }
     const missing = requiredFields(dataset).filter((field) => !parsed.header.includes(field));
     if (missing.length > 0) {
-      lose(`${file.path}: missing field(s) ${missing.join(", ")}`);
+      lose(`${shownPath(file.path)}: missing field(s) ${missing.join(", ")}`);
       continue;
     }
     collectRows(dataset, file.path, parsed, result, timeZone);

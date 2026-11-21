@@ -9,6 +9,7 @@ import {
   loadDataset,
   parseDateInput,
 } from "./datasets.js";
+import { OTHER_GROUP, inRange, shownPath } from "./safe.js";
 
 export const CONTRACT_VERSION = 1;
 const LAG_DAYS = 3;
@@ -67,10 +68,10 @@ export function parsePeriod(from, to, timeZone = DEFAULT_TIME_ZONE) {
 }
 
 function listingIssues(state) {
-  const issues = state.rejected.map((entry) => `${entry.path}: ${entry.reason}`);
+  const issues = state.rejected.map((entry) => `${shownPath(entry.path)}: ${entry.reason}`);
   if (state.walkTruncated) issues.push(`too many files, listing truncated`);
   state.depthSkipped.slice(0, MAX_LISTED_DEEP).forEach((folder) => {
-    issues.push(`${folder}: folder not read, deeper than ${MAX_DEPTH} levels`);
+    issues.push(`${shownPath(folder)}: folder not read, deeper than ${MAX_DEPTH} levels`);
   });
   if (state.depthSkipped.length > MAX_LISTED_DEEP) {
     issues.push(`${state.depthSkipped.length - MAX_LISTED_DEEP} more folders not read, deeper than ${MAX_DEPTH} levels`);
@@ -88,7 +89,7 @@ function listingAffects(state, dataset) {
 
 function duplicateProblems(dataset, loaded) {
   return loaded.duplicates.map(
-    (entry) => `dataset "${dataset.name}": possible duplicate export: ${entry.path} has the same content as ${entry.sameAs}`
+    (entry) => `dataset "${dataset.name}": possible duplicate export: ${shownPath(entry.path)} has the same content as ${shownPath(entry.sameAs)}`
   );
 }
 
@@ -129,7 +130,7 @@ export async function collectSourceHealth(state, now = new Date()) {
     }
     const unmapped = state.files.filter((file) => isDataFile(file) && datasetsOf(state, file).length === 0);
     unmapped.slice(0, MAX_LISTED_UNMAPPED).forEach((file) => {
-      problems.push(`file not covered by any dataset: ${file.path}`);
+      problems.push(`file not covered by any dataset: ${shownPath(file.path)}`);
     });
     if (unmapped.length > MAX_LISTED_UNMAPPED) {
       problems.push(`${unmapped.length - MAX_LISTED_UNMAPPED} more files not covered by any dataset`);
@@ -169,7 +170,7 @@ function compareSeries(a, b) {
 function pointsFor(windows, byMonth, today, incomplete) {
   return windows.map((window) => {
     const value = byMonth.get(window.key);
-    if (value === undefined) {
+    if (value === undefined || !Number.isFinite(round(value))) {
       return { from: window.from, to: window.to, value: null, completeness: "unknown" };
     }
     return {
@@ -201,9 +202,18 @@ function noteLoss(notes, dataset, loaded) {
   }
   incomplete.reasons.forEach((reason) => notes.push(`${prefix}: ${reason}; ${EVERY_MONTH}`));
   loaded.aliases.forEach((entry) => {
-    notes.push(`${prefix}: ${entry.path} is the same file as ${entry.sameAs} (link), counted once`);
+    notes.push(`${prefix}: ${shownPath(entry.path)} is the same file as ${shownPath(entry.sameAs)} (link), counted once`);
   });
   duplicateProblems(dataset, loaded).forEach((note) => notes.push(note));
+}
+
+function settleMonths(months, tally) {
+  const clean = new Map();
+  for (const [month, value] of months) {
+    if (inRange(value)) clean.set(month, value);
+    else tally.unknown += 1;
+  }
+  return clean;
 }
 
 function partialMonths(loaded, windows, everyMonth) {
@@ -245,13 +255,30 @@ export async function collectSourceSnapshot(state, { from, to }, now = new Date(
     if (loaded.matched === 0) notes.push(`dataset "${dataset.name}": no files match "${dataset.files}"`);
 
     const groups = new Map();
+    const tally = { folded: 0, unknown: 0 };
     for (const row of loaded.rows) {
       if (row.date < firstMonthStart || row.date > period.to) continue;
-      const key = JSON.stringify(dataset.dimensions.map((field) => row.dimensions[field]));
-      if (!groups.has(key)) groups.set(key, { dimensions: row.dimensions, months: new Map() });
+      const dimensions = {};
+      let folded = false;
+      for (const field of dataset.dimensions) {
+        dimensions[field] = row.safeDimensions[field];
+        if (dimensions[field] === OTHER_GROUP) folded = true;
+      }
+      if (folded) tally.folded += 1;
+      const key = JSON.stringify(dataset.dimensions.map((field) => dimensions[field]));
+      if (!groups.has(key)) groups.set(key, { dimensions, months: new Map() });
       const month = monthKeyOf(row.date);
       const months = groups.get(key).months;
       months.set(month, (months.get(month) ?? 0) + row.value);
+    }
+    if (tally.folded > 0) {
+      notes.push(
+        `dataset "${dataset.name}": ${tally.folded} rows had dimension values outside the allowed shape; folded into ${OTHER_GROUP}`
+      );
+    }
+    for (const group of groups.values()) group.months = settleMonths(group.months, tally);
+    if (tally.unknown > 0) {
+      notes.push(`dataset "${dataset.name}": ${tally.unknown} totals were not finite or out of range and are unknown`);
     }
     if (groups.size === 0) {
       notes.push(`dataset "${dataset.name}": no rows in the period`);
