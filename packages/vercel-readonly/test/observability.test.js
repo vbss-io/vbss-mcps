@@ -9,6 +9,7 @@ import {
   parseObservabilityRows,
   probeObservability,
   QUERY_PATH,
+  ACCESS_TTL_MS,
   REJECTION_TTL_MS,
   resolveOwnerId,
 } from "../src/observability.js";
@@ -40,6 +41,7 @@ function valueFor(body, day) {
 function rowsFor(body) {
   const rows = [];
   for (const day of ["2026-11-16", "2026-11-17", "2026-11-18"]) {
+    if (day < body.startTime.slice(0, 10) || day >= body.endTime.slice(0, 10)) continue;
     const value = valueFor(body, day);
     if (value !== undefined) rows.push({ timestamp: `${day}T00:00:00.000Z`, [body.aggregation]: value });
   }
@@ -209,22 +211,53 @@ test("a rejected shape is remembered for six hours so health and snapshots do no
   assert.equal(other.calls.filter((call) => call.method === "POST").length, 4);
 });
 
-test("access and transient failures are not remembered as a rejected shape", async () => {
+test("access errors are remembered for an hour, transient failures are not", async () => {
   let status = 403;
   const ctx = context(obsRoute({ overrides: { [QUERY_PATH]: () => vercelFail(status, "later") } }));
+  const posts = () => ctx.calls.filter((call) => call.method === "POST").length;
   await collectSourceSnapshot(ctx, RANGE, NOW);
-  const first = ctx.calls.filter((call) => call.method === "POST").length;
-  assert.equal(first, 2);
-  status = 500;
-  await collectSourceSnapshot(ctx, RANGE, NOW);
-  assert.equal(ctx.calls.filter((call) => call.method === "POST").length, 4);
+  assert.equal(posts(), 2);
+  await collectSourceHealth(ctx, new Date(NOW.getTime() + 1800 * 1000));
+  await collectSourceSnapshot(ctx, RANGE, new Date(NOW.getTime() + 3000 * 1000));
+  assert.equal(posts(), 2);
+  await collectSourceSnapshot(ctx, RANGE, new Date(NOW.getTime() + ACCESS_TTL_MS + 1000));
+  assert.equal(posts(), 4);
+  for (const code of [401, 402, 404]) {
+    status = code;
+    const other = context(obsRoute({ overrides: { [QUERY_PATH]: () => vercelFail(code, "x") } }));
+    await collectSourceSnapshot(other, RANGE, NOW);
+    await collectSourceSnapshot(other, RANGE, NOW);
+    assert.equal(other.calls.filter((call) => call.method === "POST").length, 2);
+  }
+  for (const code of [429, 500]) {
+    const transient = context(obsRoute({ overrides: { [QUERY_PATH]: () => vercelFail(code, "x") } }));
+    await collectSourceSnapshot(transient, RANGE, NOW);
+    const first = transient.calls.filter((call) => call.method === "POST").length;
+    await collectSourceSnapshot(transient, RANGE, NOW);
+    assert.equal(transient.calls.filter((call) => call.method === "POST").length, first * 2);
+  }
+});
+
+test("once a shape was accepted, health and snapshots do not probe again", async () => {
+  const ctx = context(obsRoute());
+  const posts = () => ctx.calls.filter((call) => call.method === "POST");
+  await collectSourceHealth(ctx, NOW);
+  const probes = posts().length;
+  assert.equal(probes, 2);
+  await collectSourceHealth(ctx, new Date(NOW.getTime() + 60 * 1000));
+  assert.equal(posts().length, probes);
+  await collectSourceSnapshot(ctx, RANGE, new Date(NOW.getTime() + 120 * 1000));
+  const probeBodies = posts().filter((call) => call.body.startTime === "2026-11-17T00:00:00.000Z" && call.body.endTime === "2026-11-18T00:00:00.000Z");
+  assert.equal(probeBodies.length, probes);
+  const keys = probeBodies.map((call) => JSON.stringify(call.body));
+  assert.equal(new Set(keys).size, keys.length);
 });
 
 test("an answer that cannot be read as daily rows is reported as an unrecognized response", async () => {
   for (const body of [{ result: "x" }, { data: [{ timestamp: "never", value: 1 }] }, "text"]) {
     const route = obsRoute({ overrides: { [QUERY_PATH]: () => json(body) } });
     const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
-    assert.ok(snapshot.notes.some((note) => /unrecognized response \(observability (core|speed)\)/.test(note)), snapshot.notes.join("|"));
+    assert.ok(snapshot.notes.some((note) => /unrecognized response shape \(observability (core|speed)\)/.test(note)), snapshot.notes.join("|"));
     for (const series of obsSeries(snapshot)) assertAllUnknown(series);
   }
 });
@@ -312,7 +345,7 @@ test("without a team the owner is the account id, and an unusable account makes 
   assert.equal(ctx.calls.find((call) => call.method === "POST").body.scope.ownerId, "u1");
   const noId = context(obsRoute({ overrides: { "/v2/user": () => json({ user: { username: "x" } }) } }));
   const snapshot = await collectSourceSnapshot(noId, RANGE, NOW);
-  assert.ok(snapshot.notes.some((note) => /observability unavailable: unrecognized response \(account\)/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /observability unavailable: unrecognized response shape \(account\)/.test(note)));
   assert.equal(noId.calls.some((call) => call.method === "POST"), false);
   assert.deepEqual(obsSeries(snapshot).map((item) => item.metric).sort(), ALL_METRICS);
   for (const series of obsSeries(snapshot)) assertAllUnknown(series);
@@ -321,14 +354,58 @@ test("without a team the owner is the account id, and an unusable account makes 
   assert.ok(second.notes.includes("observability unavailable: permission denied (account)"));
 });
 
-test("projects that could not be resolved produce no observability call", async () => {
+test("projects that could not be resolved get unknown observability series and cost no call", async () => {
   const ctx = makeContext((call) => (call.path.startsWith("/v9/projects/") ? vercelFail(404, "nf", { code: "not_found" }) : obsRoute()(call)), {
     projects: ONE_PROJECT,
     features: new Set(["observability"]),
   });
   const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
   assert.equal(ctx.calls.some((call) => call.method === "POST"), false);
-  assert.equal(snapshot.series.some((item) => item.metric.startsWith("web_vitals")), false);
+  assert.deepEqual(obsSeries(snapshot).map((item) => item.metric).sort(), ALL_METRICS);
+  for (const series of obsSeries(snapshot)) assertAllUnknown(series);
+});
+
+test("a resolved project and an unresolved one both appear, the second only as unknown series", async () => {
+  const ctx = makeContext((call) => (call.path === "/v9/projects/prj_bbb222" ? vercelFail(404, "nf", { code: "not_found" }) : obsRoute()(call)), {
+    features: new Set(["observability"]),
+  });
+  const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
+  const mine = obsSeries(snapshot).filter((item) => item.dimensions.project === "beta");
+  assert.equal(mine.length, 7);
+  for (const series of mine) assertAllUnknown(series);
+  assert.equal(find(snapshot, "function_invocations").points.find((point) => point.from === "2026-11-17").value, 100);
+});
+
+test("every query carries an explicit limit covering the window", async () => {
+  const ctx = context(obsRoute());
+  await collectSourceSnapshot(ctx, RANGE, NOW);
+  const real = ctx.calls.filter((call) => call.method === "POST" && call.body.startTime === "2026-10-19T00:00:00.000Z");
+  assert.ok(real.length > 0);
+  assert.ok(real.every((call) => call.body.limit === 31));
+  const probes = ctx.calls.filter((call) => call.method === "POST" && call.body.startTime === "2026-11-17T00:00:00.000Z" && call.body.endTime === "2026-11-18T00:00:00.000Z");
+  assert.ok(probes.length > 0 && probes.every((call) => call.body.limit === 1));
+});
+
+test("missing days are zero only when the response was smaller than the limit", async () => {
+  const sub = (call) => {
+    const hours = Array.from({ length: 31 }, (_, index) => ({
+      timestamp: "2026-11-17T" + String(index % 24).padStart(2, "0") + ":00:00Z",
+      [call.body.aggregation]: 1,
+    }));
+    return json({ data: hours });
+  };
+  const probeDay = (call) => call.body.endTime === "2026-11-18T00:00:00.000Z" && call.body.startTime === "2026-11-17T00:00:00.000Z";
+  const route = obsRoute({
+    overrides: { [QUERY_PATH]: (call) => (probeDay(call) ? obsRoute()(call) : call.body.metric.endsWith("lcp_ms") ? obsRoute()(call) : sub(call)) },
+  });
+  const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+  const invocations = find(snapshot, "function_invocations").points;
+  assert.equal(invocations.find((point) => point.from === "2026-11-17").value, 31);
+  assert.deepEqual(invocations.find((point) => point.from === "2026-11-10"), { from: "2026-11-10", to: "2026-11-10", value: null, completeness: "unknown" });
+  assert.ok(snapshot.notes.includes("web-app/alpha: function_invocations returned 31 rows for a limit of 31, days missing from the response are unknown"));
+  const trusted = await collectSourceSnapshot(context(obsRoute()), RANGE, NOW);
+  assert.equal(find(trusted, "function_invocations").points.find((point) => point.from === "2026-11-10").value, 0);
+  assert.equal(trusted.notes.some((note) => /days missing from the response/.test(note)), false);
 });
 
 test("parseObservabilityRows reads the usual envelopes, epoch timestamps and every value key", () => {
@@ -377,6 +454,7 @@ test("buildQueryBody maps the metric specs onto the documented body fields", () 
     granularity: DAILY,
     startTime: "2026-11-01T00:00:00.000Z",
     endTime: "2026-11-03T00:00:00.000Z",
+    limit: 2,
     bucketTimezone: "UTC",
   });
   assert.equal(aggregationFor(bytes, shape), "sum");

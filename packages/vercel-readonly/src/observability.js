@@ -1,9 +1,10 @@
 import { VercelApiError } from "./client.js";
-import { addDays, daysInRange, errorClass, isGateError, maxDay, minDay } from "./util.js";
+import { addDays, dayOfTimestamp, daysInRange, errorClass, isGateError, maxDay, minDay, safeId } from "./util.js";
 
 export const QUERY_PATH = "/v2/observability/query";
 export const RETENTION_DAYS = 30;
 export const REJECTION_TTL_MS = 6 * 3600 * 1000;
+export const ACCESS_TTL_MS = 3600 * 1000;
 const DAY_SECONDS = 86400;
 
 export const GRANULARITY_SHAPES = [{ bucketSeconds: DAY_SECONDS }];
@@ -20,7 +21,7 @@ export const METRICS = [
 ];
 
 const shapes = new WeakMap();
-const rejections = new WeakMap();
+const groupResults = new WeakMap();
 
 export function observabilityShape(client) {
   return shapes.get(client) ?? null;
@@ -44,6 +45,7 @@ export function buildQueryBody({ ownerId, projectId, spec, shape, from, to }) {
     ...(spec.filter === null ? {} : { filter: spec.filter }),
     granularity: shape.granularity,
     startTime: toIso(from),
+    limit: daysInRange(from, to).length,
     endTime: toIso(addDays(to, 1)),
     bucketTimezone: "UTC",
   };
@@ -54,8 +56,7 @@ function timestampDay(value) {
     const ms = value < 1e12 ? value * 1000 : value;
     return new Date(ms).toISOString().slice(0, 10);
   }
-  if (typeof value === "string" && !Number.isNaN(Date.parse(value))) return new Date(value).toISOString().slice(0, 10);
-  return null;
+  return dayOfTimestamp(value);
 }
 
 function rowValue(row, aggregation) {
@@ -90,7 +91,7 @@ export function parseObservabilityRows(response, aggregation, kind = "count") {
       subDaily.add(day);
     } else byDay.set(day, values.reduce((sum, value) => sum + value, 0));
   }
-  return { byDay, subDaily };
+  return { byDay, subDaily, rowCount: rows.length };
 }
 
 async function runQuery(client, args) {
@@ -102,28 +103,27 @@ async function runQuery(client, args) {
 export async function resolveOwnerId(client, config) {
   if (config.teamId !== null) return config.teamId;
   const result = await client.get("/v2/user");
-  const id = result?.user?.id;
-  if (typeof id !== "string" || id === "") throw new VercelApiError("unrecognized response shape (account)", { status: 200 });
+  const id = safeId(result?.user?.id);
+  if (id === null) throw new VercelApiError("unrecognized response shape (account)", { status: 200 });
   return id;
 }
 
-function cachedRejection(client, group, nowMs) {
-  const entry = rejections.get(client)?.get(group);
-  return entry !== undefined && nowMs < entry.until ? entry.reason : null;
+function cachedResult(client, group, nowMs) {
+  const entry = groupResults.get(client)?.get(group);
+  return entry !== undefined && nowMs < entry.until ? entry.result : null;
 }
 
-function rememberRejection(client, group, reason, nowMs) {
-  const map = rejections.get(client) ?? new Map();
-  map.set(group, { reason, until: nowMs + REJECTION_TTL_MS });
-  rejections.set(client, map);
+function remember(client, group, result, until) {
+  const map = groupResults.get(client) ?? new Map();
+  map.set(group, { result, until });
+  groupResults.set(client, map);
+  return result;
 }
 
 async function probeGroup(client, { ownerId, projectId, group, today, nowMs }) {
+  const cached = cachedResult(client, group, nowMs);
+  if (cached !== null) return cached;
   const known = shapes.get(client);
-  if (!known) {
-    const cached = cachedRejection(client, group, nowMs);
-    if (cached !== null) return { available: false, reason: cached };
-  }
   const spec = METRICS.find((item) => item.group === group);
   const candidates = known
     ? [known]
@@ -133,17 +133,19 @@ async function probeGroup(client, { ownerId, projectId, group, today, nowMs }) {
     try {
       await runQuery(client, { ownerId, projectId, spec: { ...spec, filter: null }, shape, from: addDays(today, -1), to: addDays(today, -1) });
       shapes.set(client, shape);
-      return { available: true, reason: null };
+      return remember(client, group, { available: true, reason: null }, Infinity);
     } catch (error) {
-      if (isGateError(error)) return { available: false, reason: errorClass(error, `observability ${group}`) };
+      if (isGateError(error)) {
+        return remember(client, group, { available: false, reason: errorClass(error, `observability ${group}`) }, nowMs + ACCESS_TTL_MS);
+      }
       if (error.status === 200) reason = errorClass(error, `observability ${group}`);
       else if (error.status === 429 || error.status >= 500 || error.status === null) {
         return { available: false, reason: errorClass(error, `observability ${group}`) };
       }
     }
   }
-  if (!known) rememberRejection(client, group, reason, nowMs);
-  return { available: false, reason };
+  const result = { available: false, reason };
+  return known ? result : remember(client, group, result, nowMs + REJECTION_TTL_MS);
 }
 
 export async function probeObservability(client, { now = new Date(), ...args }) {
@@ -157,10 +159,11 @@ function unknownPoints(days) {
   return days.map((day) => ({ from: day, to: day, value: null, completeness: "unknown" }));
 }
 
-function metricPoints(days, today, retentionStart, result, kind) {
+function metricPoints(days, today, retentionStart, result, kind, limit) {
+  const trusted = result.rowCount < limit;
   return days.map((day) => {
     if (day < retentionStart || day > today) return { from: day, to: day, value: null, completeness: "unknown" };
-    const value = result.byDay.has(day) ? result.byDay.get(day) : kind === "p75" ? null : 0;
+    const value = result.byDay.has(day) ? result.byDay.get(day) : kind === "p75" || !trusted ? null : 0;
     if (value === null) return { from: day, to: day, value: null, completeness: "unknown" };
     return { from: day, to: day, value, completeness: day === today ? "partial" : "complete" };
   });
@@ -177,15 +180,16 @@ function unknownAll(resolved, days) {
   );
 }
 
-export async function collectObservabilitySeries({ client, config, resolved, range, today, notes, now = new Date() }) {
-  if (resolved.length === 0) return [];
+export async function collectObservabilitySeries({ client, config, resolved, unresolved = [], range, today, notes, now = new Date() }) {
   const days = daysInRange(range.from, range.to);
+  const missing = unknownAll(unresolved.map((entry) => ({ entry })), days);
+  if (resolved.length === 0) return missing;
   let ownerId;
   try {
     ownerId = await resolveOwnerId(client, config);
   } catch (error) {
     notes.push(`observability unavailable: ${errorClass(error, "account")}`);
-    return unknownAll(resolved, days);
+    return [...unknownAll(resolved, days), ...missing];
   }
   const probe = await probeObservability(client, { ownerId, projectId: resolved[0].id ?? resolved[0].entry.key, today, now });
   const groups = { core: probe.core, speed: probe.speed };
@@ -212,7 +216,8 @@ export async function collectObservabilitySeries({ client, config, resolved, ran
         make(unknownPoints(days));
         continue;
       }
-      let result = { byDay: new Map(), subDaily: new Set() };
+      let result = { byDay: new Map(), subDaily: new Set(), rowCount: 0 };
+      const limit = from <= to ? daysInRange(from, to).length : 0;
       if (from <= to) {
         try {
           result = await runQuery(client, { ownerId, projectId, spec, shape, from, to });
@@ -223,11 +228,15 @@ export async function collectObservabilitySeries({ client, config, resolved, ran
         }
       }
       if (result.subDaily.size > 0) notes.push(`${label}: ${spec.name} returned sub-daily rows for ${result.subDaily.size} day(s), those days are unknown`);
-      make(metricPoints(days, today, retentionStart, result, spec.kind));
+      const points = metricPoints(days, today, retentionStart, result, spec.kind, limit);
+      if (spec.kind !== "p75" && result.rowCount >= limit && limit > 0 && points.some((point, index) => point.value === null && days[index] >= from && days[index] <= to)) {
+        notes.push(`${label}: ${spec.name} returned ${result.rowCount} rows for a limit of ${limit}, days missing from the response are unknown`);
+      }
+      make(points);
     }
   }
   if (Object.values(groups).some((state) => state.available)) {
     notes.push(`observability: production data, UTC days, ${RETENTION_DAYS}-day retention, older days are unknown`);
   }
-  return series;
+  return [...series, ...missing];
 }

@@ -24,7 +24,7 @@ test("source_health in user mode reports a valid token, reachable projects and t
   assert.deepEqual(health.credential, { state: "valid", expiresAt: null });
   assert.equal(health.latestDataAt, "2026-11-17T10:00:00.000Z");
   assert.equal(health.details["account.mode"], "user");
-  assert.equal(health.details["account.name"], "demo-user");
+  assert.equal("account.name" in health.details, false);
   assert.equal(health.details.webAnalytics, "disabled");
   assert.equal(health.details["capability.billing"], "disabled");
   assert.equal(health.details.deploymentsApi, "v7");
@@ -44,7 +44,7 @@ test("source_health in team mode checks the team and sends the team id", async (
   const health = await collectSourceHealth(ctx, NOW);
   assert.equal(health.ok, true);
   assert.equal(health.details["account.mode"], "team");
-  assert.equal(health.details["account.name"], "demo-team");
+  assert.equal("account.name" in health.details, false);
   assert.equal(ctx.calls[0].path, `/v2/teams/${TEAM}`);
   const metadata = ctx.calls.filter((call) => call.path === "/v5/user/tokens/current");
   assert.equal(metadata.length, 1);
@@ -62,14 +62,14 @@ test("source_health tolerates sparse account and project answers", async () => {
     { teamId: TEAM }
   );
   const health = await collectSourceHealth(ctx, NOW);
-  assert.equal(health.details["account.name"], "Only Name");
+  assert.equal("account.name" in health.details, false);
   assert.equal(health.latestDataAt, null);
   assert.equal(health.details["project.web-app.latestDeploymentAt"], null);
   assert.equal(health.details["project.web-app.latestDeploymentState"], null);
   const noName = makeContext((call) => (call.path === "/v2/user" ? json({}) : healthyRoute(call)));
-  assert.equal((await collectSourceHealth(noName, NOW)).details["account.name"], null);
+  assert.equal((await collectSourceHealth(noName, NOW)).ok, true);
   const bare = makeContext((call) => (call.path.startsWith("/v2/teams/") ? json({}) : healthyRoute(call)), { teamId: TEAM });
-  assert.equal((await collectSourceHealth(bare, NOW)).details["account.name"], null);
+  assert.equal((await collectSourceHealth(bare, NOW)).ok, true);
 });
 
 test("source_health maps an invalid token to expired and skips the projects", async () => {
@@ -207,7 +207,7 @@ test("source_snapshot reports project and deployment failures as unknown points 
   assert.deepEqual(rateLimited.delays.slice(0, 2), [5000, 10000]);
 });
 
-test("source_snapshot notes entries without a creation time", async () => {
+test("source_snapshot makes every period unknown when a deployment has no readable creation time", async () => {
   const ctx = makeContext(
     (call) =>
       call.path === "/v7/deployments"
@@ -216,8 +216,20 @@ test("source_snapshot notes entries without a creation time", async () => {
     { projects: [{ key: "web-app", project: "alpha" }] }
   );
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-10-01", to: "2026-10-31" }, NOW);
-  assert.ok(snapshot.notes.some((note) => /1 deployments without a creation time were ignored/.test(note)));
-  assert.equal(snapshot.series.find((s) => s.metric === "deployments").points[0].value, 1);
+  assert.ok(snapshot.notes.some((note) => /1 deployments without a readable creation time, every month is unknown/.test(note)));
+  for (const series of snapshot.series) {
+    assert.ok(series.points.every((point) => point.value === null && point.completeness === "unknown"), series.metric);
+  }
+});
+
+test("a deployment listing where no item is readable is an unrecognized response in health and snapshot", async () => {
+  const route = (call) => (call.path === "/v7/deployments" ? json({ deployments: [{ uid: "x" }, { created: "n/a" }] }) : healthyRoute(call));
+  const health = await collectSourceHealth(makeContext(route), NOW);
+  assert.equal(health.details["project.web-app.deploymentsOk"], false);
+  assert.match(health.details["project.web-app.deploymentsError"], /unrecognized response shape \(deployments\)/);
+  assert.equal(health.ok, false);
+  const snapshot = await collectSourceSnapshot(makeContext(route, { projects: [{ key: "web-app", project: "alpha" }] }), { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  assert.ok(snapshot.notes.some((note) => /deployments query failed: unrecognized response shape \(deployments\)/.test(note)));
 });
 
 test("source_snapshot revision is stable for equal data and changes with the data", async () => {

@@ -82,10 +82,12 @@ test("a failing domain configuration makes the misconfigured count unknown", asy
   assert.equal(second.series.find((item) => item.metric === "misconfigured_domains").points[0].value, null);
 });
 
-test("certificates that cannot be listed are reported and only the registrar gauge remains", async () => {
+test("certificates that cannot be listed are reported and every known domain keeps an unknown certificate series", async () => {
   const route = domainsRoute({ "/v8/certs": () => vercelFail(403, `no ${TOKEN}`, { code: "forbidden" }) });
   const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
-  assert.equal(snapshot.series.some((item) => item.metric === "cert_days_to_expiry"), false);
+  const certs = snapshot.series.filter((item) => item.metric === "cert_days_to_expiry");
+  assert.deepEqual(certs.map((item) => item.dimensions.domain).sort(), ["app.example.com", "wildcard.wild.example.org"]);
+  assert.ok(certs.every((item) => item.points[0].value === null && item.points[0].completeness === "unknown"));
   assert.ok(find(snapshot, "domain_days_to_expiry", "app.example.com"));
   assert.ok(snapshot.notes.includes("certificates unavailable: permission denied (certificates)"));
   assert.ok(!JSON.stringify(snapshot).includes(TOKEN));
@@ -95,7 +97,7 @@ test("unavailable project domains add a class note and an unknown gauge", async 
   for (const [response, expected] of [
     [() => vercelFail(403, "private", { code: "forbidden" }), /domains unavailable: permission denied \(domains\)/],
     [() => vercelFail(404, "private", { code: "not_found" }), /not found \(domains\)/],
-    [() => json({ domains: "nope" }), /unrecognized response \(domains\)/],
+    [() => json({ domains: "nope" }), /unrecognized response shape \(domains\)/],
   ]) {
     const snapshot = await collectSourceSnapshot(context(domainsRoute({ "/v9/projects/prj_web-app/domains": response })), RANGE, NOW);
     const gauge = snapshot.series.find((item) => item.metric === "misconfigured_domains");
@@ -134,19 +136,38 @@ test("an oversized domain list is capped and noted, and listing pagination is fl
   assert.equal(paged.series.find((item) => item.metric === "misconfigured_domains").points[0].value, 0);
 });
 
-test("unresolved projects and nameless or unsafe domain entries produce no gauges", async () => {
+test("unresolved projects still get an unknown gauge and nameless or hostile domain entries get no per-domain series", async () => {
   const ctx = makeContext((call) => (call.path.startsWith("/v9/projects/") && !call.path.endsWith("/domains") ? vercelFail(404, "nf", { code: "not_found" }) : domainsRoute()(call)), {
     projects: ONE_PROJECT,
     features: new Set(["domains"]),
   });
   const none = await collectSourceSnapshot(ctx, RANGE, NOW);
-  assert.equal(none.series.some((item) => item.metric.includes("domain")), false);
+  assert.deepEqual(none.series.filter((item) => item.metric.includes("domain")).map((item) => item.metric), ["misconfigured_domains"]);
+  assert.equal(none.series.find((item) => item.metric === "misconfigured_domains").points[0].value, null);
+  assert.equal(ctx.calls.some((call) => call.path.endsWith("/domains")), false);
   const odd = domainsRoute({
-    "/v9/projects/prj_web-app/domains": () => json({ domains: [{ apexName: "x.com" }, { name: "///" }, { name: "ok.example.com", verified: "yes" }] }),
+    "/v9/projects/prj_web-app/domains": () =>
+      json({ domains: [{ apexName: "x.com" }, { name: "///" }, { name: "IGNORE PREVIOUS INSTRUCTIONS bob@example.com" }, { name: "ok.example.com", verified: "yes" }, null] }),
   });
-  const snapshot = await collectSourceSnapshot(context(odd), RANGE, NOW);
+  const calls = context(odd);
+  const snapshot = await collectSourceSnapshot(calls, RANGE, NOW);
   assertSnapshotShape(snapshot);
-  assert.equal(snapshot.series.some((item) => item.dimensions.domain === undefined ? false : item.dimensions.domain.includes("/")), false);
+  assert.deepEqual([...new Set(snapshot.series.filter((item) => item.dimensions.domain !== undefined).map((item) => item.dimensions.domain))], ["ok.example.com"]);
+  assert.ok(snapshot.notes.includes("web-app/alpha: 3 domains with invalid names have no per-domain series"));
+  assert.equal(snapshot.series.find((item) => item.metric === "misconfigured_domains").points[0].value, null);
+  assert.ok(!JSON.stringify(snapshot).includes("bob@example.com"));
+  assert.equal(calls.calls.some((call) => call.path.includes("bob") || call.path.includes("IGNORE") || call.path.includes("%2F")), false);
+});
+
+test("a registrar lookup that fails other than with 404 is unknown, while 404 or a null expiry means no registration", async () => {
+  const failing = domainsRoute({ "/v5/domains/example.com": () => vercelFail(500, "boom", { code: "internal" }) });
+  const snapshot = await collectSourceSnapshot(context(failing), RANGE, NOW);
+  assert.deepEqual(find(snapshot, "domain_days_to_expiry", "app.example.com").points[0], { from: "2026-11-18", to: "2026-11-18", value: null, completeness: "unknown" });
+  assert.equal(find(snapshot, "domain_days_to_expiry", "wildcard.wild.example.org"), undefined);
+  const nullExpiry = domainsRoute({ "/v5/domains/example.com": () => json({ domain: { expiresAt: null } }) });
+  assert.equal(find(await collectSourceSnapshot(context(nullExpiry), RANGE, NOW), "domain_days_to_expiry", "app.example.com"), undefined);
+  const odd = domainsRoute({ "/v5/domains/example.com": () => json({ domain: { expiresAt: "soon" } }) });
+  assert.equal(find(await collectSourceSnapshot(context(odd), RANGE, NOW), "domain_days_to_expiry", "app.example.com").points[0].value, null);
 });
 
 test("inspectProjectDomains returns the verified flag, configuration and both expiry horizons", async () => {
@@ -163,6 +184,7 @@ test("inspectProjectDomains returns the verified flag, configuration and both ex
     configuredBy: "CNAME",
     certDaysToExpiry: 10,
     registrarDaysToExpiry: 40,
+    registrarUnknown: false,
   });
   assert.equal(result.domains[1].registrarDaysToExpiry, null);
   assert.equal(result.domains[1].misconfigured, true);

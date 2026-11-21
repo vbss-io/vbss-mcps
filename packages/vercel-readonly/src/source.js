@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { isExpiredCredential } from "./client.js";
+import { isExpiredCredential, VercelApiError } from "./client.js";
 import { buildDurationSeconds, deploymentsApiVersion, fetchDeployments, fetchProject } from "./vercel.js";
 import { average, errorClass, isPartialWindow, messageOf, monthWindows, parseRange, pathSegment, percentile, round } from "./util.js";
-import { collectWebAnalyticsSeries, probeWebAnalytics, webAnalyticsNote, windowMonthsFor, windowStartDay } from "./analytics.js";
+import { collectWebAnalyticsSeries, probeWebAnalytics, unknownWebAnalyticsSeries, webAnalyticsNote, windowMonthsFor, windowStartDay } from "./analytics.js";
 import { collectBillingSeries, probeBilling } from "./billing.js";
 import { collectDomainSeries, probeCertificates, probeDomains } from "./domains.js";
 import { collectObservabilitySeries, probeObservability, resolveOwnerId } from "./observability.js";
@@ -39,6 +39,10 @@ async function lookupCredential(client, now) {
   }
 }
 
+function shapeError(resource) {
+  return new VercelApiError(`unrecognized response shape (${resource})`, { status: 200 });
+}
+
 function planOf(value) {
   const plan = typeof value === "string" ? value.toLowerCase() : null;
   return PLANS.has(plan) ? plan : null;
@@ -47,10 +51,10 @@ function planOf(value) {
 async function checkAccount(client, config) {
   if (config.teamId !== null) {
     const team = await client.get(`/v2/teams/${pathSegment(config.teamId)}`);
-    return { mode: "team", name: team?.slug ?? team?.name ?? null, plan: planOf(team?.billing?.plan) };
+    return { mode: "team", plan: planOf(team?.billing?.plan) };
   }
   const result = await client.get("/v2/user");
-  return { mode: "user", name: result?.user?.username ?? null, plan: planOf(result?.user?.billing?.plan) };
+  return { mode: "user", plan: planOf(result?.user?.billing?.plan) };
 }
 
 async function checkProject(client, entry, secrets) {
@@ -67,6 +71,7 @@ async function checkProject(client, entry, secrets) {
     facts[`${prefix}.framework`] = project.framework;
     try {
       const result = await fetchDeployments(client, project.id ?? entry.key, { limit: 1, maxPages: 1 });
+      if (result.skipped > 0 && result.deployments.length === 0) throw shapeError("deployments");
       facts[`${prefix}.deploymentsOk`] = true;
       const newest = result.deployments[0];
       facts[`${prefix}.latestDeploymentAt`] = newest?.createdAt ?? null;
@@ -136,7 +141,6 @@ export async function collectSourceHealth({ client, config }, now = new Date()) 
   let plan = null;
   try {
     const account = await checkAccount(client, config);
-    details["account.name"] = account.name;
     plan = account.plan;
     details["account.plan"] = account.plan;
     const lookup = await lookupCredential(client, now);
@@ -275,6 +279,10 @@ function countPoints(windows, deployments, truncated, today) {
   });
 }
 
+function unknownPoints(windows) {
+  return windows.map((window) => ({ from: window.from, to: window.to, values: UNKNOWN_VALUES, codes: null, completeness: "unknown" }));
+}
+
 async function projectSeries(client, entry, range, windows, today, notes, secrets) {
   const label = `${entry.key}/${entry.project}`;
   let info = null;
@@ -289,7 +297,9 @@ async function projectSeries(client, entry, range, windows, today, notes, secret
       notes.push(`${label}: deployment list truncated after ${result.pages} pages, older months are partial or unknown`);
     }
     if (result.skipped > 0) {
-      notes.push(`${label}: ${result.skipped} deployments without a creation time were ignored`);
+      if (result.deployments.length === 0) throw shapeError("deployments");
+      notes.push(`${label}: ${result.skipped} deployments without a readable creation time, every month is unknown`);
+      return { series: buildSeries(entry, unknownPoints(windows)), info };
     }
     const inRange = result.deployments.filter(
       (item) => item.createdAt.slice(0, 10) >= range.from && item.createdAt.slice(0, 10) <= range.to
@@ -297,8 +307,7 @@ async function projectSeries(client, entry, range, windows, today, notes, secret
     return { series: buildSeries(entry, countPoints(windows, inRange, result.truncated, today)), info };
   } catch (error) {
     notes.push(`${label}: deployments query failed: ${messageOf(error, secrets)}`);
-    const unknown = windows.map((window) => ({ from: window.from, to: window.to, values: UNKNOWN_VALUES, codes: null, completeness: "unknown" }));
-    return { series: buildSeries(entry, unknown), info };
+    return { series: buildSeries(entry, unknownPoints(windows)), info };
   }
 }
 
@@ -327,6 +336,7 @@ export async function collectSourceSnapshot({ client, config }, { from, to }, no
   const series = [];
   const notes = [];
   const resolved = [];
+  const unresolved = [];
   let analytics = null;
   if (features.has("web-analytics")) {
     const plan = config.webAnalyticsWindowMonths === null ? await accountPlan(client, config) : null;
@@ -336,7 +346,11 @@ export async function collectSourceSnapshot({ client, config }, { from, to }, no
   for (const entry of config.projects) {
     const result = await projectSeries(client, entry, range, windows, today, notes, secrets);
     series.push(...result.series);
-    if (result.info === null) continue;
+    if (result.info === null) {
+      unresolved.push(entry);
+      if (analytics !== null) series.push(...unknownWebAnalyticsSeries(entry, range, windows));
+      continue;
+    }
     resolved.push(result.info);
     if (analytics !== null) {
       series.push(
@@ -345,16 +359,16 @@ export async function collectSourceSnapshot({ client, config }, { from, to }, no
     }
   }
   if (analytics !== null && series.some((item) => item.metric === "page_views")) notes.push(webAnalyticsNote(windowStart, analytics));
-  if (features.has("billing")) series.push(...(await collectBillingSeries({ client, resolved, range, windows, today, notes })));
+  if (features.has("billing")) series.push(...(await collectBillingSeries({ client, resolved, unresolved, range, windows, today, notes })));
   if (features.has("domains")) {
     if (range.from <= today && range.to >= today) {
-      series.push(...(await collectDomainSeries({ client, resolved, today, now, notes })));
+      series.push(...(await collectDomainSeries({ client, resolved, unresolved, today, now, notes })));
     } else {
       notes.push("domains: point-in-time gauges are only produced when the range includes today");
     }
   }
   if (features.has("observability")) {
-    series.push(...(await collectObservabilitySeries({ client, config, resolved, range, today, notes, now })));
+    series.push(...(await collectObservabilitySeries({ client, config, resolved, unresolved, range, today, notes, now })));
   }
   series.sort((a, b) => {
     const keyA = seriesKey(a);

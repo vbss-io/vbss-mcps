@@ -82,7 +82,7 @@ test("snapshot builds monthly and daily page views and visitors and the top cust
   assert.deepEqual(daily.find((point) => point.from === "2026-11-18"), { from: "2026-11-18", to: "2026-11-18", value: 4, completeness: "partial" });
   assert.equal(find(snapshot, "visitors_daily").points.find((point) => point.from === "2026-11-17").value, 7);
   const events = snapshot.series.filter((item) => item.metric === "custom_events");
-  assert.deepEqual(events.map((item) => item.dimensions.eventName), ["checkout_started", "signup"]);
+  assert.deepEqual(events.map((item) => item.dimensions.eventName), ["checkout started", "signup"]);
   assert.equal(find(snapshot, "custom_events", { eventName: "signup" }).unit, "events");
   assert.deepEqual(find(snapshot, "custom_events", { eventName: "signup" }).points.map((point) => [point.value, point.completeness]), [
     [5, "complete"],
@@ -179,7 +179,7 @@ test("unavailable or unrecognized visit data yields unknown analytics series and
     [() => vercelFail(403, "private message prj_secret", { code: "forbidden" }), /web analytics unavailable: permission denied \(web analytics\)/],
     [() => vercelFail(404, "x", { code: "not_found" }), /not found \(web analytics\)/],
     [() => vercelFail(429, "x", { code: "rate_limited" }), /rate limited \(web analytics\)/],
-    [() => json({ version: 1, data: { unexpected: true } }), /unrecognized response \(web analytics\)/],
+    [() => json({ version: 1, data: { unexpected: true } }), /unrecognized response shape \(web analytics\)/],
   ]) {
     const snapshot = await collectSourceSnapshot(context(waRoute({ [VISITS_AGGREGATE_PATH]: response })), RANGE, NOW);
     assertSnapshotShape(snapshot);
@@ -193,14 +193,14 @@ test("unavailable or unrecognized visit data yields unknown analytics series and
   }
 });
 
-test("a row without a number is unknown and rows without a timestamp are skipped", async () => {
+test("a row without a number is unknown for that field only", async () => {
   const route = waRoute({
     [VISITS_AGGREGATE_PATH]: (call) =>
       json({
         data:
           call.query.by === "month"
-            ? [{ timestamp: "2026-10-01T00:00:00.000Z", pageviews: 5 }, { pageviews: 9, visitors: 9 }]
-            : [{ timestamp: "2026-11-17T00:00:00.000Z", pageviews: "n/a", visitors: 2 }, { pageviews: 1 }],
+            ? [{ timestamp: "2026-10-01T00:00:00.000Z", pageviews: 5 }]
+            : [{ timestamp: "2026-11-17T00:00:00.000Z", pageviews: "n/a", visitors: 2 }],
       }),
   });
   const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
@@ -210,6 +210,76 @@ test("a row without a number is unknown and rows without a timestamp are skipped
   const daily = find(snapshot, "page_views_daily").points.find((point) => point.from === "2026-11-17");
   assert.deepEqual(daily, { from: "2026-11-17", to: "2026-11-17", value: null, completeness: "unknown" });
   assert.equal(find(snapshot, "visitors_daily").points.find((point) => point.from === "2026-11-17").value, 2);
+  assert.equal(find(snapshot, "page_views_daily").points.find((point) => point.from === "2026-11-16").value, 0);
+});
+
+test("a row without a recognizable date makes its period unknown instead of zero, with a count note", async () => {
+  const route = waRoute({
+    [VISITS_AGGREGATE_PATH]: (call) =>
+      json({
+        data:
+          call.query.by === "month"
+            ? [{ timestamp: "2026-10-01T00:00:00.000Z", pageviews: 5, visitors: 4 }, { date: "2026-11", pageviews: 9, visitors: 9 }]
+            : [{ timestamp: "2026-11-17T00:00:00.000Z", pageviews: 3, visitors: 2 }, { timestamp: "17/11/2026", pageviews: 1, visitors: 1 }, { pageviews: 1 }],
+      }),
+  });
+  const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+  assertSnapshotShape(snapshot);
+  assert.ok(find(snapshot, "page_views").points.every((point) => point.value === null && point.completeness === "unknown"));
+  assert.ok(find(snapshot, "visitors_daily").points.every((point) => point.value === null && point.completeness === "unknown"));
+  assert.ok(snapshot.notes.includes("web-app/alpha: 1 monthly web analytics rows without a readable date, every month is unknown"));
+  assert.ok(snapshot.notes.includes("web-app/alpha: 2 daily web analytics rows without a readable date, the affected days are unknown"));
+});
+
+test("only the chunk that returned an unreadable row has unknown days", async () => {
+  const route = waRoute({
+    [VISITS_AGGREGATE_PATH]: (call) => {
+      if (call.query.by === "month") return json({ data: [] });
+      if (call.query.since === "2025-11-20") return json({ data: [{ timestamp: "2025-11-21T00:00:00Z", pageviews: 1, visitors: 1 }, { nothing: true }] });
+      return json({ data: [{ timestamp: "2026-05-01T00:00:00Z", pageviews: 8, visitors: 5 }] });
+    },
+  });
+  const snapshot = await collectSourceSnapshot(context(route), { from: "2025-11-20", to: "2026-11-18" }, NOW);
+  const daily = find(snapshot, "page_views_daily").points;
+  assert.equal(daily.find((point) => point.from === "2025-12-01").value, null);
+  assert.equal(daily.find((point) => point.from === "2026-05-01").value, 8);
+  assert.equal(daily.find((point) => point.from === "2026-05-02").value, 0);
+});
+
+test("when no visit row is readable the feature is unavailable with an unrecognized response shape", async () => {
+  const route = waRoute({ [VISITS_AGGREGATE_PATH]: () => json({ data: [{ nothing: 1 }, { stamp: "x" }] }) });
+  const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+  assert.ok(snapshot.notes.includes("web-app/alpha: web analytics unavailable: unrecognized response shape (web analytics)"));
+  assert.ok(find(snapshot, "page_views").points.every((point) => point.value === null));
+});
+
+test("event rows that hide names make absent events unknown: skipped names, the Others bucket and unreadable rows", async () => {
+  const cases = [
+    [[{ eventName: "signup", count: 5 }, { eventName: "bob@example.com", count: 2 }], /1 event names skipped \(not valid names\)/],
+    [[{ eventName: "signup", count: 5 }, { eventName: "Others", count: 9 }], null],
+    [[{ eventName: "signup", count: 5 }, { eventName: "x", count: "n/a" }], /1 event rows were unreadable/],
+  ];
+  for (const [rows, note] of cases) {
+    const route = waRoute({
+      [EVENTS_AGGREGATE_PATH]: (call) => json({ data: call.query.since.startsWith("2026-10") ? rows : [{ eventName: "late", count: 1 }] }),
+    });
+    const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+    const signup = snapshot.series.find((item) => item.metric === "custom_events" && item.dimensions.eventName === "signup");
+    const late = snapshot.series.find((item) => item.metric === "custom_events" && item.dimensions.eventName === "late");
+    assert.equal(signup.points[0].value, 5);
+    assert.deepEqual(signup.points[1], { from: "2026-11-01", to: "2026-11-18", value: 0, completeness: "partial" });
+    assert.deepEqual(late.points[0], { from: "2026-10-01", to: "2026-10-31", value: null, completeness: "unknown" });
+    if (note !== null) assert.ok(snapshot.notes.some((item) => note.test(item)), snapshot.notes.join("|"));
+    assert.ok(!JSON.stringify(snapshot).includes("bob@example.com"));
+  }
+});
+
+test("when no event row is readable custom events are unavailable and the visit series stay", async () => {
+  const route = waRoute({ [EVENTS_AGGREGATE_PATH]: () => json({ data: [{ foo: 1 }, { bar: 2 }] }) });
+  const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+  assert.ok(snapshot.notes.includes("web-app/alpha: custom events unavailable: unrecognized response shape (web analytics events)"));
+  assert.equal(find(snapshot, "page_views").points[0].value, 100);
+  assert.equal(snapshotEvents(snapshot), 0);
 });
 
 test("probeWebAnalytics reports availability and the class of a failure", async () => {

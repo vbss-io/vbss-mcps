@@ -1,10 +1,64 @@
-import { pathSegment } from "./util.js";
+import { enumOrOther, hostnameOrNull, pathSegment, projectName, safeCode, safeId } from "./util.js";
 
 export const PAGE_SIZE = 100;
 export const MAX_PAGES = 50;
 const FALLBACK_STATUSES = new Set([400, 404, 410]);
 const apiVersions = new WeakMap();
-const ERROR_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
+export const DEPLOYMENT_STATES = new Set(["BLOCKED", "BUILDING", "CANCELED", "DELETED", "ERROR", "INITIALIZING", "QUEUED", "READY"]);
+export const DEPLOYMENT_TARGETS = new Set(["production", "staging", "preview"]);
+export const FRAMEWORKS = new Set([
+  "angular",
+  "astro",
+  "blitzjs",
+  "brunch",
+  "create-react-app",
+  "docusaurus",
+  "docusaurus-2",
+  "dojo",
+  "eleventy",
+  "ember",
+  "express",
+  "fastapi",
+  "fasthtml",
+  "flask",
+  "gatsby",
+  "gridsome",
+  "hexo",
+  "hono",
+  "hugo",
+  "hydrogen",
+  "ionic-angular",
+  "ionic-react",
+  "jekyll",
+  "middleman",
+  "nextjs",
+  "nitro",
+  "nuxtjs",
+  "parcel",
+  "polymer",
+  "preact",
+  "react-router",
+  "redwoodjs",
+  "remix",
+  "saber",
+  "sanity",
+  "sapper",
+  "scully",
+  "solidstart",
+  "solidstart-1",
+  "stencil",
+  "storybook",
+  "svelte",
+  "sveltekit",
+  "sveltekit-1",
+  "tanstack-start",
+  "umijs",
+  "vite",
+  "vitepress",
+  "vue",
+  "vuepress",
+  "zola",
+]);
 
 export function deploymentsApiVersion(client) {
   return apiVersions.get(client) ?? null;
@@ -32,9 +86,9 @@ function isoOf(ms) {
 export async function fetchProject(client, key) {
   const project = await client.get(`/v9/projects/${pathSegment(key)}`);
   return {
-    id: project?.id ?? null,
-    name: project?.name ?? null,
-    framework: project?.framework ?? null,
+    id: safeId(project?.id),
+    name: projectName(project?.name),
+    framework: enumOrOther(project?.framework, FRAMEWORKS),
     createdAt: isoOf(project?.createdAt),
     updatedAt: isoOf(project?.updatedAt),
   };
@@ -43,16 +97,15 @@ export async function fetchProject(client, key) {
 function normalizeDeployment(item) {
   const created = Number.isFinite(item.createdAt) ? item.createdAt : item.created;
   return {
-    id: item.uid ?? item.id ?? null,
-    name: item.name ?? null,
-    url: item.url ?? null,
-    state: item.state ?? item.readyState ?? null,
-    target: item.target ?? null,
+    id: safeId(item.uid ?? item.id),
+    url: hostnameOrNull(item.url),
+    state: enumOrOther(item.state ?? item.readyState, DEPLOYMENT_STATES),
+    target: enumOrOther(item.target, DEPLOYMENT_TARGETS),
     createdMs: Number.isFinite(created) ? created : null,
     createdAt: isoOf(created),
     buildingMs: Number.isFinite(item.buildingAt) ? item.buildingAt : null,
     readyMs: Number.isFinite(item.ready) ? item.ready : null,
-    errorCode: typeof item.errorCode === "string" && ERROR_CODE_PATTERN.test(item.errorCode) ? item.errorCode : null,
+    errorCode: safeCode(item.errorCode),
     oom: typeof item.oomReport === "string" && item.oomReport !== "",
   };
 }

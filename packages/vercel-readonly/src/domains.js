@@ -1,12 +1,17 @@
 import { VercelApiError } from "./client.js";
-import { errorClass, pathSegment, sanitizeLabel } from "./util.js";
+import { domainName, enumOrOther, errorClass, hostnameOrNull, pathSegment, validHostname } from "./util.js";
 
 export const MAX_DOMAINS = 25;
 export const EXPIRING_DAYS = 14;
 const DAY_MS = 86400000;
+const CONFIGURED_BY = new Set(["A", "CNAME", "dns-01", "http"]);
 
 function daysUntil(ms, nowMs) {
   return typeof ms === "number" && Number.isFinite(ms) ? Math.floor((ms - nowMs) / DAY_MS) : null;
+}
+
+function shapeError() {
+  return new VercelApiError("unrecognized response shape (domains)", { status: 200 });
 }
 
 export async function probeDomains(client, projectId) {
@@ -43,62 +48,82 @@ function certExpiry(certs, domain, apex, nowMs) {
 }
 
 async function registrarExpiry(client, apex, cache, nowMs) {
-  if (apex === null) return null;
+  if (apex === null) return { days: null, unknown: false };
   if (cache.has(apex)) return cache.get(apex);
-  let days = null;
+  let result;
   try {
     const response = await client.get(`/v5/domains/${pathSegment(apex)}`);
-    days = daysUntil(response?.domain?.expiresAt, nowMs);
-  } catch {
-    days = null;
+    const expiresAt = response?.domain?.expiresAt;
+    if (expiresAt === null || expiresAt === undefined) result = { days: null, unknown: false };
+    else {
+      const days = daysUntil(expiresAt, nowMs);
+      result = { days, unknown: days === null };
+    }
+  } catch (error) {
+    result = { days: null, unknown: error?.status !== 404 };
   }
-  cache.set(apex, days);
-  return days;
+  cache.set(apex, result);
+  return result;
 }
 
 export async function inspectProjectDomains({ client, projectId, certs, cache, now }) {
   const nowMs = now.getTime();
   const response = await client.get(`/v9/projects/${pathSegment(projectId)}/domains`, { limit: 100 });
-  if (!Array.isArray(response?.domains)) {
-    throw new VercelApiError("unrecognized response shape (domains)", { status: 200 });
-  }
-  const listed = response.domains.filter((item) => typeof item?.name === "string");
-  const truncated = response?.pagination?.next !== undefined && response?.pagination?.next !== null;
+  if (!Array.isArray(response?.domains)) throw shapeError();
+  const listed = response.domains.filter((item) => item !== null && typeof item === "object");
+  const paged = response?.pagination?.next !== undefined && response?.pagination?.next !== null;
   const domains = [];
   for (const item of listed.slice(0, MAX_DOMAINS)) {
-    const apex = typeof item.apexName === "string" ? item.apexName : null;
+    const valid = validHostname(item.name);
+    const apex = hostnameOrNull(item.apexName) ?? (valid ? item.name : null);
     let misconfigured = null;
     let configuredBy = null;
-    try {
-      const config = await client.get(`/v6/domains/${pathSegment(item.name)}/config`, { projectIdOrName: projectId });
-      misconfigured = typeof config?.misconfigured === "boolean" ? config.misconfigured : null;
-      configuredBy = typeof config?.configuredBy === "string" ? config.configuredBy : null;
-    } catch {
-      misconfigured = null;
+    if (valid) {
+      try {
+        const config = await client.get(`/v6/domains/${pathSegment(item.name)}/config`, { projectIdOrName: projectId });
+        misconfigured = typeof config?.misconfigured === "boolean" ? config.misconfigured : null;
+        configuredBy = enumOrOther(config?.configuredBy, CONFIGURED_BY);
+      } catch {
+        misconfigured = null;
+      }
     }
+    const registrar = valid ? await registrarExpiry(client, apex, cache, nowMs) : { days: null, unknown: false };
     domains.push({
-      name: item.name,
-      label: sanitizeLabel(item.name.replace(/^\*\./, "wildcard.")),
+      name: domainName(item.name),
+      label: valid ? item.name.replace(/^\*\./, "wildcard.") : null,
       verified: typeof item.verified === "boolean" ? item.verified : null,
       misconfigured,
       configuredBy,
-      certDaysToExpiry: certExpiry(certs, item.name, apex, nowMs),
-      registrarDaysToExpiry: await registrarExpiry(client, apex ?? item.name, cache, nowMs),
+      certDaysToExpiry: valid ? certExpiry(certs, item.name, apex, nowMs) : null,
+      registrarDaysToExpiry: registrar.days,
+      registrarUnknown: registrar.unknown,
     });
   }
-  return { domains, total: listed.length, truncated: truncated || listed.length > MAX_DOMAINS };
+  return { domains, total: listed.length, truncated: paged || listed.length > MAX_DOMAINS };
 }
 
-export async function collectDomainSeries({ client, resolved, today, now, notes }) {
-  if (resolved.length === 0) return [];
+function gaugePoint(today, value) {
+  const base = { from: today, to: today };
+  return value === null ? { ...base, value: null, completeness: "unknown" } : { ...base, value, completeness: "partial" };
+}
+
+export function unknownDomainSeries(entry, today) {
+  return [
+    {
+      metric: "misconfigured_domains",
+      unit: "domains",
+      dimensions: { project: entry.project, vercelProject: entry.key },
+      points: [gaugePoint(today, null)],
+    },
+  ];
+}
+
+export async function collectDomainSeries({ client, resolved, unresolved = [], today, now, notes }) {
+  const series = unresolved.flatMap((entry) => unknownDomainSeries(entry, today));
+  if (resolved.length === 0) return series;
   const certResult = await probeCertificates(client);
   if (!certResult.available) notes.push(`certificates unavailable: ${certResult.reason}`);
   const cache = new Map();
-  const series = [];
-  const point = (value) => {
-    const base = { from: today, to: today };
-    return value === null ? { ...base, value: null, completeness: "unknown" } : { ...base, value, completeness: "partial" };
-  };
   for (const item of resolved) {
     const label = `${item.entry.key}/${item.entry.project}`;
     const dimensions = { project: item.entry.project, vercelProject: item.entry.key };
@@ -107,21 +132,23 @@ export async function collectDomainSeries({ client, resolved, today, now, notes 
       result = await inspectProjectDomains({ client, projectId: item.id ?? item.entry.key, certs: certResult.certs, cache, now });
     } catch (error) {
       notes.push(`${label}: domains unavailable: ${errorClass(error, "domains")}`);
-      series.push({ metric: "misconfigured_domains", unit: "domains", dimensions, points: [point(null)] });
+      series.push(...unknownDomainSeries(item.entry, today));
       continue;
     }
     if (result.truncated) notes.push(`${label}: domain list truncated at ${MAX_DOMAINS} domains`);
+    const invalid = result.domains.filter((domain) => domain.label === null).length;
+    if (invalid > 0) notes.push(`${label}: ${invalid} domains with invalid names have no per-domain series`);
     const unchecked = result.domains.some((domain) => domain.misconfigured === null);
     const misconfigured = unchecked ? null : result.domains.filter((domain) => domain.misconfigured).length;
-    series.push({ metric: "misconfigured_domains", unit: "domains", dimensions, points: [point(misconfigured)] });
+    series.push({ metric: "misconfigured_domains", unit: "domains", dimensions, points: [gaugePoint(today, misconfigured)] });
     for (const domain of result.domains) {
       if (domain.label === null) continue;
       const withDomain = { ...dimensions, domain: domain.label };
-      if (domain.registrarDaysToExpiry !== null) {
-        series.push({ metric: "domain_days_to_expiry", unit: "days", dimensions: withDomain, points: [point(domain.registrarDaysToExpiry)] });
+      if (domain.registrarUnknown || domain.registrarDaysToExpiry !== null) {
+        series.push({ metric: "domain_days_to_expiry", unit: "days", dimensions: withDomain, points: [gaugePoint(today, domain.registrarDaysToExpiry)] });
       }
-      if (domain.certDaysToExpiry !== null) {
-        series.push({ metric: "cert_days_to_expiry", unit: "days", dimensions: withDomain, points: [point(domain.certDaysToExpiry)] });
+      if (!certResult.available || domain.certDaysToExpiry !== null) {
+        series.push({ metric: "cert_days_to_expiry", unit: "days", dimensions: withDomain, points: [gaugePoint(today, certResult.available ? domain.certDaysToExpiry : null)] });
       }
     }
   }
@@ -138,3 +165,4 @@ export function domainProblems(domains) {
   }
   return problems;
 }
+

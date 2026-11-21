@@ -186,10 +186,63 @@ export function round(value, digits = 3) {
   return Math.round(value * factor) / factor;
 }
 
-export function sanitizeLabel(value, max = 64) {
-  if (typeof value !== "string") return null;
-  const text = value.trim().replace(/[^A-Za-z0-9_.-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, max);
-  return text === "" ? null : text;
+const HOSTNAME_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const PROJECT_NAME = /^[a-z0-9][a-z0-9._-]{0,99}$/;
+const SAFE_NAME = /^[A-Za-z][A-Za-z0-9_ .-]{0,60}$/;
+const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const SAFE_CODE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+
+export const INVALID_DOMAIN = "(invalid domain)";
+export const INVALID_PROJECT = "(invalid project)";
+
+export function validHostname(value) {
+  if (typeof value !== "string" || value.length > 253) return false;
+  const host = value.startsWith("*.") ? value.slice(2) : value;
+  const labels = host.split(".");
+  return labels.every((label) => HOSTNAME_LABEL.test(label));
+}
+
+export function hostnameOrNull(value) {
+  return validHostname(value) ? value : null;
+}
+
+export function domainName(value) {
+  return validHostname(value) ? value : INVALID_DOMAIN;
+}
+
+export function projectName(value) {
+  if (value === null || value === undefined) return null;
+  return typeof value === "string" && PROJECT_NAME.test(value) ? value : INVALID_PROJECT;
+}
+
+export function enumOrOther(value, allowed) {
+  if (value === null || value === undefined) return null;
+  return typeof value === "string" && allowed.has(value) ? value : "other";
+}
+
+function tokenLike(text) {
+  return (text.match(/[A-Za-z0-9]{16,}/g) ?? []).some((run) => /[A-Za-z]/.test(run) && /\d/.test(run));
+}
+
+function hostileRun(text) {
+  return /\d{5,}/.test(text) || tokenLike(text);
+}
+
+export function safeName(value) {
+  return typeof value === "string" && SAFE_NAME.test(value) && !hostileRun(value) ? value : null;
+}
+
+export function safeCode(value) {
+  return typeof value === "string" && SAFE_CODE.test(value) && !hostileRun(value) ? value : null;
+}
+
+export function safeId(value) {
+  return typeof value === "string" && SAFE_ID.test(value) ? value : null;
+}
+
+export function dayOfTimestamp(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}(?:$|T)/.test(value) || Number.isNaN(Date.parse(value))) return null;
+  return value.slice(0, 10);
 }
 
 const STATUS_CLASSES = new Map([
@@ -210,7 +263,7 @@ export function errorClass(error, resource) {
   if (error?.name !== "VercelApiError") return `${resource} error`;
   const status = error.status ?? null;
   if (status === null) return `network error (${resource})`;
-  if (status === 200) return `unrecognized response (${resource})`;
+  if (status === 200) return `unrecognized response shape (${resource})`;
   return `${statusClass(status)} (${resource})`;
 }
 
