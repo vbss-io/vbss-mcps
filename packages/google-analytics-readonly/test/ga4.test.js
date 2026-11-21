@@ -28,6 +28,11 @@ test("the allowlists are exactly the contract lists", () => {
     "totalRevenue",
     "purchaseRevenue",
     "transactions",
+    "engagementRate",
+    "averageSessionDuration",
+    "eventCount",
+    "sessionKeyEventRate",
+    "userKeyEventRate",
   ]);
   assert.deepEqual(ALLOWED_DIMENSIONS, [
     "date",
@@ -38,6 +43,11 @@ test("the allowlists are exactly the contract lists", () => {
     "country",
     "pagePath",
     "landingPage",
+    "eventName",
+    "sessionMedium",
+    "sessionSourceMedium",
+    "firstUserDefaultChannelGroup",
+    "newVsReturning",
   ]);
 });
 
@@ -96,6 +106,7 @@ test("runReport builds the Data API request and maps rows to named values", asyn
     limit: DEFAULT_ROW_LIMIT,
     offset: 0,
     keepEmptyRows: false,
+    returnPropertyQuota: true,
   });
   assert.deepEqual(result.property, { id: "111111111", project: "acme-site" });
   assert.equal(result.totalRows, 2);

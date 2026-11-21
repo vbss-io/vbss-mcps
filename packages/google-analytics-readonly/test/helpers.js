@@ -86,6 +86,10 @@ export function createEnv({
     credentialsPath: "/fake/service-account.json",
     properties,
     snapshotChannels,
+    snapshotGranularity: "month",
+    snapshotDimensions: [],
+    keyEventsTop: 0,
+    funnelEvents: {},
     timezone,
     ...extraConfig,
   };

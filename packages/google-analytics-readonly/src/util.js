@@ -7,6 +7,31 @@ export function messageOf(error) {
   return error?.message ? String(error.message) : String(error);
 }
 
+export class InputError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "InputError";
+  }
+}
+
+export function classifyError(error, resource) {
+  const status = error?.status ?? null;
+  if (status === null) return "network error";
+  if (status === 400) return `bad request (${resource})`;
+  if (status === 401) return `unauthorized (${resource})`;
+  if (status === 403) return `permission denied (${resource})`;
+  if (status === 404) return `not found (${resource})`;
+  if (status === 429) return error?.code === "RESOURCE_EXHAUSTED" ? "quota exceeded" : "rate limited";
+  return `google error ${status}`;
+}
+
+export function describeTokenFailure(error) {
+  const status = error?.status ?? null;
+  if (status === null) return "network error";
+  const code = typeof error?.code === "string" && /^[a-z_]{1,40}$/.test(error.code) ? `, ${error.code}` : "";
+  return `${status}${code}`;
+}
+
 export function redactSecrets(text, known = []) {
   let output = String(text);
   for (const secret of known) {
