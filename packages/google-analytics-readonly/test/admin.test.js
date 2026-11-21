@@ -78,8 +78,9 @@ test("listAdminResource turns failures into error classes without the API text",
     [403, "permission denied (keyEvents)"],
     [401, "unauthorized (keyEvents)"],
     [404, "not found (keyEvents)"],
+    [400, "bad request (keyEvents)"],
     [429, "rate limited"],
-    [500, "analyticsadmin error 500"],
+    [500, "google error 500"],
   ];
   for (const [status, expected] of cases) {
     const env = createEnv({ api: async () => jsonResponse(status, { error: { message: "leaky text jane@example.com project 42" } }) });

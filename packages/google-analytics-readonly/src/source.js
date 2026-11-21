@@ -1,9 +1,9 @@
 import { listAdminResource, probeAdminApi } from "./admin.js";
-import { BREAKDOWNS, BREAKDOWN_KEYS, EVENT_NAME_PATTERN, NOT_SET_LABEL, OTHER_LABEL } from "./breakdowns.js";
+import { BREAKDOWNS, BREAKDOWN_KEYS, EVENT_NAME_PATTERN, OTHER_LABEL, sanitizeLabel } from "./breakdowns.js";
 import { DEFAULT_KEY_EVENTS_TOP } from "./config.js";
 import { addDays, dayWindows, formatDay, isPartialWindow, monthWindows, parseRange, todayIn } from "./dates.js";
 import { fetchRealtimeActiveUsers, fetchReportRows, REALTIME_WINDOW_MINUTES } from "./ga4.js";
-import { classifyError, compareStrings, messageOf, sha256 } from "./util.js";
+import { classifyError, compareStrings, describeTokenFailure, sha256 } from "./util.js";
 
 export const CONTRACT_VERSION = 1;
 export const LAG_DAYS = 2;
@@ -55,11 +55,6 @@ function funnelFor(settings, project) {
   return settings.funnels[project] ?? settings.funnels["*"] ?? null;
 }
 
-function describeError(error) {
-  const status = error?.status ?? null;
-  return { status, code: error?.code ?? null, message: messageOf(error) };
-}
-
 async function checkProperty(ctx, property, today, settings) {
   const from = formatDay(addDays(today, -HEALTH_WINDOW_DAYS));
   const to = formatDay(today);
@@ -89,15 +84,16 @@ async function checkProperty(ctx, property, today, settings) {
     await checkAdmin(ctx, property, facts);
     return { ok: true, facts, problems, latest, error: null };
   } catch (error) {
-    const info = describeError(error);
+    const status = error?.status ?? null;
+    const errorClass = classifyError(error, "runReport");
     facts[`${prefix}.reportOk`] = false;
-    facts[`${prefix}.errorStatus`] = info.status;
-    facts[`${prefix}.error`] = info.message;
+    facts[`${prefix}.errorStatus`] = status;
+    facts[`${prefix}.error`] = errorClass;
     const hint =
-      info.status === 403
+      status === 403
         ? `, grant the service account ${ctx.auth.email} the Viewer role on the property`
         : "";
-    problems.push(`${prefix} (${property.id}): report failed (${info.status ?? "no status"})${hint}: ${info.message}`);
+    problems.push(`${prefix} (${property.id}): report failed (${errorClass})${hint}`);
     await checkAdmin(ctx, property, facts);
     return { ok: false, facts, problems, latest: null, error };
   }
@@ -143,7 +139,7 @@ export async function collectSourceHealth(ctx) {
   } catch (error) {
     tokenOk = false;
     credentialState = error?.code === "invalid_grant" ? "expired" : "unknown";
-    problems.push(`token exchange failed: ${messageOf(error)}`);
+    problems.push(`token exchange failed (${describeTokenFailure(error)})`);
   }
   details.tokenOk = tokenOk;
   let latestDataAt = null;
@@ -200,6 +196,10 @@ function degradedBy(report) {
   return report.flags.thresholded || report.flags.sampled || report.flags.otherRow;
 }
 
+function gapsUnknown(report) {
+  return report.flags.thresholded || report.flags.sampled;
+}
+
 function metricSeries(run, metricDefs, byPeriod, extra, { degraded = false, lagFor = () => LAG_DAYS } = {}) {
   return metricDefs.map((metric, index) => ({
     metric: metric.name,
@@ -239,7 +239,7 @@ function groupBreakdown(rows, spec, metricDefs, keyOf) {
     const period = keyOf(row.dimensions[0]);
     if (period === null) continue;
     const raw = row.dimensions[1];
-    const label = spec.normalize ? spec.normalize(raw) : raw || NOT_SET_LABEL;
+    const label = (spec.normalize ?? sanitizeLabel)(raw);
     const periods = byLabel.get(label) ?? new Map();
     const existing = periods.get(period);
     periods.set(period, existing ? mergeMetrics(existing, row.metrics, metricDefs) : row.metrics.slice());
@@ -287,11 +287,7 @@ async function collectBreakdown(run, key) {
       run.series.push(...metricSeries(run, metricDefs, periods, { [spec.label]: value }, { degraded, lagFor }));
     }
   } catch (error) {
-    if (key === "channel") {
-      run.notes.push(`${run.label}: channel breakdown failed (${error?.status ?? "no status"}): ${messageOf(error)}`);
-    } else {
-      run.notes.push(`${run.label}: ${spec.noteLabel} breakdown failed (${classifyError(error, "runReport")})`);
-    }
+    run.notes.push(`${run.label}: ${spec.noteLabel} breakdown failed (${classifyError(error, "runReport")})`);
   }
 }
 
@@ -302,7 +298,7 @@ function eventTotals(rows, keyOf, run) {
     const period = keyOf(row.dimensions[0]);
     const name = row.dimensions[1];
     if (period === null) continue;
-    if (!EVENT_NAME_PATTERN.test(name)) {
+    if (!EVENT_NAME_PATTERN.test(name) || sanitizeLabel(name) !== name) {
       skipped += 1;
       continue;
     }
@@ -339,6 +335,7 @@ async function collectKeyEvents(run) {
       .sort((a, b) => totalOf(b) - totalOf(a) || compareStrings(a, b))
       .slice(0, run.settings.keyEventsTop);
     const degraded = degradedBy(report);
+    const zeroFill = !gapsUnknown(report);
     for (const name of ranked) {
       const periods = byName.get(name);
       const createdOn = registered.get(name) ?? null;
@@ -347,7 +344,7 @@ async function collectKeyEvents(run) {
         (window) => {
           if (periods?.has(window.key)) return periods.get(window.key);
           const registeredBefore = createdOn !== null && createdOn <= window.from;
-          return registeredBefore && run.basePeriods.has(window.key) ? 0 : null;
+          return zeroFill && registeredBefore && run.basePeriods.has(window.key) ? 0 : null;
         },
         run.today,
         LAG_DAYS,
@@ -373,14 +370,16 @@ async function collectFunnel(run, steps) {
     run.notes.push(...report.notes.map((note) => `${run.label} funnel: ${note}`));
     const byName = eventTotals(report.rows, run.granularity.keyOf, run);
     const degraded = degradedBy(report);
+    const zeroFill = !gapsUnknown(report);
     steps.forEach((step, index) => {
       const periods = byName.get(step);
+      const firstSeen = periods ? [...periods.keys()].sort(compareStrings)[0] : null;
       const points = pointsFrom(
         run.windows,
         (window) => {
           if (!periods) return null;
           if (periods.has(window.key)) return periods.get(window.key);
-          return run.basePeriods.has(window.key) ? 0 : null;
+          return zeroFill && window.key >= firstSeen && run.basePeriods.has(window.key) ? 0 : null;
         },
         run.today,
         LAG_DAYS,
@@ -466,7 +465,7 @@ export async function collectSourceSnapshot(ctx, { from, to }) {
       run.basePeriods = new Set(byPeriod.keys());
       series.push(...metricSeries(run, SNAPSHOT_METRICS, byPeriod, {}, { degraded: degradedBy(base) }));
     } catch (error) {
-      notes.push(`${label}: report failed (${error?.status ?? "no status"}): ${messageOf(error)}`);
+      notes.push(`${label}: report failed (${classifyError(error, "runReport")})`);
       series.push(...metricSeries(run, SNAPSHOT_METRICS, new Map(), {}));
       continue;
     }

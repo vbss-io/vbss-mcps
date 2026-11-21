@@ -7,14 +7,22 @@ export function messageOf(error) {
   return error?.message ? String(error.message) : String(error);
 }
 
-export function classifyError(error, resource, service = "Google Analytics") {
+export function classifyError(error, resource) {
   const status = error?.status ?? null;
+  if (status === null) return "network error";
+  if (status === 400) return `bad request (${resource})`;
   if (status === 401) return `unauthorized (${resource})`;
   if (status === 403) return `permission denied (${resource})`;
   if (status === 404) return `not found (${resource})`;
-  if (status === 429) return "rate limited";
+  if (status === 429) return error?.code === "RESOURCE_EXHAUSTED" ? "quota exceeded" : "rate limited";
+  return `google error ${status}`;
+}
+
+export function describeTokenFailure(error) {
+  const status = error?.status ?? null;
   if (status === null) return "network error";
-  return `${service} error ${status}`;
+  const code = typeof error?.code === "string" && /^[a-z_]{1,40}$/.test(error.code) ? `, ${error.code}` : "";
+  return `HTTP ${status}${code}`;
 }
 
 export function redactSecrets(text, known = []) {

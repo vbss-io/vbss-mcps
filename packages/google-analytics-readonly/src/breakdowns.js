@@ -2,6 +2,8 @@ export const OTHER_LABEL = "(other)";
 export const NOT_SET_LABEL = "(not set)";
 export const TOP_N = 10;
 export const MAX_LANDING_SEGMENTS = 2;
+export const REDACTED_LABEL = "(redacted)";
+export const MAX_LABEL_LENGTH = 80;
 export const EVENT_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
 
 const ID_SEGMENT_PATTERNS = [
@@ -20,16 +22,35 @@ function decodeSegment(segment) {
   }
 }
 
-export function sanitizeLandingPage(value) {
+const LABEL_PII_PATTERNS = [
+  /@/,
+  /=/,
+  /\d{6,}/,
+  /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+  /[0-9a-f]{12,}/i,
+  /[A-Za-z0-9_-]{32,}/,
+];
+
+export function sanitizeLabel(value) {
+  const text = String(value ?? "")
+    .replace(/[?#]\S*/g, "")
+    .trim();
+  if (!text) return NOT_SET_LABEL;
+  const decoded = decodeSegment(text);
+  if (LABEL_PII_PATTERNS.some((pattern) => pattern.test(text) || pattern.test(decoded))) return REDACTED_LABEL;
+  return text.slice(0, MAX_LABEL_LENGTH);
+}
+
+export function sanitizeLandingPage(value, maxSegments = MAX_LANDING_SEGMENTS) {
   const text = String(value ?? "").trim();
   if (!text || text === NOT_SET_LABEL) return NOT_SET_LABEL;
   const path = text.split(/[?#]/)[0];
   const segments = path
     .split("/")
     .filter(Boolean)
-    .slice(0, MAX_LANDING_SEGMENTS)
+    .slice(0, maxSegments)
     .map((segment) => (ID_SEGMENT_PATTERNS.some((pattern) => pattern.test(decodeSegment(segment))) ? ":id" : segment));
-  return `/${segments.join("/")}`;
+  return `/${segments.join("/")}`.slice(0, MAX_LABEL_LENGTH);
 }
 
 export const BREAKDOWNS = {

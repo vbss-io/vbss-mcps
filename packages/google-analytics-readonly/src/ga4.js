@@ -1,3 +1,4 @@
+import { sanitizeLabel, sanitizeLandingPage } from "./breakdowns.js";
 import { formatDay, parseRange } from "./dates.js";
 
 export const ALLOWED_METRICS = [
@@ -36,6 +37,21 @@ export const ALLOWED_DIMENSIONS = [
 
 export const MAX_METRICS = 10;
 export const MAX_DIMENSIONS = 4;
+
+const FREE_TEXT_DIMENSIONS = {
+  sessionSource: sanitizeLabel,
+  sessionMedium: sanitizeLabel,
+  sessionSourceMedium: sanitizeLabel,
+  firstUserDefaultChannelGroup: sanitizeLabel,
+  eventName: sanitizeLabel,
+  landingPage: (value) => sanitizeLandingPage(value, Infinity),
+  pagePath: (value) => sanitizeLandingPage(value, Infinity),
+};
+
+function safeDimensionValue(name, value) {
+  const sanitize = FREE_TEXT_DIMENSIONS[name];
+  return sanitize ? sanitize(value) : value;
+}
 export const DEFAULT_ROW_LIMIT = 1000;
 export const MAX_ROW_LIMIT = 10000;
 export const PAGE_SIZE = 2500;
@@ -202,7 +218,7 @@ export async function runReport(ctx, args) {
     truncated: result.truncated,
     notes: result.notes,
     rows: result.rows.map((row) => ({
-      ...Object.fromEntries(dimensions.map((name, index) => [name, row.dimensions[index]])),
+      ...Object.fromEntries(dimensions.map((name, index) => [name, safeDimensionValue(name, row.dimensions[index])])),
       ...Object.fromEntries(metrics.map((name, index) => [name, row.metrics[index]])),
     })),
   };

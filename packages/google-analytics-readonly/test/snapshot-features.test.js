@@ -221,7 +221,7 @@ test("a failing non channel breakdown is reported as an error class without copy
     }),
   });
   const snapshot = await collectSourceSnapshot(env.ctx, RANGE);
-  assert.ok(snapshot.notes.includes("acme-site (111111111): devices breakdown failed (Google Analytics error 500)"));
+  assert.ok(snapshot.notes.includes("acme-site (111111111): devices breakdown failed (google error 500)"));
   assert.ok(snapshot.notes.includes("acme-site (111111111): countries breakdown failed (permission denied (runReport))"));
   assert.ok(!JSON.stringify(snapshot.notes).includes("jane@example.com"));
   assert.equal(snapshot.series.length, 8);
@@ -363,7 +363,7 @@ test("key events by name are skipped when disabled and degrade to a note when th
   });
   const snapshot = await collectSourceSnapshot(failing.ctx, RANGE);
   assert.equal(snapshot.series.length, 8);
-  assert.ok(snapshot.notes.includes("acme-site (111111111): key events by name failed (Google Analytics error 400)"));
+  assert.ok(snapshot.notes.includes("acme-site (111111111): key events by name failed (bad request (runReport))"));
   assert.ok(!JSON.stringify(snapshot.notes).includes("jane@example.com"));
 });
 
@@ -379,8 +379,8 @@ test("key events by name work per day and downgrade on thresholding", async () =
   });
   const snapshot = await collectSourceSnapshot(env.ctx, { from: "2026-11-10", to: "2026-11-11" });
   const series = find(snapshot, "keyEvents", { project: "acme-site", event: "sign_up" });
-  assert.deepEqual(values(series), [3, 0]);
-  assert.deepEqual(completeness(series), ["partial", "partial"]);
+  assert.deepEqual(values(series), [3, null]);
+  assert.deepEqual(completeness(series), ["partial", "unknown"]);
   assert.ok(snapshot.notes.some((note) => /key events: The report is subject to Google Analytics thresholding/.test(note)));
 });
 
@@ -407,8 +407,8 @@ test("the funnel proxy emits one activeUsers series per step and marks steps wit
   });
   const snapshot = await collectSourceSnapshot(env.ctx, RANGE);
   const step = (name, index) => find(snapshot, "activeUsers", { project: "acme-site", step: name, step_index: String(index) });
-  assert.deepEqual(values(step("view", 1)), [0, 100, 30]);
-  assert.deepEqual(values(step("sign_up", 2)), [0, 20, 0]);
+  assert.deepEqual(values(step("view", 1)), [null, 100, 30]);
+  assert.deepEqual(values(step("sign_up", 2)), [null, 20, 0]);
   assert.deepEqual(values(step("purchase", 3)), [null, null, null]);
   assert.equal(step("view", 1).unit, "users");
   assert.deepEqual(completeness(step("purchase", 3)), ["unknown", "unknown", "unknown"]);

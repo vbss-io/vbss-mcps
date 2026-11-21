@@ -193,7 +193,10 @@ test("dayWindows lists every day inclusive and classifyError maps statuses to cl
   assert.deepEqual(windows.map((window) => window.key), ["2026-02-27", "2026-02-28", "2026-03-01"]);
   assert.deepEqual(windows[0], { key: "2026-02-27", from: "2026-02-27", to: "2026-02-27", calendarStart: "2026-02-27", calendarEnd: "2026-02-27" });
   assert.equal(formatDay(new Date("2026-03-01T00:00:00Z")), "2026-03-01");
-  assert.equal(classifyError({ status: 418 }, "x"), "Google Analytics error 418");
+  assert.equal(classifyError({ status: 418 }, "x"), "google error 418");
   assert.equal(classifyError(undefined, "x"), "network error");
-  assert.equal(classifyError({ status: 500 }, "x", "svc"), "svc error 500");
+  assert.equal(classifyError({ status: 500 }, "x"), "google error 500");
+  assert.equal(classifyError({ status: 400 }, "x"), "bad request (x)");
+  assert.equal(classifyError({ status: 429, code: "RESOURCE_EXHAUSTED" }, "x"), "quota exceeded");
+  assert.equal(classifyError({ status: 429, code: null }, "x"), "rate limited");
 });

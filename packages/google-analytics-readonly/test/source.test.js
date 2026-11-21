@@ -166,7 +166,7 @@ test("a failing property gets null series and a redacted note while others still
   assert.equal(pick(snapshot, "activeUsers", "acme-site").points[0].value, 100);
   assert.ok(pick(snapshot, "activeUsers", "globex-app").points.every((point) => point.value === null && point.completeness === "unknown"));
   const note = snapshot.notes.find((entry) => entry.startsWith("globex-app"));
-  assert.match(note, /report failed \(403\)/);
+  assert.equal(note, "globex-app (222222222): report failed (permission denied (runReport))");
   assert.ok(!note.includes(TEST_TOKEN));
 });
 
@@ -207,7 +207,8 @@ test("an empty channel name is labelled and a channel failure keeps the base ser
   });
   const partial = await collectSourceSnapshot(failing.ctx, { from: "2026-10-01", to: "2026-10-31" });
   assert.equal(partial.series.length, 8);
-  assert.ok(partial.notes.some((note) => /channel breakdown failed \(400\)/.test(note)));
+  assert.ok(partial.notes.some((note) => /channels breakdown failed \(bad request \(runReport\)\)/.test(note)));
+  assert.ok(!JSON.stringify(partial.notes).includes("bad dimension"));
 });
 
 test("snapshot notes carry API sampling hints per property and invalid months are ignored", async () => {
@@ -291,7 +292,7 @@ test("source_health flags a 403 property with the grant hint and keeps checking 
   assert.equal(health.details["acme-site.errorStatus"], 403);
   assert.equal(health.details["globex-app.reportOk"], true);
   assert.equal(health.problems.length, 1);
-  assert.match(health.problems[0], /acme-site \(111111111\): report failed \(403\), grant the service account reader@acme-demo\.iam\.gserviceaccount\.com the Viewer role/);
+  assert.match(health.problems[0], /acme-site \(111111111\): report failed \(permission denied \(runReport\)\), grant the service account reader@acme-demo\.iam\.gserviceaccount\.com the Viewer role on the property$/);
 });
 
 test("source_health without a status code reports no status and no hint", async () => {
@@ -303,7 +304,7 @@ test("source_health without a status code reports no status and no hint", async 
   });
   const health = await collectSourceHealth(env.ctx);
   assert.equal(health.ok, false);
-  assert.match(health.problems[0], /report failed \(Google API request failed: kaput\)|report failed \(no status\)/);
+  assert.match(health.problems[0], /^acme-site \(111111111\): report failed \(network error\)$/);
   assert.equal(health.details["acme-site.errorStatus"], null);
 });
 
@@ -317,7 +318,7 @@ test("source_health marks the credential expired on invalid_grant and skips prop
   assert.equal(health.details.tokenOk, false);
   assert.equal(env.apiCalls.length, 0);
   assert.equal(health.problems.length, 1);
-  assert.match(health.problems[0], /^token exchange failed: Token exchange failed \(HTTP 400, invalid_grant\)/);
+  assert.match(health.problems[0], /^token exchange failed \(HTTP 400, invalid_grant\)$/);
   assert.ok(!JSON.stringify(health).includes("PRIVATE KEY"));
 });
 
