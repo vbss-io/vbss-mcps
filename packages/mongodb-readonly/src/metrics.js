@@ -55,7 +55,19 @@ const NEVER_MATCH_FRAGMENTS = [
   "birth",
   "password",
   "token",
+  "customer",
+  "client",
+  "cliente",
+  "pessoa",
+  "person",
+  "account",
+  "session",
+  "device",
+  "owner",
+  "usuario",
+  "member",
 ];
+const NEVER_MATCH_EXACT = ["id", "uid"];
 const DENIED_FRAGMENTS = [
   "email",
   "mail",
@@ -176,7 +188,7 @@ export function overriddenDimensions(metric) {
 export function matchFieldProblem(field) {
   for (const segment of field.split(".")) {
     const normalized = normalizeSegment(segment);
-    if (NEVER_MATCH_FRAGMENTS.some((fragment) => normalized.includes(fragment))) {
+    if (NEVER_MATCH_EXACT.includes(normalized) || NEVER_MATCH_FRAGMENTS.some((fragment) => normalized.includes(fragment))) {
       return `"${segment}" looks like personal data and can never be allowed in allowMatch`;
     }
     if (personalDataRule(segment, normalized)) {
@@ -187,7 +199,7 @@ export function matchFieldProblem(field) {
 }
 
 export function overriddenMatch(metric) {
-  return metric.allowMatch.filter((field) => fieldProblem(field) !== null);
+  return [...metric.allowMatch];
 }
 
 function isPlainObject(value) {
@@ -354,10 +366,13 @@ function sharedView(metric) {
 
 function tenantOverlap(a, b) {
   const [field] = a.allowMatch;
-  const left = new Set(matchValues(a.match[field]).values);
-  const right = new Set(matchValues(b.match[field]).values);
-  const common = [...right].filter((value) => left.has(value)).length;
-  const identical = common === left.size && common === right.size;
+  const left = matchValues(a.match[field]).values;
+  const right = matchValues(b.match[field]).values;
+  const folded = (values) => new Set(values.map((value) => (typeof value === "string" ? value.toLowerCase() : value)));
+  const leftFolded = folded(left);
+  const common = [...folded(right)].filter((value) => leftFolded.has(value)).length;
+  const exactRight = new Set(right);
+  const identical = new Set(left).size === exactRight.size && left.every((value) => exactRight.has(value));
   return common > 0 && !identical;
 }
 
@@ -522,7 +537,7 @@ export function buildMetricPipeline(metric, range, timezone, maxRows) {
 
 export function buildLatestPipeline(metric, range, timezone) {
   return [
-    { $match: buildRangeCondition(metric.dateField, range, timezone) },
+    { $match: windowMatch(metric, range, timezone) },
     { $sort: { [metric.dateField]: -1 } },
     { $limit: 1 },
     { $project: { _id: 0, value: `$${metric.dateField}` } },

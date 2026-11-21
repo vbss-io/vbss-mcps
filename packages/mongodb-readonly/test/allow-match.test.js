@@ -4,6 +4,7 @@ import {
   parseMetricsDefinition,
   buildMetricPipeline,
   buildDistinctPipeline,
+  buildLatestPipeline,
   buildNonDatePipeline,
   guardMetric,
   matchFieldProblem,
@@ -58,7 +59,11 @@ test("allowMatch lets a tenant field filter the match through the denylist", () 
   ];
   for (const match of accepted) assert.equal(parse([tenant({ match })]).length, 1, JSON.stringify(match));
   assert.equal(parse([tenant({ allowMatch: ["tenantId"], match: { tenantId: "t1" } })]).length, 1);
-  assert.equal(parse([tenant({ allowMatch: ["owner.orgId"], match: { "owner.orgId": "o1" } })]).length, 1);
+  assert.equal(parse([tenant({ allowMatch: ["meta.orgId"], match: { "meta.orgId": "o1" } })]).length, 1);
+  for (const field of ["workspaceId", "projectId", "siteId", "storeId", "restaurantId", "orgId", "tenantId", "appId"]) {
+    assert.equal(parse([tenant({ allowMatch: [field], match: { [field]: "x1" } })]).length, 1, field);
+    assert.equal(matchFieldProblem(field), null, field);
+  }
   assert.equal(parse([tenant({ allowMatch: ["tenant"], match: { tenant: "t1" } })]).length, 1);
 });
 
@@ -177,6 +182,23 @@ test("allowMatch refuses personal data fields even when listed", () => {
     "tokenId",
     "accessToken",
     "Customer.UserId",
+    "_id",
+    "id",
+    "uid",
+    "meta.id",
+    "customerId",
+    "clientId",
+    "clienteId",
+    "pessoaId",
+    "personId",
+    "accountId",
+    "sessionId",
+    "deviceId",
+    "ownerId",
+    "owner.orgId",
+    "usuarioId",
+    "memberId",
+    "teamMemberIds",
   ];
   for (const field of never) {
     assert.throws(
@@ -198,7 +220,7 @@ test("allowMatch lifts only the identifier rule, not the other denylist rules", 
   }
   assert.equal(matchFieldProblem("appId"), null);
   assert.equal(matchFieldProblem("tenantIds"), null);
-  assert.equal(matchFieldProblem("uid"), null);
+  assert.match(matchFieldProblem("uid"), /can never be allowed in allowMatch/);
   assert.equal(matchFieldProblem("tenant"), null);
   assert.match(matchFieldProblem("secretId"), /not a plain identifier field/);
   assert.match(matchFieldProblem("userId"), /can never be allowed in allowMatch/);
@@ -213,9 +235,9 @@ test("allowMatch allows at most one field and validates its shape", () => {
   assert.throws(() => parse([tenant({ allowMatch: "appId" })]), /metrics\.0\.allowMatch/);
 });
 
-test("overriddenMatch lists only the allowMatch fields that the denylist would have refused", () => {
+test("overriddenMatch lists every allowMatch field, also when the denylist would accept it", () => {
   assert.deepEqual(overriddenMatch(parse([tenant()])[0]), ["appId"]);
-  assert.deepEqual(overriddenMatch(parse([tenant({ allowMatch: ["tenant"], match: { tenant: "t1" } })])[0]), []);
+  assert.deepEqual(overriddenMatch(parse([tenant({ allowMatch: ["tenant"], match: { tenant: "t1" } })])[0]), ["tenant"]);
   assert.deepEqual(overriddenMatch(parse([base()])[0]), []);
 });
 
@@ -336,7 +358,7 @@ test("source_health lists the match fields overridden by allowMatch", async () =
   const lifted = parse([tenant({ allowMatch: ["tenant"], match: { tenant: "t1" } })]);
   const none = makeManager([org("demo", "shop", { metrics: lifted })], { aggregateResult: result([]) });
   const noneHealth = await collectSourceHealth(none.manager, NOW);
-  assert.equal("demo.orders.overriddenMatch" in noneHealth.details, false);
+  assert.equal(noneHealth.details["demo.orders.overriddenMatch"], "tenant");
 
   const plain = makeManager([org("demo", "shop", { metrics: parse([base()]) })], { aggregateResult: result([]) });
   const plainHealth = await collectSourceHealth(plain.manager, NOW);
@@ -348,12 +370,48 @@ test("source_health lists the match fields overridden by allowMatch", async () =
   assert.equal(downHealth.details["demo.orders@alpha.ok"], false);
 });
 
+test("buildLatestPipeline carries the metric match, including the tenant filter", () => {
+  const [metric] = parse([tenant({ match: { appId: { $in: ["a", "b"] }, status: "paid" } })]);
+  const pipeline = buildLatestPipeline(metric, { fromDay: "2026-08-20", toDay: "2026-11-19" }, "UTC");
+  assert.deepEqual(pipeline[0].$match.$and[1], { appId: { $in: ["a", "b"] }, status: "paid" });
+  assert.equal(pipeline[0].$match.$and[0].createdAt.$type, "date");
+  assert.deepEqual(pipeline.slice(1), [
+    { $sort: { createdAt: -1 } },
+    { $limit: 1 },
+    { $project: { _id: 0, value: "$createdAt" } },
+  ]);
+  guardMetric({ allowlist: parseAllowlist("shop", ENV) }, metric, pipeline);
+});
+
+test("allowMatch tenant values are compared case-insensitively across metrics on one collection", () => {
+  const overlaps = [
+    [{ appId: { $in: ["a", "B"] } }, { appId: "b" }],
+    [{ appId: "b" }, { appId: { $in: ["a", "B"] } }],
+    [{ appId: "App-1" }, { appId: "app-1" }],
+    [{ appId: { $in: ["a", "A"] } }, { appId: "a" }],
+    [{ appId: { $in: ["x", "Y"] } }, { appId: { $in: ["y", "z"] } }],
+  ];
+  for (const [left, right] of overlaps) {
+    assert.throws(
+      () => parse([tenant({ name: "left", match: left }), tenant({ name: "right", match: right })]),
+      /share some allowMatch values of "appId"/,
+      JSON.stringify([left, right])
+    );
+  }
+  const disjoint = [tenant({ name: "left", match: { appId: { $in: ["a", "B"] } } }), tenant({ name: "right", match: { appId: { $in: ["c", "D"] } } })];
+  assert.equal(parse(disjoint).length, 2);
+  const identical = [tenant({ name: "left", match: { appId: { $in: ["a", "B"] } } }), tenant({ name: "right", match: { appId: { $in: ["B", "a"] } } })];
+  assert.equal(parse(identical).length, 2);
+});
+
 test("source_health sends the tenant filter in its bounded queries", async () => {
   const metrics = parse([tenant({ dimensions: ["plan"], match: { appId: "app-1" } })]);
   const { manager, pipelines } = makeManager([org("demo", "shop", { metrics })], { aggregateResult: result([]) });
   await collectSourceHealth(manager, NOW);
   const matches = pipelines.map((pipeline) => JSON.stringify(pipeline[0].$match));
-  assert.equal(matches.some((text) => text.includes('"appId":"app-1"')), true);
+  assert.equal(matches.length, 3);
+  assert.equal(matches.every((text) => text.includes('"appId":"app-1"')), true);
+  assert.equal(pipelines.some((pipeline) => pipeline.some((stage) => "$sort" in stage)), true);
 });
 
 test("an allowMatch metric still applies minGroupSize, maxDistinct and the current-month withholding", async () => {
