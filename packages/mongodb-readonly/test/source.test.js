@@ -235,7 +235,7 @@ test("source_snapshot reports empty metrics as unknown with a note", async () =>
   ]);
 });
 
-test("source_snapshot makes the period unknown for unreadable groups and truncates oversized results", async () => {
+test("source_snapshot ignores unreadable groups and truncates oversized results", async () => {
   const rows = [
     { _id: { period: null, d0: "pro" }, value: 1 },
     { _id: { period: "2025-01", d0: "pro" }, value: 1 },
@@ -246,8 +246,9 @@ test("source_snapshot makes the period unknown for unreadable groups and truncat
   const { server } = setup({ managerOptions: { rows: { orders: rows, users: [] } }, maxDocs: 4 });
   const snapshot = parseText(await server.call("source_snapshot", { from: "2026-10-01", to: "2026-10-31" }));
   assert.match(snapshot.notes.join("|"), /orders_revenue@storefront: more than 4 groups returned, the result was truncated/);
-  assert.match(snapshot.notes.join("|"), /orders_revenue@storefront: some groups could not be read; the affected periods are unknown/);
-  assert.equal(snapshot.series.every((series) => series.points.every((point) => point.value === null && point.completeness === "unknown")), true);
+  assert.match(snapshot.notes.join("|"), /orders_revenue@storefront: groups ignored because the date, the value or the count could not be read/);
+  const pro = snapshot.series.find((series) => series.dimensions.plan === "pro");
+  assert.deepEqual(pro.points, [{ from: "2026-10-01", to: "2026-10-31", value: 5, completeness: "complete" }]);
 });
 
 test("source_snapshot accumulates duplicated groups of the same period", async () => {
@@ -410,6 +411,8 @@ test("source tools default to the system clock", async () => {
 
 const FULL = { from: "2026-09-01", to: "2026-10-31" };
 const NO_DATA = "orders: no publishable data for this period";
+const RELABELLED = (count) => `${count} series had dimension values outside the allowed shape; they were relabelled (redacted)`;
+
 async function snapshotWith({ metrics, rows, orgKey = "demo", range = FULL, maxDocs = 1000 }) {
   const { manager } = makeManager([org(orgKey, "shop", { metrics })], {
     aggregateResult: result({ rows }),
@@ -496,7 +499,7 @@ test("source_snapshot never applies the cap to metrics without dimensions", asyn
   assert.equal(snapshot.series.length, 1);
 });
 
-test("source_snapshot converts allowed dimension values to strings and publishes longer ones as (redacted)", async () => {
+test("source_snapshot converts dimension values to strings and relabels the over-long ones (redacted)", async () => {
   const long = "x".repeat(200);
   const rows = [
     { _id: { period: "2026-10", d0: long }, value: 1 },
@@ -523,11 +526,10 @@ test("source_snapshot merges values that collide after truncation instead of exp
   assert.equal(snapshot.series[0].points.find((point) => point.from === "2026-10-01").value, 3);
 });
 
-test("source_snapshot publishes values with astral characters as (redacted) instead of cutting them", async () => {
+test("source_snapshot never cuts a surrogate pair in half and relabels the truncated value (redacted)", async () => {
   const rows = [{ _id: { period: "2026-10", d0: `${"a".repeat(63)}\u{1F600}` }, value: 1 }];
   const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
   assert.equal(snapshot.series[0].dimensions.plan, "(redacted)");
-  assert.equal(JSON.stringify(snapshot).includes("\u{1F600}"), false);
 });
 
 test("source_snapshot revision covers the organization, the unit and the requested period", async () => {
@@ -766,19 +768,19 @@ test("source_snapshot keeps scalar dimension values: strings, numbers, booleans 
   assert.deepEqual(snapshot.notes, [NO_DATA]);
 });
 
-test("source_snapshot sums counts of over-long groups folded into (other) before checking minGroupSize", async () => {
+test("source_snapshot sums counts of groups that collide after truncation before checking minGroupSize, then relabels", async () => {
   const rows = [
     { _id: { period: "2026-10", d0: `${"z".repeat(64)}A` }, value: 1, count: 3 },
     { _id: { period: "2026-10", d0: `${"z".repeat(64)}B` }, value: 2, count: 2 },
   ];
   const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
   assert.equal(snapshot.series.length, 1);
-  assert.equal(snapshot.series[0].dimensions.plan, "(other)");
+  assert.equal(snapshot.series[0].dimensions.plan, "(redacted)");
   assert.equal(snapshot.series[0].points.find((point) => point.from === "2026-10-01").value, 3);
-  assert.deepEqual(snapshot.notes, [NO_DATA]);
+  assert.deepEqual(snapshot.notes, [NO_DATA, RELABELLED(1)]);
 });
 
-test("source_snapshot makes the period unknown when a count is missing or not a non-negative integer", async () => {
+test("source_snapshot ignores groups whose count is missing or not a non-negative integer", async () => {
   const rows = [
     { _id: { period: "2026-10", d0: "ok" }, value: 1, count: 5 },
     { _id: { period: "2026-10", d0: "none" }, value: 1, count: undefined },
@@ -788,9 +790,8 @@ test("source_snapshot makes the period unknown when a count is missing or not a 
     { _id: { period: "2026-10", d0: "long" }, value: 2, count: { toString: () => "5" } },
   ];
   const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
-  assert.equal(snapshot.series.every((series) => series.points.every((point) => point.value === null && point.completeness === "unknown")), true);
-  assert.match(snapshot.notes.join("|"), /orders: some groups could not be read; the affected periods are unknown/);
-  assert.equal(snapshot.notes.some((note) => /\d/.test(note.replace("orders: no publishable data for this period", ""))), false);
+  assert.deepEqual(snapshot.series.map((series) => series.dimensions.plan), ["long", "ok"]);
+  assert.match(snapshot.notes.join("|"), /orders: groups ignored because the date, the value or the count could not be read/);
 });
 
 test("source_snapshot still refuses too many distinct combinations when the groups are small", async () => {

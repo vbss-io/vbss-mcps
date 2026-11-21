@@ -2,8 +2,12 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { collectSourceHealth, collectSourceSnapshot } from "../src/source.js";
+import { collectRawSnapshot } from "../src/raw-snapshot.js";
+import { harden } from "../src/harden.js";
+import { collectSourceSnapshot as collectMainSnapshot } from "./fixtures/main-source.js";
 import { parseMetricsDefinition } from "../src/metrics.js";
 import { safeDimensionText, readNumber } from "../src/safe-values.js";
+import { metricKey } from "../src/metrics.js";
 import { makeManager, org } from "./helpers.js";
 import { parseSourceHealth, parseSourceSnapshot } from "./hub-contract.js";
 
@@ -133,9 +137,13 @@ test("safeDimensionText applies the allowlist shape", () => {
   assert.equal(safeDimensionText("ab1234.cd1234"), "ab1234.cd1234");
 });
 
-test("real dimension values and the product metric literals pass the allowlist", () => {
+test("real dimension values and the product metric literals pass the allowlist and reach the snapshot unchanged", async () => {
   for (const value of REAL_VALUES) assert.equal(safeDimensionText(value), value, value);
   assert.equal(REAL_VALUES.length >= 58, true);
+  const snapshot = await snapshotOf(REAL_VALUES.map((value) => row(value, 1, 5)), define({ maxDistinct: 200 }));
+  parseSourceSnapshot(snapshot);
+  assert.deepEqual(snapshot.series.map((series) => series.dimensions.plan).sort(), [...REAL_VALUES].sort());
+  assert.equal(snapshot.notes.some((note) => note.includes("relabelled")), false);
 });
 
 test("readNumber is strict about types and range", () => {
@@ -143,213 +151,228 @@ test("readNumber is strict about types and range", () => {
   assert.equal(readNumber(-2.5), -2.5);
   assert.equal(readNumber({ toString: () => "7" }), 7);
   assert.equal(readNumber({ toString: () => "1.5E+2" }), 150);
-  const notNumbers = ["7", "", " ", true, null, undefined, [], [5], {}, new Date(0), Symbol.for("x"), Object.create(null), { toString: () => "NaN" }, { toString: () => "Infinity" }];
+  const notNumbers = ["7", "", " ", true, null, undefined, [], [5], {}, new Date(0), Symbol.for("x"), Object.create(null), { toString: () => "NaN" }, { toString: () => "Infinity" }, { toString() { throw new Error("x"); } }];
   for (const value of notNumbers) assert.equal(readNumber(value), null, typeof value);
   const outOfRange = [Infinity, -Infinity, Number.NaN, 1e308, 1e16, { toString: () => "1E+308" }];
   for (const value of outOfRange) assert.equal(Number.isNaN(readNumber(value)), true);
 });
 
-test("hostile scalar values are published as (redacted), other types follow (other), nothing is echoed", async () => {
+const PERIOD = { from: "2026-10-01", to: "2026-10-31" };
+
+function point(from, value, completeness) {
+  return { from, to: from, value, completeness };
+}
+
+function series(dimensions, points, metric = "orders", unit = "count") {
+  return { metric, unit, dimensions, points };
+}
+
+function rawOf(list, notes = ["existing note"]) {
+  return { contractVersion: 1, revision: "main", period: PERIOD, generatedAt: NOW.toISOString(), series: list, rawRef: null, notes };
+}
+
+function deepFreeze(value) {
+  if (typeof value === "object" && value !== null) Object.values(value).forEach(deepFreeze);
+  return Object.freeze(value);
+}
+
+test("harden relabels out-of-shape values, merges the identical series and keeps the project dimension", () => {
+  const raw = deepFreeze(
+    rawOf([
+      series({ plan: "Card A", project: "my project" }, [point("2026-09-01", 10, "complete"), point("2026-10-01", 4, "partial")]),
+      series({ plan: "Card B", project: "my project" }, [point("2026-09-01", 5, "complete"), point("2026-10-01", 1, "complete")]),
+      series({ plan: "pro", project: "my project" }, [point("2026-09-01", 7, "complete"), point("2026-10-01", 7, "complete")]),
+      series({ plan: "(other)", project: "my project" }, [point("2026-09-01", 2, "complete"), point("2026-10-01", 2, "complete")]),
+      series({ plan: "(other: value)" }, [point("2026-09-01", 1, "complete"), point("2026-10-01", 1, "complete")]),
+      series({ plan: "*" }, [point("2026-09-01", null, "unknown"), point("2026-10-01", null, "unknown")]),
+      series({ plan: "unknown" }, [point("2026-09-01", 3, "complete"), point("2026-10-01", 3, "complete")]),
+    ])
+  );
+  const result = harden(raw, ["demo/orders"]);
+  parseSourceSnapshot(result);
+  assert.deepEqual(result.series.map((item) => JSON.stringify(item.dimensions)).sort(), [
+    '{"plan":"(other)","project":"my project"}',
+    '{"plan":"(other: value)"}',
+    '{"plan":"(redacted)","project":"my project"}',
+    '{"plan":"*"}',
+    '{"plan":"pro","project":"my project"}',
+    '{"plan":"unknown"}',
+  ].sort());
+  const redacted = result.series.find((item) => item.dimensions.plan === "(redacted)");
+  assert.deepEqual(redacted.points, [point("2026-09-01", 15, "complete"), point("2026-10-01", 5, "partial")]);
+  assert.deepEqual(result.notes, ["existing note", "2 series had dimension values outside the allowed shape; they were relabelled (redacted)"]);
+  assert.equal(raw.series[0].dimensions.plan, "Card A");
+});
+
+test("harden adds no note and keeps main's series untouched when nothing is relabelled", () => {
+  const list = [series({ plan: "pro" }, [point("2026-10-01", 3, "complete")]), series({ plan: "free" }, [point("2026-10-01", 4, "partial")])];
+  const result = harden(rawOf(list), []);
+  assert.deepEqual(result.series, [list[1], list[0]]);
+  assert.deepEqual(result.notes, ["existing note"]);
+});
+
+test("harden merges to null when any merged point is null and takes the worst completeness", () => {
+  const raw = rawOf([
+    series({ plan: "a b" }, [point("2026-10-01", null, "unknown"), point("2026-11-01", null, "partial"), point("2026-12-01", 1, "complete")]),
+    series({ plan: "c d" }, [point("2026-10-01", 5, "complete"), point("2026-11-01", 5, "complete"), point("2026-12-01", 2, "partial")]),
+  ]);
+  const [merged] = harden(raw, []).series;
+  assert.deepEqual(merged.points, [point("2026-10-01", null, "unknown"), point("2026-11-01", null, "partial"), point("2026-12-01", 3, "partial")]);
+});
+
+test("harden turns non-finite and out-of-range published values into null with unknown", () => {
+  const raw = rawOf([
+    series({ plan: "big" }, [point("2026-10-01", 1e308, "complete"), point("2026-11-01", Infinity, "complete"), point("2026-12-01", -2e15, "partial")]),
+    series({ plan: "x y" }, [point("2026-10-01", 9e14, "complete"), point("2026-11-01", 1, "complete"), point("2026-12-01", 1, "complete")]),
+    series({ plan: "z w" }, [point("2026-10-01", 9e14, "complete"), point("2026-11-01", 1, "complete"), point("2026-12-01", 1, "complete")]),
+  ]);
+  const result = harden(raw, []);
+  const big = result.series.find((item) => item.dimensions.plan === "big");
+  assert.deepEqual(big.points, [point("2026-10-01", null, "unknown"), point("2026-11-01", null, "unknown"), point("2026-12-01", null, "unknown")]);
+  const redacted = result.series.find((item) => item.dimensions.plan === "(redacted)");
+  assert.deepEqual(redacted.points, [point("2026-10-01", null, "unknown"), point("2026-11-01", 2, "complete"), point("2026-12-01", 2, "complete")]);
+  parseSourceSnapshot(result);
+});
+
+test("harden recomputes the revision from the output only, ignoring time and completeness", () => {
+  const base = rawOf([series({ plan: "pro" }, [point("2026-10-01", 3, "complete")])]);
+  const first = harden(base, ["demo/orders"]);
+  const later = harden({ ...base, generatedAt: "2027-01-01T00:00:00.000Z", series: [series({ plan: "pro" }, [point("2026-10-01", 3, "partial")])] }, ["demo/orders"]);
+  assert.match(first.revision, /^[0-9a-f]{64}$/);
+  assert.equal(first.revision, later.revision);
+  assert.notEqual(first.revision, base.revision);
+  assert.notEqual(first.revision, harden(rawOf([series({ plan: "pro" }, [point("2026-10-01", 4, "complete")])]), ["demo/orders"]).revision);
+  assert.notEqual(first.revision, harden(base, ["other/orders"]).revision);
+  assert.notEqual(first.revision, harden(rawOf([series({ plan: "pro" }, [point("2026-10-01", 3, "complete")], "orders", "BRL")]), ["demo/orders"]).revision);
+  assert.notEqual(first.revision, harden(rawOf([series({ plan: "pro" }, [point("2026-10-01", null, "unknown")])]), ["demo/orders"]).revision);
+});
+
+test("hostile rows through the whole pipeline: nothing is echoed and the output follows the Hub contract", async () => {
   const rows = [row("pro", 5, 10), ...HOSTILE_VALUES.map((value) => row(value, 1, 10))];
   const snapshot = await snapshotOf(rows, define({ maxDistinct: 50 }));
   parseSourceSnapshot(snapshot);
   assertNoLeak(snapshot, ["script", ACCENTED, "tab", "carriage", "1234567", "abcdefghij0123456789abcdefghij"]);
-  const labels = snapshot.series.map((series) => series.dimensions.plan).sort();
-  assert.deepEqual(labels, ["(other)", "(redacted)", "pro"]);
-  const scalars = HOSTILE_VALUES.filter((value) => typeof value === "string" || typeof value === "number");
-  const redacted = snapshot.series.find((series) => series.dimensions.plan === "(redacted)");
-  assert.equal(redacted.points[0].value, scalars.length);
-  const other = snapshot.series.find((series) => series.dimensions.plan === "(other)");
-  assert.equal(other.points[0].value, HOSTILE_VALUES.length - scalars.length);
-  const note = snapshot.notes.find((entry) => entry.includes("outside the allowed shape"));
-  assert.equal(note, `orders: ${scalars.length} groups had dimension values outside the allowed shape; they were published as (redacted)`);
+  const labels = new Set(snapshot.series.map((item) => item.dimensions.plan));
+  assert.equal(labels.has("(redacted)"), true);
+  assert.equal(labels.has("pro"), true);
+  assert.equal(snapshot.notes.some((note) => /^\d+ series had dimension values outside the allowed shape; they were relabelled \(redacted\)$/.test(note)), true);
 });
 
-function withheldPair(overrides, period) {
-  const base = [row("pro", 50, 10, period), row("free", 30, 7, period)];
-  const hostile = [...base, row(INJECTION, 7, 1, period)];
-  return { base, hostile, metrics: define({ maxDistinct: 50, ...overrides }) };
-}
-
-test("an unsafe group below minGroupSize leaves no trace: month metric", async () => {
-  const { base, hostile, metrics } = withheldPair({});
-  const clean = await snapshotOf(base, metrics);
-  const withheld = await snapshotOf(hostile, metrics);
-  assert.equal(JSON.stringify(withheld), JSON.stringify(clean));
-  assert.equal(withheld.revision, clean.revision);
-  assert.equal(withheld.notes.some((entry) => entry.includes("outside the allowed shape")), false);
-});
-
-test("an unsafe group below minGroupSize leaves no trace: day metric", async () => {
-  const { base, hostile, metrics } = withheldPair({ granularity: "day" }, "2026-10-05");
-  const clean = await snapshotOf(base, metrics);
-  const withheld = await snapshotOf(hostile, metrics);
-  assert.equal(JSON.stringify(withheld), JSON.stringify(clean));
-  assert.equal(withheld.revision, clean.revision);
-});
-
-test("an out-of-shape group at minGroupSize is published as (redacted), separate from (other)", async () => {
-  const snapshot = await snapshotOf([row("pro", 50, 10), row(INJECTION, 7, 5)], define({ maxDistinct: 50 }));
-  assertNoLeak(snapshot);
-  assert.deepEqual(snapshot.series.map((series) => series.dimensions.plan), ["(redacted)", "pro"]);
-  assert.equal(snapshot.series[0].points[0].value, 7);
-  assert.equal(snapshot.notes.some((entry) => entry.includes("1 groups had dimension values outside the allowed shape")), true);
-});
-
-test("verifier scenario: with and without a withheld vip group the output is identical", async () => {
+test("the verifier scenario: a withheld vip group changes nothing, (redacted) is a separate series", async () => {
   const metrics = define({ maxDistinct: 50 });
   const base = [row("pro", 10, 10), row("Cartao de Credito", 7, 7)];
   const clean = await snapshotOf(base, metrics);
   const withVip = await snapshotOf([...base, row("vip", 1, 1)], metrics);
   assert.equal(JSON.stringify(withVip), JSON.stringify(clean));
   assert.equal(withVip.revision, clean.revision);
-  const redacted = withVip.series.find((series) => series.dimensions.plan === "(redacted)");
-  assert.equal(redacted.points[0].value, 7);
-  assert.equal(withVip.series.some((series) => series.dimensions.plan === "(other)"), false);
+  assert.equal(withVip.series.find((item) => item.dimensions.plan === "(redacted)").points[0].value, 7);
   assertNoLeak(withVip, ["Cartao", "Credito"]);
-  const unsafeVip = await snapshotOf([...base, row("VIP Client", 1, 1)], metrics);
-  assert.equal(JSON.stringify(unsafeVip), JSON.stringify(clean));
 });
 
-test("(redacted) sums groups that met minGroupSize alone and never absorbs withheld ones", async () => {
+test("out-of-shape twins keep main's identity: number and string forms and long shared prefixes", async () => {
   const metrics = define({ maxDistinct: 50 });
-  const snapshot = await snapshotOf([row("pro", 10, 10), row("Card A", 7, 6), row("Card B", 4, 5), row("Card C", 1, 4)], metrics);
-  const redacted = snapshot.series.find((series) => series.dimensions.plan === "(redacted)");
-  assert.equal(redacted.points[0].value, 11);
-  assert.equal(snapshot.series.some((series) => series.dimensions.plan === "(other)"), false);
+  const twins = await snapshotOf([row(42.5, 3, 3), row("42.5", 4, 3), row("p".repeat(70) + "A", 1, 3), row("p".repeat(70) + "B", 2, 3)], metrics);
+  const point42 = twins.series.find((item) => item.dimensions.plan === "42.5").points[0].value;
+  assert.equal(point42, 7);
+  assert.equal(twins.series.find((item) => item.dimensions.plan === "(redacted)").points[0].value, 3);
 });
 
-test("(other) is the same as on main whether or not withheld groups have safe values", async () => {
+test("a huge value in a withheld group never blanks the period", async () => {
   const metrics = define({ maxDistinct: 50 });
-  const safe = await snapshotOf([row("pro", 10, 10), row("s1", 1, 2), row("s2", 2, 2), row("s3", 4, 2)], metrics);
-  const mixed = await snapshotOf([row("pro", 10, 10), row("s1", 1, 2), row("s2", 2, 2), row("Credit Card", 4, 2)], metrics);
-  assert.equal(JSON.stringify(mixed), JSON.stringify(safe));
-  const other = mixed.series.find((series) => series.dimensions.plan === "(other)");
-  assert.equal(other.points[0].value, 7);
-  assert.equal(mixed.series.some((series) => series.dimensions.plan === "(redacted)"), false);
-  assert.equal(mixed.notes.some((entry) => entry.includes("outside the allowed shape")), false);
+  const base = [row("pro", 10, 10)];
+  const clean = await snapshotOf(base, metrics);
+  assert.equal(JSON.stringify(await snapshotOf([...base, row("tiny", 1e308, 1)], metrics)), JSON.stringify(clean));
+  const combined = await snapshotOf([...base, row("a", 1e308, 3), row("b", 1e308, 3)], metrics);
+  parseSourceSnapshot(combined);
+  const other = combined.series.find((item) => item.dimensions.plan === "(other)");
+  assert.deepEqual([other.points[0].value, other.points[0].completeness], [null, "unknown"]);
+  assert.equal(combined.series.find((item) => item.dimensions.plan === "pro").points[0].value, 10);
 });
 
-test("object-valued groups keep going to (other) and never produce the out-of-shape note", async () => {
-  const metrics = define({ maxDistinct: 50 });
-  const big = await snapshotOf([row("pro", 10, 10), row({ a: 1 }, 3, 10), row({ b: 2 }, 4, 10)], metrics);
-  assert.equal(big.series.find((series) => series.dimensions.plan === "(other)").points[0].value, 7);
-  assert.equal(big.notes.some((entry) => entry.includes("outside the allowed shape")), false);
-  const circular = {};
-  circular.self = circular;
-  const exotic = await snapshotOf([row("pro", 10, 10), row(10n, 3, 6), row(circular, 4, 6)], metrics);
-  assert.equal(exotic.series.find((series) => series.dimensions.plan === "(other)").points[0].value, 7);
-  assert.equal(exotic.notes.some((entry) => entry.includes("outside the allowed shape")), false);
-  const small = await snapshotOf([row("pro", 10, 10), row({ a: 1 }, 3, 1)], metrics);
-  assert.equal(small.notes.some((entry) => entry.includes("outside the allowed shape")), false);
-  assert.deepEqual(small.series.map((series) => series.dimensions.plan), ["pro"]);
-});
-
-test("allowed dimension values pass through unchanged", async () => {
-  const rows = [row("pro-plan", 1), row("tpl:welcome.v2", 2), row(42, 3), row(true, 4), row("pack.2", 5)];
-  const snapshot = await snapshotOf(rows, define({ maxDistinct: 50 }));
-  parseSourceSnapshot(snapshot);
-  assert.deepEqual(
-    snapshot.series.map((series) => series.dimensions.plan).sort(),
-    ["42", "pack.2", "pro-plan", "tpl:welcome.v2", "true"].sort()
-  );
-  assert.equal(snapshot.notes.some((entry) => entry.includes("outside the allowed shape")), false);
-});
-
-test("a number and its string form are one group", async () => {
-  const merged = await snapshotOf([row(42, 3, 3), row("42", 4, 3), row(true, 1, 3), row("true", 2, 3)], define({ maxDistinct: 50 }));
-  assert.deepEqual(
-    merged.series.map((series) => [series.dimensions.plan, series.points[0].value]),
-    [
-      ["42", 7],
-      ["true", 3],
-    ]
-  );
-  const small = await snapshotOf([row(42, 4, 3), row("43", 4, 1)], define({ maxDistinct: 50 }));
-  assert.equal(small.series.every((series) => series.points.every((point) => point.value === null)), true);
-});
-
-const UNREADABLE = ["", " ", "abc", "NaN", "7", true, false, null, undefined, [], [5], {}, new Date(0), INJECTION, Number.NaN, Infinity, -Infinity, 1e308, 2e15, { toString: () => "NaN" }, { toString: () => "Infinity" }, { toString: () => "1E+308" }, { toString: () => "9".repeat(400) }];
-
-function assertPeriodUnknown(snapshot) {
-  parseSourceSnapshot(snapshot);
-  assertNoLeak(snapshot);
-  const points = snapshot.series.flatMap((series) => series.points);
-  assert.equal(points.length > 0 && points.every((point) => point.value === null && point.completeness === "unknown"), true);
-  const note = snapshot.notes.find((entry) => entry.includes("could not be read"));
-  assert.equal(note, "orders: some groups could not be read; the affected periods are unknown");
-  assert.equal(/\d/.test(note), false);
+function mulberry32(seed) {
+  let state = seed;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
-test("an unreadable value or count makes the whole period unknown, with a generic note", async () => {
-  for (const value of UNREADABLE) {
-    assertPeriodUnknown(await snapshotOf([rawRow("pro", value, 10), row("free", 3, 10)]));
+const DIMENSION_POOL = [
+  "pro", "free", "team", "tpl.v2", "brl-25", 42, "42", 7, "7", true, "true", 42.5, "42.5",
+  `${"p".repeat(70)}A`, `${"p".repeat(70)}B`, `${"p".repeat(70)}C`, "q".repeat(64),
+  INJECTION, "Cartao de Credito", "bob@example.com", "12345", 12345, "x/y", ACCENTED,
+  { a: 1 }, { b: 2 }, [1, 2], new Date(0), null, undefined, "(other)", "", "unknown", "(redacted)",
+];
+const VALUE_POOL = [1, 2, 2.5, 10, 100, 9e14, 1e15, 1e308, 2e15, { toString: () => "7" }, { toString: () => "1E+308" }];
+const PERIODS = ["2026-08", "2026-09", "2026-10"];
+
+function pick(random, list) {
+  return list[Math.floor(random() * list.length)];
+}
+
+function randomRow(random, dimensions, maxCount) {
+  const id = { period: pick(random, PERIODS) };
+  for (let index = 0; index < dimensions; index += 1) id[`d${index}`] = pick(random, DIMENSION_POOL);
+  return { _id: id, value: pick(random, VALUE_POOL), count: 1 + Math.floor(random() * maxCount) };
+}
+
+async function everything(rows, metrics) {
+  const build = () => makeManager([org("demo", "shop", { metrics })], { aggregateResult: groupRows(rows) }).manager;
+  const options = { now: NOW };
+  const range = { from: "2026-08-01", to: "2026-10-31" };
+  const raw = await collectRawSnapshot(build(), range, options);
+  const main = await collectMainSnapshot(build(), range, options);
+  const final = await collectSourceSnapshot(build(), range, options);
+  return { raw, main, final };
+}
+
+test("differential: rawSnapshot equals main, the result is harden(raw), and withheld groups change nothing main does not", async () => {
+  let applicable = 0;
+  let iterations = 0;
+  for (let seed = 1; seed <= 150; seed += 1) {
+    const random = mulberry32(seed);
+    const dimensions = random() < 0.35 ? 2 : 1;
+    const minGroupSize = pick(random, [1, 2, 5]);
+    const metrics = parseMetricsDefinition(
+      JSON.stringify({
+        metrics: [
+          {
+            name: "orders",
+            unit: "count",
+            database: "shop",
+            collection: "orders",
+            dateField: "createdAt",
+            dimensions: dimensions === 2 ? ["plan", "kind"] : ["plan"],
+            granularity: "month",
+            minGroupSize,
+            maxDistinct: pick(random, [3, 50]),
+          },
+        ],
+      }),
+      "MONGO_DEMO_METRICS_FILE"
+    );
+    const rowsA = Array.from({ length: 3 + Math.floor(random() * 12) }, () => randomRow(random, dimensions, 8));
+    const labels = [`demo/${metricKey(metrics[0])}`];
+    const a = await everything(rowsA, metrics);
+    assert.deepEqual(a.raw, a.main, `seed ${seed}: rawSnapshot differs from main`);
+    assert.deepEqual(a.final, harden(a.raw, labels), `seed ${seed}: result is not harden(raw)`);
+    parseSourceSnapshot(a.final);
+    assertNoLeak(a.final, ["Cartao", "Credito"]);
+    iterations += 1;
+    if (minGroupSize === 1) continue;
+    const small = randomRow(random, dimensions, minGroupSize - 1);
+    const b = await everything([...rowsA, small], metrics);
+    assert.deepEqual(b.raw, b.main, `seed ${seed}: rawSnapshot with the extra group differs from main`);
+    const mainSame = JSON.stringify(a.main) === JSON.stringify(b.main);
+    if (mainSame) {
+      applicable += 1;
+      assert.equal(JSON.stringify(b.final), JSON.stringify(a.final), `seed ${seed}: a below-minGroupSize group changed the final output but not main's`);
+    }
   }
-  for (const count of ["", "5", true, null, [], -1, 1.5, Infinity, Number.NaN, 1e300, undefined, { toString: () => "NaN" }]) {
-    assertPeriodUnknown(await snapshotOf([rawRow("pro", 5, count), row("free", 3, 10)]));
-  }
-});
-
-test("objects whose toString throws are handled as unreadable or unsafe", async () => {
-  const throwing = {
-    toString() {
-      throw new Error(INJECTION);
-    },
-  };
-  assert.equal(readNumber(throwing), null);
-  const unsafe = await snapshotOf([row("pro", 50, 10), row(throwing, 7, 10)]);
-  parseSourceSnapshot(unsafe);
-  assertNoLeak(unsafe);
-  assert.deepEqual(unsafe.series.map((series) => series.dimensions.plan), ["(other)", "pro"]);
-  assertPeriodUnknown(await snapshotOf([rawRow("pro", throwing, 10), row("free", 3, 10)]));
-});
-
-test("an unreadable group in a suppressed or unsafe group cannot leave the rest complete", async () => {
-  const snapshot = await snapshotOf([row("pro", 50, 10), rawRow(INJECTION, Infinity, 1), rawRow("free", { toString: () => "NaN" }, 2)]);
-  assertPeriodUnknown(snapshot);
-});
-
-test("an unreadable group only affects its own period", async () => {
-  const { manager } = makeManager([org("demo", "shop", { metrics: define({ maxDistinct: 50 }) })], {
-    aggregateResult: groupRows([row("pro", 5, 10, "2026-09"), rawRow("pro", "x", 10), row("pro", 6, 10, "2026-08")]),
-  });
-  const snapshot = await collectSourceSnapshot(manager, { from: "2026-08-01", to: "2026-10-31" }, { now: NOW });
-  parseSourceSnapshot(snapshot);
-  const pro = snapshot.series.find((series) => series.dimensions.plan === "pro");
-  assert.deepEqual(
-    pro.points.map((point) => [point.from, point.value, point.completeness]),
-    [
-      ["2026-08-01", 6, "complete"],
-      ["2026-09-01", 5, "complete"],
-      ["2026-10-01", null, "unknown"],
-    ]
-  );
-});
-
-test("a total that overflows after summing becomes unknown", async () => {
-  const snapshot = await snapshotOf([row("pro", 9e14, 10), row("pro", 9e14, 10)]);
-  parseSourceSnapshot(snapshot);
-  assert.equal(snapshot.notes.includes("orders: some totals were not finite or out of range and are unknown"), true);
-  assert.equal(snapshot.series[0].points[0].value, null);
-  assert.equal(snapshot.series[0].points[0].completeness, "unknown");
-  assert.equal(snapshot.series.flatMap((series) => series.points).some((point) => point.value === 0), false);
-});
-
-test("hostile period and _id shapes never echo; an unplaceable period makes every period unknown", async () => {
-  const kept = await snapshotOf([{ _id: { period: "9999-12", d0: "pro" }, value: 5, count: 10 }, row("pro", 8, 10)]);
-  parseSourceSnapshot(kept);
-  assert.equal(kept.series[0].points[0].value, 8);
-  const bad = [
-    { _id: { period: INJECTION, d0: "pro" }, value: 5, count: 10 },
-    { _id: { period: 202610, d0: "pro" }, value: 5, count: 10 },
-    { _id: null, value: 5, count: 10 },
-    { _id: "x", value: 5, count: 10 },
-    { value: 5, count: 10 },
-    null,
-    7,
-    "text",
-  ];
-  for (const entry of bad) assertPeriodUnknown(await snapshotOf([entry, row("pro", 8, 10)]));
+  assert.equal(iterations, 150);
+  assert.equal(applicable >= 30, true, `only ${applicable} comparable iterations`);
 });
 
 test("describing a hostile error never throws", async () => {

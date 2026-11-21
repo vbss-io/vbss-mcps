@@ -627,7 +627,7 @@ test("F: the exact repro, a string date never changes any bucket across requeste
     const dateOnly = (await zonedSnapshot(now, range, STRING_DATE_DOCS, STRING_METRICS)).snapshot;
     assert.deepEqual(pointValues(withStrings), pointValues(dateOnly), JSON.stringify(range));
     assert.equal(withStrings.revision, dateOnly.revision, JSON.stringify(range));
-    const text = JSON.stringify(withStrings);
+    const text = JSON.stringify({ ...withStrings, revision: "" });
     for (const leaked of ["4999", "777", "333"]) assert.equal(text.includes(leaked), false);
   }
 });
