@@ -40,9 +40,10 @@ Variáveis opcionais (todas desligadas ou com padrão seguro quando ausentes; a 
 
 - `GSC_SNAPSHOT_FEATURES`: séries extras do `source_snapshot` que não precisam de configuração. Lista de `devices`, `countries`, `opportunities`, `sitemaps`; padrão = as quatro; `none` desliga todas.
 - `GSC_TYPES`: tipos de busca extras com série diária própria (`web`, `image`, `video`, `news`, `discover`, `googleNews`, `webMultimodal`), separados por vírgula. Ausente = só o que já existia.
-- `GSC_PAGE_GROUPS`: grupos de páginas por regex, `projeto:nome=regex;projeto:nome=regex`. A regex roda no caminho da URL (sem host, query string nem fragmento), a primeira que casar vence e o resto cai em `other` (nome reservado). Como o separador é `;`, a regex não pode conter `;`. A regex é validada na partida: sintaxe RE2 (sem lookahead, lookbehind nem backreference), sem quantificador aninhado como `(a+)+`, no máximo 4096 caracteres.
-- `GSC_BRAND_REGEX_<SITEKEY>`: regex de marca por projeto, usada como filtro de consulta `includingRegex` (marca) e `excludingRegex` (não marca). `<SITEKEY>` é o nome do projeto em maiúsculas com tudo que não for letra ou dígito virando `_` (`acme-site` vira `GSC_BRAND_REGEX_ACME_SITE`). Mesma validação RE2; chave que não bate com nenhum projeto derruba a partida.
+- `GSC_PAGE_GROUPS`: grupos de páginas por glob, `projeto:nome=glob[,glob];projeto:nome=glob`. O glob começa com `/` e roda no caminho da URL (sem host, query string nem fragmento): `*` casa dentro de um segmento do caminho, `**` (segmento inteiro) casa vários segmentos, o resto é literal e sensível a maiúsculas (`/games/*`, `/blog/**`, `/`). Não existe sintaxe de regex: `? [ ] { }  | ,` e espaços são recusados, então não há como escrever padrão com backtracking, e o casamento é feito por um comparador próprio de tempo linear no tamanho do caminho (glob de no máximo 200 caracteres, 20 por grupo). A primeira regra que casar vence e o resto cai em `other` (nome reservado). Como o separador de grupos é `;`, ele não pode aparecer no glob.
+- `GSC_BRAND_REGEX_<SITEKEY>`: regex de marca por projeto, enviada ao Google como filtro de consulta `includingRegex` (marca) e `excludingRegex` (não marca). Quem executa é o Google (RE2): o servidor **não** compila nem roda essa regex, só valida que não está vazia, tem no máximo 200 caracteres e uma linha; flags inline como `(?i)` valem. `<SITEKEY>` é o nome do projeto em maiúsculas com tudo que não for letra ou dígito virando `_` (`acme-site` vira `GSC_BRAND_REGEX_ACME_SITE`); chave que não bate com nenhum projeto derruba a partida.
 - `GSC_INSPECT_URLS`: URLs separadas por `|` para amostragem da URL Inspection. Cada URL precisa estar sob uma propriedade de `GSC_SITES` (domínio inclui subdomínios) e o máximo é 20 por propriedade; passar disso derruba a partida.
+- `GSC_STATE_DIR`: diretório absoluto opcional, usado só pela URL Inspection para compartilhar o orçamento de chamadas e os resultados do dia entre processos (a sessão de cada Claude e o coletor do Hub). Sem lock: uma pasta por propriedade e dia com arquivos `slot-<n>` criados de forma exclusiva e resultados gravados por arquivo temporário e renomeação; guarda só hash da URL e contagens, nunca a URL nem texto do Google; dias com mais de 7 dias são removidos. Sem a variável, o orçamento e o cache valem **por processo** (cada processo pode gastar até 20 chamadas por propriedade por dia).
 - `GSC_MIN_IMPRESSIONS`: piso de impressões (padrão 50). Linhas de consulta abaixo do piso são suprimidas e contadas, e ele define o corte das oportunidades e dos movers.
 - `GSC_MOVER_MIN_CLICKS`: variação mínima de cliques para uma consulta ou página contar como mover (padrão 5).
 - `GSC_ALLOW_RAW_QUERIES`: `1` libera `queryText: "raw"` na tool `search_analytics`. Qualquer outro valor mantém bloqueado.
@@ -85,15 +86,32 @@ Séries novas, todas com `project` mais as dimensões indicadas. As diárias cob
 - `devices` (diária): `clicks`, `impressions` com `device` (`DESKTOP`, `MOBILE`, `TABLET`).
 - `countries` (diária): `clicks`, `impressions` com `country`: os 5 maiores por impressões na janela e `other` (soma do resto).
 - `GSC_TYPES` (diária): `clicks`, `impressions`, `ctr`, `position` com `searchType`.
-- `GSC_BRAND_REGEX_*` (diária): `clicks`, `impressions` com `brand` = `branded`, `nonbranded` ou `unlisted` (total da propriedade menos os dois; consultas anonimizadas ou raras ficam em `unlisted`, e fica `unknown` nos dias em que a conta não fecha).
-- `GSC_PAGE_GROUPS` (janela atual e a anterior de mesmo tamanho): `clicks`, `impressions`, `ctr` (cliques sobre impressões), `position` (média ponderada por impressões, derivada), `pages_with_impressions`, `pages_with_clicks` com `pageGroup`. Somas por grupo vêm da dimensão `page` e diferem do total da propriedade. Nunca sai URL, só contagem.
+- `GSC_BRAND_REGEX_*` (diária): `clicks`, `impressions` com `brand` = `branded`, `nonbranded` ou `unlisted` (total da propriedade menos os dois; consultas anonimizadas ou raras ficam em `unlisted`, e fica `unknown` nos dias em que a conta não fecha), mais `unlisted_share` (razão de 0 a 1: impressões `unlisted` sobre o total do dia, `unknown` quando o total é desconhecido ou zero).
+- `GSC_PAGE_GROUPS` (janela atual e a anterior de mesmo tamanho): `clicks`, `impressions`, `ctr` (cliques sobre impressões), `position` (média ponderada por impressões, derivada), `pages_with_impressions`, `pages_with_clicks` com `pageGroup`. Somas por grupo vêm da dimensão `page` e diferem do total da propriedade. Nunca sai URL, só contagem. Cada janela é `partial` quando chega na data incompleta (a anterior também, se a sobrepuser) ou quando bate o teto de linhas.
 - `opportunities` (7 dias até hoje menos 3, contra os 7 anteriores): `opportunity_queries`, `opportunity_pages` (itens com impressões >= piso, posição 4 a 20 e CTR abaixo da mediana da faixa 4-10 ou 11-20), `opportunity_impressions` e `opportunity_missed_clicks_estimate` (estimativa) com `entity`, `movers_up` e `movers_down` com `entity` (`query` ou `page`), `suppressed_queries`, `impressions_by_position_bucket` com `positionBucket` (`1-3`, `4-10`, `11-20`, `21+`, a partir da posição média por página). Só contagens e somas: texto de consulta e URL nunca são persistidos nem emitidos.
 - `sitemaps` (ponto do dia): `sitemap_errors`, `sitemap_warnings`, `sitemap_age_since_download` (horas; `unknown` se nunca baixado), `sitemap_pending` (0 ou 1) com `sitemap` (só o caminho, sem host nem query), `sitemap_submitted_urls` com `contentType`. Sitemap index é expandido (até 20 filhos). O campo `indexed` é obsoleto na API e não é usado.
-- `GSC_INSPECT_URLS` (ponto do dia): `inspected_urls`, `indexed_urls`, `indexed_ratio`, `canonical_mismatch_urls`, `blocked_robots_urls`, `days_since_last_crawl_max`, `days_since_last_crawl_p50` e `not_indexed_urls` com `coverageClass` (`crawled_not_indexed`, `discovered_not_indexed`, `blocked`, `error`, `other`; o texto livre do Google nunca sai). Resultado em cache por propriedade e dia dentro do processo; máximo de 20 inspeções por propriedade por dia por processo. Se o Google recusar (403) ou limitar (429), as séries ficam `unknown` e a nota traz só a classe do erro.
+- `GSC_INSPECT_URLS` (ponto do dia): `inspected_urls`, `indexed_urls`, `indexed_ratio`, `canonical_mismatch_urls`, `blocked_robots_urls`, `days_since_last_crawl_max`, `days_since_last_crawl_p50` e `not_indexed_urls` com `coverageClass` (`crawled_not_indexed`, `discovered_not_indexed`, `blocked`, `error`, `other`; o texto livre do Google nunca sai). O orçamento conta **chamadas** (tentativas, inclusive a repetição após um 401), não URLs bem-sucedidas: no máximo 20 por propriedade por dia (dia UTC) e sem repetição automática em 429 ou 5xx. URL que falhou fica registrada como falha no dia e não é inspecionada de novo; passou do orçamento, a nota informa quantas URLs ficaram de fora (a contagem é recalculada a cada chamada, não acumula). Se o Google recusar (401/403) ou limitar (429), as séries ficam `unknown` e a nota traz só a classe do erro.
 
-Nenhuma série carrega texto de consulta, hash de consulta ou URL de página. Erros da API viram classes nas notas e nos detalhes (`not found (<recurso>)`, `permission denied (<recurso>)`, `rate limited (<recurso>)`, `search console error <status> (<recurso>)`, `network error (<recurso>)`).
+Nenhuma série carrega texto de consulta, hash de consulta ou URL de página. Nenhum texto livre do Google chega a notas, problemas e detalhes do `source_health` nem a erros de tools: a mensagem da API é descartada e só sobram classes (`not found (<recurso>)`, `permission denied (<recurso>)`, `rate limited (<recurso>)`, `search console error <status> (<recurso>)`, `network error (<recurso>)`), o status HTTP e o código de status do Google quando ele é um identificador em maiúsculas (`PERMISSION_DENIED`). Pontos diários de uma consulta que bateu o teto de linhas ficam `partial` e dia sem linha é `unknown` (não 0).
 
-Custo aproximado por site em um snapshot com tudo ligado: 1 consulta por mês do período, 1 de sondagem, 1 por device, 1 por país, 1 por tipo extra, 3 de marca, 2 de grupos, 4 de oportunidades, 1 a 2 de sitemaps e até 20 inspeções. Rode um snapshot por dia: o limite de carga do Google (10 minutos e 1 dia) não tem número publicado e as consultas vão em sequência.
+Textos que vêm de respostas bem-sucedidas do Google só chegam às saídas se passarem por uma allowlist de formato; o que não passar é substituído, nunca "limpo" caractere a caractere: país `^[a-z]{3}$` (senão `other`, e `(invalid)` na tool `search_analytics`), dispositivo `DESKTOP`, `MOBILE` ou `TABLET` (senão `other` ou `(invalid)`), tipo de conteúdo do sitemap e nível de permissão pelos enums documentados (senão `other` ou `(invalid)`), caminho de sitemap só com segmentos `^[A-Za-z0-9._-]{1,80}$` (segmento fora do padrão vira `:seg`, no máximo 8 segmentos, sem host nem query), datas em ISO estrito `AAAA-MM-DD` (senão ignoradas, ou `(invalid)` na `search_analytics`) e estados de indexação só como as classes de `coverageClass`. Texto de consulta e URL de página seguem as regras já descritas (nunca em snapshots).
+
+Chamadas à API por site em um snapshot com tudo ligado (padrão = só as quatro features sem configuração):
+
+| Item | Chamadas por snapshot |
+| --- | --- |
+| Séries mensais (já existentes) | 1 por mês do período |
+| Sondagem da data incompleta | 1 (só se o período termina nos últimos 10 dias) |
+| `devices` | 1 |
+| `countries` | 1 |
+| `GSC_TYPES` | 1 por tipo |
+| `GSC_BRAND_REGEX_*` | 3 |
+| `GSC_PAGE_GROUPS` | 2 a 4 (1 a 2 páginas de 25000 por janela, 2 janelas) |
+| `opportunities` | 4 a 8 (2 janelas de 7 dias, consulta e página) |
+| `sitemaps` | 1, mais 1 por sitemap index (até 20) |
+| `GSC_INSPECT_URLS` | até 20 inspeções (orçamento diário) |
+
+Rode um snapshot por dia: o limite de carga do Google (10 minutos e 1 dia) não tem número publicado e as consultas vão em sequência.
 
 ## Limites e segurança
 
@@ -101,7 +119,7 @@ Custo aproximado por site em um snapshot com tudo ligado: 1 consulta por mês do
 - Paginação com teto: páginas de 2500 linhas via `startRow`, no máximo 4 páginas por consulta. Se a última página vier cheia, a resposta traz `truncated: true` e uma nota. As séries do snapshot usam páginas de 25000 linhas, no máximo 2 (50000 linhas, o teto diário da API); ao bater o teto, os pontos ficam `partial` e a nota avisa.
 - O token fica em cache até 60 s antes de expirar. A chave privada, a assertion JWT e os tokens nunca são logados nem devolvidos: mensagens de erro passam por um redator.
 - Só leitura: o escopo do token é `webmasters.readonly`. O cliente tem allowlist por caminho: GET em `sites`, `sites/{site}` e `sitemaps`, e POST apenas em `searchAnalytics/query` e `urlInspection/index:inspect` (ambos são consultas, não alteram nada); qualquer outro método ou endereço é recusado antes de sair da máquina. Não existe envio nem remoção de sitemap, nem adição de site.
-- Sem estado em disco: o cache da URL Inspection vive na memória do processo.
+- Estado em disco só existe com `GSC_STATE_DIR` (orçamento e resultados da URL Inspection, sem URL nem texto do Google); sem ele tudo vive na memória do processo.
 
 ## Premissas não verificadas
 
@@ -109,7 +127,7 @@ Nada abaixo foi confirmado contra a API real (os testes usam `fetch` falso); cad
 
 - Se um usuário **Restrito** pode chamar a URL Inspection. Se responder 403, a inspeção fica `unavailable` e as séries `unknown`; nesse caso a decisão é dar permissão **Completa** à service account ou desligar a lista.
 - Se a consulta com `dataState: all` agrupada por data devolve `metadata.first_incomplete_date` para a service account; sem ele vale a regra de 3 dias.
-- Se os filtros `includingRegex` e `excludingRegex` aceitam a regex configurada (RE2, até 4096 caracteres); erro vira nota e a série de marca não sai.
+- Se os filtros `includingRegex` e `excludingRegex` aceitam a regex configurada (o Google executa em RE2; o servidor só checa tamanho e formato); erro vira nota e a série de marca não sai.
 - Se o sitemap index lista os filhos com `sitemapIndex` e se a quota de sitemaps (não publicada) aguenta o uso.
 - Latência da URL Inspection e janela de retenção de dados por hora (não usada aqui).
 - Estas séries exigem propriedade com tráfego; `webMultimodal` entrou em novembro de 2026 e pode não ter dados.

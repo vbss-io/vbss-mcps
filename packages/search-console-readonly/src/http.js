@@ -1,5 +1,3 @@
-import { messageOf } from "./util.js";
-
 export const MAX_RETRIES = 3;
 export const BASE_DELAY_MS = 1000;
 export const MAX_DELAY_MS = 60000;
@@ -69,16 +67,24 @@ export function parseJsonSafe(text) {
   }
 }
 
+const STATUS_CODE = /^[A-Z][A-Z_]{1,39}$/;
+
 export function createGoogleClient({ auth, fetchImpl, sleep = defaultSleep, now = () => Date.now() }) {
-  async function request(method, url, body) {
+  async function request(method, url, body, { retries = MAX_RETRIES, onAttempt = null } = {}) {
     assertAllowedRequest(method, url);
     let refreshed = false;
     for (;;) {
       const token = await auth.getToken();
       let response;
+      const attempt = onAttempt
+        ? async (target, init) => {
+            onAttempt();
+            return fetchImpl(target, init);
+          }
+        : fetchImpl;
       try {
         response = await fetchWithRetry(
-          fetchImpl,
+          attempt,
           url,
           {
             method,
@@ -89,10 +95,11 @@ export function createGoogleClient({ auth, fetchImpl, sleep = defaultSleep, now 
             },
             body: body === undefined ? undefined : JSON.stringify(body),
           },
-          { sleep, now }
+          { sleep, now, retries }
         );
       } catch (error) {
-        throw new GoogleApiError(`Google API request failed: ${auth.redact(messageOf(error))}`);
+        if (error?.budgetExhausted === true) throw error;
+        throw new GoogleApiError("Google API network error");
       }
       const text = await response.text();
       if (response.status === 401 && !refreshed) {
@@ -102,12 +109,8 @@ export function createGoogleClient({ auth, fetchImpl, sleep = defaultSleep, now 
       }
       const data = parseJsonSafe(text);
       if (!response.ok) {
-        const code = typeof data?.error?.status === "string" ? data.error.status : null;
-        const detail = data?.error?.message ?? (text ? text.slice(0, 300) : "no response body");
-        throw new GoogleApiError(
-          auth.redact(`Google API HTTP ${response.status}${code ? ` ${code}` : ""}: ${detail}`).slice(0, 600),
-          { status: response.status, code }
-        );
+        const code = STATUS_CODE.test(data?.error?.status ?? "") ? data.error.status : null;
+        throw new GoogleApiError(`Google API HTTP ${response.status}${code ? ` ${code}` : ""}`, { status: response.status, code });
       }
       return data ?? {};
     }

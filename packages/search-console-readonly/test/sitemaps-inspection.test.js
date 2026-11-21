@@ -199,7 +199,7 @@ test("other inspection failures are counted per URL and mark the series partial"
   const result = await collectInspection(env.ctx, ACME, URLS.slice(0, 4), "2026-11-18");
   assert.equal(result.series.find((entry) => entry.metric === "inspected_urls").points[0].value, 2);
   assert.equal(result.series.find((entry) => entry.metric === "inspected_urls").points[0].completeness, "partial");
-  assert.match(result.notes[0], /2 inspected URLs returned no index status/);
+  assert.match(result.notes[0], /2 URLs returned no index status today/);
   assert.equal(result.series.find((entry) => entry.metric === "days_since_last_crawl_max").points[0].value, 1);
 });
 
@@ -243,7 +243,7 @@ test("source_health reports the feature set and feature-detects sitemaps and URL
     extraConfig: {
       features: new Set(["sitemaps", "devices"]),
       types: ["image"],
-      pageGroups: new Map([["acme-site", [{ name: "g", regex: /x/ }]]]),
+      pageGroups: new Map([["acme-site", [{ name: "g", matches: () => false }]]]),
       brandRegexes: new Map([["acme-site", "acme"]]),
       inspectUrls: new Map([[ACME.siteUrl, URLS]]),
       allowRawQueries: true,

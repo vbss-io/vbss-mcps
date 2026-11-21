@@ -158,7 +158,7 @@ test("a failure without a status code is described without one", async () => {
     },
   });
   const snapshot = await collectSourceSnapshot(env.ctx, { from: "2026-10-01", to: "2026-10-31" });
-  assert.match(snapshot.notes[0], /query for 2026-10 failed \(no status\): Google API request failed: kaput/);
+  assert.match(snapshot.notes[0], /query for 2026-10 failed \(no status\): network error \(searchAnalytics\)$/);
 });
 
 test("snapshot rejects bad ranges and oversized spans before any API call", async () => {
@@ -273,7 +273,7 @@ test("source_health flags an unverified user and a failing query separately", as
   });
   const second = await collectSourceHealth(failingQuery.ctx);
   assert.equal(second.ok, false);
-  assert.match(second.problems[0], /query failed \(400\): Google API HTTP 400: bad request$/);
+  assert.match(second.problems[0], /query failed \(400\): search console error 400 \(searchAnalytics\)$/);
   assert.equal(second.details["acme-site.reportOk"], false);
 });
 

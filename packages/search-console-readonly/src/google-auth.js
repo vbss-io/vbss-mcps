@@ -1,7 +1,7 @@
 import { createPrivateKey, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fetchWithRetry, defaultSleep, parseJsonSafe } from "./http.js";
-import { messageOf, redactSecrets } from "./util.js";
+import { redactSecrets } from "./util.js";
 
 export const TOKEN_URL = "https://oauth2.googleapis.com/token";
 export const JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -106,18 +106,15 @@ export function createTokenProvider({
         { sleep, now: () => now().getTime() }
       );
     } catch (error) {
-      throw new GoogleAuthError(`Token exchange request failed: ${redact(messageOf(error))}`);
+      throw new GoogleAuthError("Token exchange network error");
     }
     const data = parseJsonSafe(await response.text());
     if (!response.ok) {
-      const code = typeof data?.error === "string" ? data.error : null;
-      const description = typeof data?.error_description === "string" ? data.error_description : null;
-      throw new GoogleAuthError(
-        redact(
-          `Token exchange failed (HTTP ${response.status}${code ? `, ${code}` : ""})${description ? `: ${description}` : ""}`
-        ),
-        { status: response.status, code }
-      );
+      const code = /^[a-z][a-z_]{1,39}$/.test(data?.error ?? "") ? data.error : null;
+      throw new GoogleAuthError(`Token exchange failed (HTTP ${response.status}${code ? `, ${code}` : ""})`, {
+        status: response.status,
+        code,
+      });
     }
     if (typeof data?.access_token !== "string" || data.access_token === "") {
       throw new GoogleAuthError("Token exchange returned no access_token", { status: response.status });

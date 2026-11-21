@@ -3,7 +3,9 @@ import { settingsOf } from "./config.js";
 import { addDays, formatDay, isPartialWindow, monthWindows, parseRange, partialThreshold } from "./dates.js";
 import { LAG_DAYS, fetchSearchRows, lagNote, siteUrlPath } from "./gsc.js";
 import { collectInspection, probeInspection } from "./inspection.js";
+import { isIsoDay, safePermissionLevel } from "./pii.js";
 import { collectSitemaps, listSitemaps } from "./sitemaps.js";
+import { GoogleAuthError } from "./google-auth.js";
 import { compareStrings, errorClass, messageOf, sha256, sortedDimensions } from "./util.js";
 
 export const CONTRACT_VERSION = 1;
@@ -18,7 +20,7 @@ const SNAPSHOT_METRICS = [
   { name: "position", unit: "position" },
 ];
 
-function failureProblem(ctx, site, step, error) {
+function failureProblem(ctx, site, step, error, resource) {
   const status = error?.status ?? null;
   const access = `add the service account ${ctx.auth.email} as a user of the property in Search Console (Settings > Users and permissions)`;
   let hint = "";
@@ -26,7 +28,7 @@ function failureProblem(ctx, site, step, error) {
   if (status === 404) {
     hint = `, the site URL must match the Search Console property exactly (URL-prefix ends with /) and ${access}`;
   }
-  return `${site.project} (${site.siteUrl}): ${step} failed (${status ?? "no status"})${hint}: ${messageOf(error)}`;
+  return `${site.project} (${site.siteUrl}): ${step} failed (${status ?? "no status"})${hint}: ${errorClass(error, resource)}`;
 }
 
 async function probeFeatures(ctx, site, today, facts) {
@@ -61,7 +63,7 @@ async function checkSite(ctx, site, today) {
   let permissionLevel = null;
   try {
     const info = await ctx.client.request("GET", siteUrlPath(site.siteUrl));
-    permissionLevel = info.permissionLevel ?? null;
+    permissionLevel = info.permissionLevel === undefined || info.permissionLevel === null ? null : safePermissionLevel(info.permissionLevel);
     facts[`${prefix}.permissionLevel`] = permissionLevel;
     if (permissionLevel === "siteUnverifiedUser") {
       problems.push(`${site.project} (${site.siteUrl}): the service account is an unverified user, no data is available`);
@@ -69,8 +71,8 @@ async function checkSite(ctx, site, today) {
   } catch (error) {
     facts[`${prefix}.reportOk`] = false;
     facts[`${prefix}.errorStatus`] = error?.status ?? null;
-    facts[`${prefix}.error`] = messageOf(error);
-    problems.push(failureProblem(ctx, site, "site lookup", error));
+    facts[`${prefix}.error`] = errorClass(error, "sites");
+    problems.push(failureProblem(ctx, site, "site lookup", error, "sites"));
     return { ok: false, facts, problems, latest: null, error };
   }
   try {
@@ -82,7 +84,7 @@ async function checkSite(ctx, site, today) {
     });
     let latest = null;
     for (const row of result.rows) {
-      if ((row.impressions ?? 0) > 0 && (latest === null || row.keys[0] > latest)) latest = row.keys[0];
+      if (isIsoDay(row.keys[0]) && (row.impressions ?? 0) > 0 && (latest === null || row.keys[0] > latest)) latest = row.keys[0];
     }
     facts[`${prefix}.reportOk`] = true;
     facts[`${prefix}.recentDays`] = result.rows.length;
@@ -92,8 +94,8 @@ async function checkSite(ctx, site, today) {
   } catch (error) {
     facts[`${prefix}.reportOk`] = false;
     facts[`${prefix}.errorStatus`] = error?.status ?? null;
-    facts[`${prefix}.error`] = messageOf(error);
-    problems.push(failureProblem(ctx, site, "query", error));
+    facts[`${prefix}.error`] = errorClass(error, "searchAnalytics");
+    problems.push(failureProblem(ctx, site, "query", error, "searchAnalytics"));
     return { ok: false, facts, problems, latest: null, error };
   }
 }
@@ -118,7 +120,7 @@ export async function collectSourceHealth(ctx) {
   } catch (error) {
     tokenOk = false;
     credentialState = error?.code === "invalid_grant" ? "expired" : "unknown";
-    problems.push(`token exchange failed: ${messageOf(error)}`);
+    problems.push(`token exchange failed: ${error instanceof GoogleAuthError ? messageOf(error) : "unexpected error"}`);
   }
   details.tokenOk = tokenOk;
   let latestDataAt = null;
@@ -252,7 +254,7 @@ export async function collectSourceSnapshot(ctx, { from, to }) {
           byMonth.set(window.key, { clicks: row.clicks, impressions: row.impressions, ctr: row.ctr, position: row.position });
         }
       } catch (error) {
-        notes.push(`${label}: query for ${window.key} failed (${error?.status ?? "no status"}): ${messageOf(error)}`);
+        notes.push(`${label}: query for ${window.key} failed (${error?.status ?? "no status"}): ${errorClass(error, "searchAnalytics")}`);
         failed = true;
         break;
       }

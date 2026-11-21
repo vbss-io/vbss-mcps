@@ -141,7 +141,7 @@ test("a persistent 401 fails after one refresh", async () => {
   assert.equal(env.apiCalls.length, 2);
 });
 
-test("API errors carry status, code and a redacted message", async () => {
+test("API errors carry status and code and never the Google free text", async () => {
   const env = createEnv({
     api: async () =>
       jsonResponse(403, {
@@ -154,23 +154,24 @@ test("API errors carry status, code and a redacted message", async () => {
   await assert.rejects(env.client.request("POST", URL_API, {}), (error) => {
     assert.equal(error.status, 403);
     assert.equal(error.code, "PERMISSION_DENIED");
-    assert.match(error.message, /^Google API HTTP 403 PERMISSION_DENIED: User not allowed/);
+    assert.equal(error.message, "Google API HTTP 403 PERMISSION_DENIED");
+    assert.ok(!error.message.includes("User not allowed"));
     assert.ok(!error.message.includes(TEST_TOKEN));
     assert.ok(!error.message.includes("PRIVATE KEY"));
     return true;
   });
 });
 
-test("non JSON error bodies are truncated and an empty body is described", async () => {
+test("non JSON error bodies are never echoed and an invalid status code is dropped", async () => {
   const long = "x".repeat(1000);
   const env = createEnv({ api: async () => new Response(long, { status: 400 }) });
   await assert.rejects(env.client.request("GET", URL_SITE), (error) => {
-    assert.ok(error.message.length <= 600);
+    assert.equal(error.message, "Google API HTTP 400");
     assert.equal(error.code, null);
     return true;
   });
-  const empty = createEnv({ api: async () => new Response("", { status: 400 }) });
-  await assert.rejects(empty.client.request("GET", URL_SITE), /no response body/);
+  const odd = createEnv({ api: async () => jsonResponse(400, { error: { status: "jane@example.test says hi", message: "x" } }) });
+  await assert.rejects(odd.client.request("GET", URL_SITE), (error) => error.message === "Google API HTTP 400" && error.code === null);
 });
 
 test("a thrown fetch error is wrapped without leaking secrets", async () => {
@@ -184,7 +185,7 @@ test("a thrown fetch error is wrapped without leaking secrets", async () => {
     sleep: async () => {},
   });
   await assert.rejects(client.request("GET", URL_SITE), (error) => {
-    assert.match(error.message, /Google API request failed: ECONNRESET/);
+    assert.equal(error.message, "Google API network error");
     assert.ok(!error.message.includes(TEST_TOKEN));
     return true;
   });

@@ -1,5 +1,5 @@
 import { siteUrlPath } from "./gsc.js";
-import { pagePath } from "./pii.js";
+import { safeContentType, safeSitemapPath } from "./pii.js";
 import { compareStrings, errorClass, numberOf } from "./util.js";
 
 export const MAX_CHILD_SITEMAPS = 20;
@@ -46,7 +46,7 @@ export async function collectSitemaps(ctx, site, today) {
   const series = [];
   const seen = new Set();
   for (const entry of entries) {
-    const sitemap = pagePath(entry.path);
+    const sitemap = safeSitemapPath(entry.path);
     if (seen.has(sitemap)) continue;
     seen.add(sitemap);
     const dims = { project: site.project, sitemap };
@@ -61,12 +61,16 @@ export async function collectSitemaps(ctx, site, today) {
         points: [point(today, typeof entry.isPending === "boolean" ? Number(entry.isPending) : null)],
       }
     );
+    const types = new Set();
     for (const content of [...(entry.contents ?? [])].sort((a, b) => compareStrings(String(a?.type), String(b?.type)))) {
       if (!content?.type) continue;
+      const contentType = safeContentType(content.type);
+      if (types.has(contentType)) continue;
+      types.add(contentType);
       series.push({
         metric: "sitemap_submitted_urls",
         unit: "urls",
-        dimensions: { ...dims, contentType: String(content.type) },
+        dimensions: { ...dims, contentType },
         points: [point(today, numberOf(content.submitted))],
       });
     }

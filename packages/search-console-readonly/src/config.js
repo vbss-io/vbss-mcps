@@ -1,4 +1,5 @@
-import { assertSafeRegex } from "./safe-regex.js";
+import path from "node:path";
+import { createGlobMatcher } from "./glob.js";
 
 export const SCOPE = "https://www.googleapis.com/auth/webmasters.readonly";
 
@@ -54,6 +55,7 @@ export const SNAPSHOT_FEATURES = ["devices", "countries", "opportunities", "site
 export const DEFAULT_MIN_IMPRESSIONS = 50;
 export const DEFAULT_MOVER_MIN_CLICKS = 5;
 export const MAX_INSPECT_PER_SITE = 20;
+export const MAX_BRAND_REGEX_LENGTH = 200;
 
 const GROUP_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const RESERVED_GROUP = "other";
@@ -104,25 +106,32 @@ export function parsePageGroups(value, sites) {
     const colon = raw.indexOf(":");
     const equals = raw.indexOf("=");
     if (colon === -1 || equals === -1 || equals < colon) {
-      throw new Error(`GSC_PAGE_GROUPS entry "${raw.slice(0, 40)}" must be project:name=regex`);
+      throw new Error(`GSC_PAGE_GROUPS entry "${raw.slice(0, 40)}" must be project:name=glob[,glob]`);
     }
     const projectName = raw.slice(0, colon);
     const name = raw.slice(colon + 1, equals).trim();
-    const source = raw.slice(equals + 1);
+    const globs = raw.slice(equals + 1).split(",").map((glob) => glob.trim());
     const site = findProject(sites, projectName);
     if (!site) throw new Error(`GSC_PAGE_GROUPS references project "${projectName}" which is not in GSC_SITES`);
     if (!GROUP_NAME.test(name) || name.toLowerCase() === RESERVED_GROUP) {
       throw new Error(`GSC_PAGE_GROUPS group name "${name}" is invalid (letters, digits, . _ - and not "${RESERVED_GROUP}")`);
     }
-    const regex = assertSafeRegex(source, `GSC_PAGE_GROUPS ${site.project}:${name}`);
+    const matches = createGlobMatcher(globs, `GSC_PAGE_GROUPS ${site.project}:${name}`);
     const list = groups.get(site.project) ?? [];
     if (list.some((group) => group.name === name)) {
       throw new Error(`GSC_PAGE_GROUPS lists ${site.project}:${name} more than once`);
     }
-    list.push({ name, regex });
+    list.push({ name, globs, matches });
     groups.set(site.project, list);
   }
   return groups;
+}
+
+export function validateBrandRegex(source, label) {
+  if (!source) throw new Error(`${label} is empty`);
+  if (source.length > MAX_BRAND_REGEX_LENGTH) throw new Error(`${label} is longer than ${MAX_BRAND_REGEX_LENGTH} characters`);
+  if (source.includes("\n") || source.includes("\r")) throw new Error(`${label} must be a single line`);
+  return source;
 }
 
 export function parseBrandRegexes(env, sites) {
@@ -134,7 +143,7 @@ export function parseBrandRegexes(env, sites) {
     if (!site) throw new Error(`${name} does not match any project in GSC_SITES (expected ${[...keys.keys()].map((key) => `GSC_BRAND_REGEX_${key}`).join(", ")})`);
     const source = String(value ?? "").trim();
     if (!source) continue;
-    assertSafeRegex(source, name);
+    validateBrandRegex(source, name);
     brands.set(site.project, source);
   }
   return brands;
@@ -172,6 +181,13 @@ export function parseInspectUrls(value, sites) {
   return urls;
 }
 
+function parseStateDir(value) {
+  const text = (value ?? "").trim();
+  if (!text) return null;
+  if (!path.isAbsolute(text)) throw new Error("GSC_STATE_DIR must be an absolute path");
+  return text;
+}
+
 export function loadConfig(env = process.env) {
   const credentialsPath = (env.GOOGLE_APPLICATION_CREDENTIALS ?? "").trim();
   if (!credentialsPath) {
@@ -189,6 +205,7 @@ export function loadConfig(env = process.env) {
     minImpressions: parsePositiveInteger(env.GSC_MIN_IMPRESSIONS, "GSC_MIN_IMPRESSIONS", DEFAULT_MIN_IMPRESSIONS),
     moverMinClicks: parsePositiveInteger(env.GSC_MOVER_MIN_CLICKS, "GSC_MOVER_MIN_CLICKS", DEFAULT_MOVER_MIN_CLICKS),
     allowRawQueries: (env.GSC_ALLOW_RAW_QUERIES ?? "").trim() === "1",
+    stateDir: parseStateDir(env.GSC_STATE_DIR),
   };
 }
 
@@ -202,5 +219,6 @@ export function settingsOf(config) {
     minImpressions: config.minImpressions ?? DEFAULT_MIN_IMPRESSIONS,
     moverMinClicks: config.moverMinClicks ?? DEFAULT_MOVER_MIN_CLICKS,
     allowRawQueries: config.allowRawQueries ?? false,
+    stateDir: config.stateDir ?? null,
   };
 }

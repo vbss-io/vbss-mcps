@@ -1,7 +1,7 @@
 import { settingsOf } from "./config.js";
 import { addDays, formatDay } from "./dates.js";
 import { fetchBulkRows, LAG_DAYS } from "./gsc.js";
-import { pagePath, stripPageUrl } from "./pii.js";
+import { isIsoDay, pagePath, safeCountry, safeDevice, stripPageUrl } from "./pii.js";
 import { compareStrings, errorClass, median } from "./util.js";
 
 export const WINDOW_DAYS = 28;
@@ -10,7 +10,7 @@ export const TOP_COUNTRIES = 5;
 export const POSITION_BUCKETS = ["1-3", "4-10", "11-20", "21+"];
 
 const DAY_MS = 86400000;
-const UNIT_BY_METRIC = { clicks: "clicks", impressions: "impressions", ctr: "ratio", position: "position" };
+const UNIT_BY_METRIC = { clicks: "clicks", impressions: "impressions", ctr: "ratio", position: "position", share: "ratio" };
 
 export function dayDiff(a, b) {
   return Math.round((b.getTime() - a.getTime()) / DAY_MS);
@@ -59,7 +59,7 @@ function dailyPoints(metric, days, byDay, anyRows, partialFrom, truncated) {
     const value = row ? (row[metric] ?? null) : null;
     if (value !== null) return { from: day, to: day, value, completeness };
     const countable = metric === "clicks" || metric === "impressions";
-    if (!row && anyRows && countable && day < partialFrom) return { from: day, to: day, value: 0, completeness };
+    if (!row && anyRows && countable && !truncated && day < partialFrom) return { from: day, to: day, value: 0, completeness };
     return { from: day, to: day, value: null, completeness: "unknown" };
   });
 }
@@ -70,9 +70,28 @@ function dailySeries(project, extraDimensions, metrics, days, byDay, anyRows, pa
   );
 }
 
+function foldRows(rows, index, normalize) {
+  const merged = new Map();
+  for (const row of rows) {
+    const key = normalize(row.keys[index]);
+    const id = `${row.keys[0]}|${key}`;
+    const existing = merged.get(id);
+    if (!existing) {
+      merged.set(id, { ...row, keys: row.keys.map((value, position) => (position === index ? key : value)) });
+      continue;
+    }
+    existing.clicks = existing.clicks === null || row.clicks === null ? null : existing.clicks + row.clicks;
+    existing.impressions = existing.impressions === null || row.impressions === null ? null : existing.impressions + row.impressions;
+    existing.ctr = null;
+    existing.position = null;
+  }
+  return [...merged.values()];
+}
+
 function groupByDay(rows, dimensionIndex) {
   const groups = new Map();
   for (const row of rows) {
+    if (!isIsoDay(row.keys[0])) continue;
     const key = dimensionIndex === null ? "" : row.keys[dimensionIndex];
     const byDay = groups.get(key) ?? new Map();
     byDay.set(row.keys[0], row);
@@ -105,7 +124,7 @@ export async function collectDevices(ctx, site, windows, partialFrom) {
   if (!result) return { series: [], notes };
   notes.push(...truncationNote(label, "device", result));
   const out = [];
-  const byDevice = groupByDay(result.rows, 1);
+  const byDevice = groupByDay(foldRows(result.rows, 1, safeDevice), 1);
   for (const device of [...byDevice.keys()].sort(compareStrings)) {
     out.push(
       ...dailySeries(site.project, { device }, ["clicks", "impressions"], windows.days, byDevice.get(device), true, partialFrom, result.truncated)
@@ -120,22 +139,24 @@ export async function collectCountries(ctx, site, windows, partialFrom) {
   const result = await guarded(notes, label, "country", () => fetchDaily(ctx, site, windows, { dimensions: ["date", "country"] }));
   if (!result) return { series: [], notes };
   notes.push(...truncationNote(label, "country", result));
+  const rows = foldRows(result.rows, 1, safeCountry);
   const totals = new Map();
-  for (const row of result.rows) {
+  for (const row of rows) {
+    if (row.keys[1] === "other") continue;
     totals.set(row.keys[1], (totals.get(row.keys[1]) ?? 0) + (row.impressions ?? 0));
   }
   const ranked = [...totals.entries()].sort((a, b) => b[1] - a[1] || compareStrings(a[0], b[0])).map(([country]) => country);
   const top = ranked.slice(0, TOP_COUNTRIES);
-  const byCountry = groupByDay(result.rows, 1);
+  const byCountry = groupByDay(rows, 1);
   const out = [];
   for (const country of [...top].sort(compareStrings)) {
     out.push(
-      ...dailySeries(site.project, { country }, ["clicks", "impressions"], windows.days, byCountry.get(country), true, partialFrom, result.truncated)
+      ...dailySeries(site.project, { country }, ["clicks", "impressions"], windows.days, byCountry.get(country) ?? new Map(), true, partialFrom, result.truncated)
     );
   }
-  if (ranked.length > top.length) {
+  if (rows.some((row) => !top.includes(row.keys[1]))) {
     const otherByDay = new Map();
-    for (const row of result.rows) {
+    for (const row of rows) {
       if (top.includes(row.keys[1])) continue;
       const acc = otherByDay.get(row.keys[0]) ?? { clicks: 0, impressions: 0 };
       acc.clicks += row.clicks ?? 0;
@@ -173,6 +194,10 @@ export async function collectTypes(ctx, site, windows, partialFrom, types) {
   return { series: out, notes };
 }
 
+function shareSeries(entry) {
+  return { ...entry, metric: "unlisted_share", unit: "ratio" };
+}
+
 async function dailyMap(ctx, site, windows, filters) {
   const result = await fetchDaily(ctx, site, windows, { dimensions: ["date"], filters });
   return { byDay: groupByDay(result.rows, null).get("") ?? new Map(), truncated: result.truncated, hasRows: result.rows.length > 0 };
@@ -190,6 +215,7 @@ export async function collectBrand(ctx, site, windows, partialFrom, regex) {
   const truncated = loaded.total.truncated || loaded.branded.truncated || loaded.nonBranded.truncated;
   if (truncated) notes.push(`${label}: brand rows hit the cap, values are partial`);
   const unlisted = new Map();
+  const share = new Map();
   let negative = false;
   for (const [day, total] of loaded.total.byDay) {
     const branded = loaded.branded.byDay.get(day);
@@ -201,6 +227,8 @@ export async function collectBrand(ctx, site, windows, partialFrom, regex) {
       entry[metric] = value < 0 ? null : value;
     }
     unlisted.set(day, entry);
+    const totalImpressions = total.impressions ?? 0;
+    share.set(day, { share: entry.impressions !== null && totalImpressions > 0 ? entry.impressions / totalImpressions : null });
   }
   if (negative) notes.push(`${label}: branded plus non-branded exceeded the property total on some days, unlisted is unknown there`);
   const out = [];
@@ -212,6 +240,7 @@ export async function collectBrand(ctx, site, windows, partialFrom, regex) {
   for (const [brand, byDay, anyRows] of parts) {
     out.push(...dailySeries(site.project, { brand }, ["clicks", "impressions"], windows.days, byDay, anyRows, partialFrom, truncated));
   }
+  out.push(...dailySeries(site.project, {}, ["share"], windows.days, share, false, partialFrom, truncated).map(shareSeries));
   notes.push(`${label}: branded and non-branded use the configured regex and drop anonymized queries, unlisted is the property total minus both`);
   return { series: out, notes };
 }
@@ -255,7 +284,7 @@ export function aggregateQueries(rows) {
 export function assignGroup(url, groups) {
   const path = pagePath(url);
   for (const group of groups) {
-    if (group.regex.test(path)) return group.name;
+    if (group.matches(path)) return group.name;
   }
   return "other";
 }
@@ -299,7 +328,7 @@ export async function collectGroups(ctx, site, windows, partialFrom, groups) {
   const notes = [];
   const names = [...groups.map((group) => group.name), "other"];
   const frames = [
-    { window: windows.previous, partial: false },
+    { window: windows.previous, partial: windows.previous.to >= partialFrom },
     { window: windows.current, partial: windows.current.to >= partialFrom },
   ];
   const summaries = [];

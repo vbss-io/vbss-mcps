@@ -13,7 +13,11 @@ import {
   summarizePositionBuckets,
 } from "../src/analytics.js";
 import { collectSourceSnapshot } from "../src/source.js";
+import { createGlobMatcher } from "../src/glob.js";
 import { createEnv, jsonResponse, TEST_TOKEN } from "./helpers.js";
+
+const glob = (pattern) => createGlobMatcher([pattern], "g");
+
 
 const ACME = { siteUrl: "https://www.acme.test/", project: "acme-site" };
 const PERIOD = { from: "2026-11-01", to: "2026-11-18" };
@@ -225,8 +229,8 @@ const PAGES_PREV = [row(["https://www.acme.test/games/zelda"], 8, 80, 0.1, 4), r
 
 test("page groups aggregate by regex without emitting URLs and compare with the previous window", async () => {
   const groups = [
-    { name: "game", regex: /^\/games\/[^/]+$/ },
-    { name: "home", regex: /^\/$/ },
+    { name: "game", matches: glob("/games/*") },
+    { name: "home", matches: glob("/") },
   ];
   const env = make(
     { pageGroups: new Map([["acme-site", groups]]) },
@@ -256,7 +260,7 @@ test("page groups aggregate by regex without emitting URLs and compare with the 
 });
 
 test("page group points are unknown when a window has no rows or fails, and partial when truncated", async () => {
-  const groups = [{ name: "game", regex: /^\/games\// }];
+  const groups = [{ name: "game", matches: glob("/games/**") }];
   const empty = make(
     { pageGroups: new Map([["acme-site", groups]]) },
     baseApi((call) => ({ rows: call.body.startDate === "2026-11-01" ? PAGES_NOW : [] }))
@@ -414,7 +418,7 @@ test("a failing site gets no enrichment calls and series stay sorted determinist
 });
 
 test("all features together keep the base series and stay revision stable", async () => {
-  const groups = [{ name: "game", regex: /^\/games\// }];
+  const groups = [{ name: "game", matches: glob("/games/**") }];
   const config = {
     features: new Set(["devices", "countries", "opportunities", "sitemaps"]),
     types: ["image"],
@@ -448,7 +452,7 @@ test("pure helpers: windows, buckets, grouping and aggregation", () => {
   assert.deepEqual([positionBucket(0.4), positionBucket(3.4), positionBucket(10.4), positionBucket(20.4), positionBucket(20.6)], ["1-3", "1-3", "4-10", "11-20", "21+"]);
   assert.equal(positionBucket(7), "4-10");
   assert.equal(positionBucket(15), "11-20");
-  const groups = [{ name: "game", regex: /^\/games\// }];
+  const groups = [{ name: "game", matches: glob("/games/**") }];
   assert.equal(assignGroup("https://www.acme.test/games/x?y=1", groups), "game");
   assert.equal(assignGroup("https://www.acme.test/blog", groups), "other");
   const pages = aggregatePages([row(["https://www.acme.test/games/x?a=1"], 1, 10, 0.1, 2), row(["https://www.acme.test/games/x#b"], 3, 30, 0.1, 4), row([""], 1, 1)]);
@@ -462,4 +466,64 @@ test("pure helpers: windows, buckets, grouping and aggregation", () => {
   assert.equal(summarizePositionBuckets(zero.entities).get("1-3"), 0);
   assert.deepEqual(summarizeOpportunities(new Map(), 50), { count: 0, impressions: 0, missedClicks: 0 });
   assert.deepEqual(summarizeMovers(new Map(), new Map(), { minImpressions: 1, minClicks: 1 }), { up: 0, down: 0 });
+});
+
+test("unlisted_share is the unlisted impressions over the property total and unknown without totals", async () => {
+  const env = make(
+    { brandRegexes: new Map([["acme-site", "acme"]]) },
+    baseApi((call) => {
+      const filter = call.body.dimensionFilterGroups?.[0]?.filters?.[0];
+      if (!filter) return { rows: dailyRows(null, (day) => (day === "2026-11-02" ? [{ clicks: 0, impressions: 0 }] : [{ clicks: 10, impressions: 100 }])) };
+      const impressions = filter.operator === "includingRegex" ? 40 : 50;
+      return { rows: dailyRows(null, () => [{ clicks: 1, impressions }]) };
+    })
+  );
+  const snapshot = await collectSourceSnapshot(env.ctx, PERIOD);
+  const share = find(snapshot, "unlisted_share", { project: "acme-site" });
+  assert.equal(share.unit, "ratio");
+  assert.deepEqual(Object.keys(share.dimensions), ["project"]);
+  assert.deepEqual(share.points[0], { from: "2026-11-01", to: "2026-11-01", value: 0.1, completeness: "complete" });
+  assert.deepEqual(share.points[1], { from: "2026-11-02", to: "2026-11-02", value: null, completeness: "unknown" });
+  assert.deepEqual(share.points[17], { from: "2026-11-18", to: "2026-11-18", value: null, completeness: "unknown" });
+  assert.equal(share.points[16].completeness, "partial");
+  assert.ok(share.points.every((point) => point.value === null || (point.value >= 0 && point.value <= 1)));
+  assert.equal(find(snapshot, "impressions", { brand: "unlisted" }).points[0].value, 10);
+});
+
+test("truncated daily results never turn missing days into zeros", async () => {
+  const env = make(
+    { features: new Set(["devices"]) },
+    baseApi(() => ({ rows: Array.from({ length: 25000 }, () => row(["2026-11-01", "DESKTOP"], 1, 2)) }))
+  );
+  const snapshot = await collectSourceSnapshot(env.ctx, PERIOD);
+  const desktop = find(snapshot, "clicks", { device: "DESKTOP" });
+  assert.equal(desktop.points[0].completeness, "partial");
+  assert.deepEqual(desktop.points[3], { from: "2026-11-04", to: "2026-11-04", value: null, completeness: "unknown" });
+  assert.ok(desktop.points.slice(1).every((point) => point.value === null));
+  assert.ok(snapshot.notes.some((note) => /device rows hit the cap/.test(note)));
+});
+
+test("the previous page group window is partial when it overlaps the partial threshold", async () => {
+  const groups = [{ name: "game", matches: glob("/games/**") }];
+  const env = make(
+    { pageGroups: new Map([["acme-site", groups]]) },
+    async (call) => {
+      if (call.body.dimensions.length === 0) return { rows: [row([], 1, 2)] };
+      if (call.body.rowLimit === 12) return { rows: [], metadata: { first_incomplete_date: "2026-10-20" } };
+      return { rows: call.body.startDate === "2026-11-01" ? PAGES_NOW : PAGES_PREV };
+    }
+  );
+  const snapshot = await collectSourceSnapshot(env.ctx, PERIOD);
+  const points = find(snapshot, "clicks", { pageGroup: "game" }).points;
+  assert.deepEqual(points.map((point) => point.completeness), ["partial", "partial"]);
+  const early = make(
+    { pageGroups: new Map([["acme-site", groups]]) },
+    async (call) => {
+      if (call.body.dimensions.length === 0) return { rows: [row([], 1, 2)] };
+      if (call.body.rowLimit === 12) return { rows: [], metadata: { first_incomplete_date: "2026-11-10" } };
+      return { rows: call.body.startDate === "2026-11-01" ? PAGES_NOW : PAGES_PREV };
+    }
+  );
+  const second = await collectSourceSnapshot(early.ctx, PERIOD);
+  assert.deepEqual(find(second, "clicks", { pageGroup: "game" }).points.map((point) => point.completeness), ["complete", "partial"]);
 });

@@ -1,6 +1,6 @@
 import { normalizeSiteUrl, settingsOf, SEARCH_TYPES } from "./config.js";
 import { addDays, formatDay, parseRange } from "./dates.js";
-import { redactQuery, resolveQueryTextMode, stripPageUrl } from "./pii.js";
+import { INVALID, isIsoDay, redactQuery, resolveQueryTextMode, safeCountry, safeDay, safeDevice, stripPageUrl } from "./pii.js";
 import { numberOf } from "./util.js";
 
 export const ALLOWED_DIMENSIONS = ["query", "page", "date", "country", "device"];
@@ -105,9 +105,8 @@ export async function fetchSearchRows(
     );
     pages += 1;
     const incomplete = data.metadata?.first_incomplete_date;
-    if (typeof incomplete === "string" && /^\d{4}-\d{2}-\d{2}/.test(incomplete)) {
-      const day = incomplete.slice(0, 10);
-      if (firstIncompleteDate === null || day < firstIncompleteDate) firstIncompleteDate = day;
+    if (isIsoDay(incomplete) && (firstIncompleteDate === null || incomplete < firstIncompleteDate)) {
+      firstIncompleteDate = incomplete;
     }
     const received = data.rows ?? [];
     const batch = received.slice(0, size);
@@ -160,6 +159,12 @@ function shapeRows(rows, dimensions, mode, minImpressions) {
   for (const row of rows) {
     const keys = [...row.keys];
     if (pageIndex !== -1) keys[pageIndex] = stripPageUrl(keys[pageIndex]);
+    const dateIndex = dimensions.indexOf("date");
+    const countryIndex = dimensions.indexOf("country");
+    const deviceIndex = dimensions.indexOf("device");
+    if (dateIndex !== -1) keys[dateIndex] = safeDay(keys[dateIndex]);
+    if (countryIndex !== -1) keys[countryIndex] = safeCountry(keys[countryIndex], INVALID);
+    if (deviceIndex !== -1) keys[deviceIndex] = safeDevice(keys[deviceIndex], INVALID);
     if (queryIndex !== -1 && mode !== "none") {
       if ((row.impressions ?? 0) < minImpressions) {
         suppressed += 1;

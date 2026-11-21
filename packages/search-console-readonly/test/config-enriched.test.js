@@ -3,13 +3,15 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_MIN_IMPRESSIONS,
   loadConfig,
+  MAX_BRAND_REGEX_LENGTH,
   parseBrandRegexes,
   parseInspectUrls,
   parsePageGroups,
   settingsOf,
   siteKey,
+  validateBrandRegex,
 } from "../src/config.js";
-import { assertSafeRegex, MAX_REGEX_LENGTH } from "../src/safe-regex.js";
+import { compileGlob, createGlobMatcher, MAX_GLOB_LENGTH } from "../src/glob.js";
 import { MAX_REDACTED_LENGTH, pagePath, redactQuery, resolveQueryTextMode, stripPageUrl } from "../src/pii.js";
 import { errorClass, median, numberOf, sortedDimensions } from "../src/util.js";
 
@@ -62,49 +64,93 @@ test("numeric settings are validated and the raw switch only accepts 1", () => {
   assert.throws(() => loadConfig({ ...BASE, GSC_MOVER_MIN_CLICKS: "abc" }), /GSC_MOVER_MIN_CLICKS must be a positive integer/);
 });
 
-test("GSC_PAGE_GROUPS parses groups per project with validated regexes", () => {
-  const groups = parsePageGroups("acme-site:game=^/games/[^/]+$; ACME-SITE:home=^/$ ;globex-app:blog=^/blog/", SITES);
-  assert.deepEqual(
-    groups.get("acme-site").map((group) => group.name),
-    ["game", "home"]
-  );
-  assert.equal(groups.get("acme-site")[0].regex.test("/games/zelda"), true);
-  assert.equal(groups.get("acme-site")[0].regex.test("/games/zelda/extra"), false);
-  assert.equal(groups.get("globex-app")[0].regex.test("/blog/post"), true);
+test("GSC_PAGE_GROUPS parses glob groups per project", () => {
+  const groups = parsePageGroups("acme-site:game=/games/*; ACME-SITE:home=/,/index ;globex-app:blog=/blog/**", SITES);
+  assert.deepEqual(groups.get("acme-site").map((group) => [group.name, group.globs]), [
+    ["game", ["/games/*"]],
+    ["home", ["/", "/index"]],
+  ]);
+  assert.equal(groups.get("acme-site")[0].matches("/games/zelda"), true);
+  assert.equal(groups.get("acme-site")[0].matches("/games/zelda/extra"), false);
+  assert.equal(groups.get("globex-app")[0].matches("/blog/a/b"), true);
   assert.equal(parsePageGroups("", SITES).size, 0);
-  assert.equal(loadConfig({ ...BASE, GSC_PAGE_GROUPS: "acme-site:game=^/g/" }).pageGroups.get("acme-site").length, 1);
+  assert.equal(loadConfig({ ...BASE, GSC_PAGE_GROUPS: "acme-site:game=/g/*" }).pageGroups.get("acme-site").length, 1);
 });
 
-test("GSC_PAGE_GROUPS rejects malformed entries at startup", () => {
-  assert.throws(() => parsePageGroups("acme-site", SITES), /must be project:name=regex/);
-  assert.throws(() => parsePageGroups("acme-site=x:y", SITES), /must be project:name=regex/);
-  assert.throws(() => parsePageGroups("nope:game=^/", SITES), /project "nope" which is not in GSC_SITES/);
-  assert.throws(() => parsePageGroups("acme-site:other=^/", SITES), /group name "other" is invalid/);
-  assert.throws(() => parsePageGroups("acme-site:bad name=^/", SITES), /group name "bad name" is invalid/);
-  assert.throws(() => parsePageGroups("acme-site:game=^/(?=x)", SITES), /not RE2-safe/);
-  assert.throws(() => parsePageGroups("acme-site:game=^/a;acme-site:game=^/b", SITES), /more than once/);
-  assert.throws(() => parsePageGroups("acme-site:game=", SITES), /is empty/);
+test("GSC_PAGE_GROUPS rejects malformed entries and regex syntax at startup", () => {
+  assert.throws(() => parsePageGroups("acme-site", SITES), /must be project:name=glob/);
+  assert.throws(() => parsePageGroups("acme-site=x:y", SITES), /must be project:name=glob/);
+  assert.throws(() => parsePageGroups("nope:game=/", SITES), /project "nope" which is not in GSC_SITES/);
+  assert.throws(() => parsePageGroups("acme-site:other=/", SITES), /group name "other" is invalid/);
+  assert.throws(() => parsePageGroups("acme-site:bad name=/", SITES), /group name "bad name" is invalid/);
+  assert.throws(() => parsePageGroups("acme-site:game=/a;acme-site:game=/b", SITES), /more than once/);
+  assert.throws(() => parsePageGroups("acme-site:game=", SITES), /empty glob/);
+  assert.throws(() => parsePageGroups("acme-site:game=games/*", SITES), /must start with \//);
+  assert.throws(() => parsePageGroups("acme-site:game=/games/(a|b)+", SITES), /unsupported character/);
+  assert.throws(() => parsePageGroups("acme-site:game=/games/[a-z]", SITES), /unsupported character/);
+  assert.throws(() => parsePageGroups("acme-site:game=/games/a**", SITES), /whole path segment/);
 });
 
-test("assertSafeRegex blocks backtracking constructs, long and invalid patterns", () => {
-  assert.ok(assertSafeRegex("^/games/[a-z]+$", "r") instanceof RegExp);
-  for (const bad of ["(?=a)", "(?!a)", "(?<=a)", "(?<!a)", "(a)\\1", "(?<n>a)\\k<n>", "(a+)+", "(a*)*", "(a+)*", "(ab){2,}+"]) {
-    assert.throws(() => assertSafeRegex(bad, "r"), /not RE2-safe/, bad);
-  }
-  assert.throws(() => assertSafeRegex("a".repeat(MAX_REGEX_LENGTH + 1), "r"), /longer than 4096/);
-  assert.throws(() => assertSafeRegex("(", "r"), /not a valid regular expression/);
-  assert.throws(() => assertSafeRegex(undefined, "r"), /r is empty/);
+test("glob matching: * stays in a segment, ** crosses segments, literals are exact", () => {
+  const match = (glob, path) => createGlobMatcher([glob], "g")(path);
+  assert.equal(match("/", "/"), true);
+  assert.equal(match("/", "/a"), false);
+  assert.equal(match("/games/*", "/games/zelda"), true);
+  assert.equal(match("/games/*", "/games/zelda/dlc"), false);
+  assert.equal(match("/games/*", "/games"), false);
+  assert.equal(match("/games/**", "/games"), true);
+  assert.equal(match("/games/**", "/games/a/b/c"), true);
+  assert.equal(match("/**/edit", "/a/b/edit"), true);
+  assert.equal(match("/**/edit", "/edit"), true);
+  assert.equal(match("/**/edit", "/a/b/edit/x"), false);
+  assert.equal(match("/a/**/**/z", "/a/x/y/z"), true);
+  assert.equal(match("/g-*-x", "/g-1-x"), true);
+  assert.equal(match("/g-*-x", "/g-1-y"), false);
+  assert.equal(match("/*a*b*", "/xxaxxbxx"), true);
+  assert.equal(match("/*a*b*", "/xxbxxaxx"), false);
+  assert.equal(match("/(a+)+$", "/(a+)+$"), true);
+  assert.equal(match("/Games", "/games"), false);
+  assert.equal(createGlobMatcher(["/a", "/b/*"], "g")("/b/c"), true);
+  assert.equal(createGlobMatcher(["/a"], "g")(undefined), false);
+  assert.throws(() => createGlobMatcher([], "g"), /at least one glob/);
+  assert.throws(() => createGlobMatcher(Array.from({ length: 21 }, (_, index) => `/a${index}`), "g"), /more than 20 globs/);
+  assert.throws(() => compileGlob(`/${"a".repeat(MAX_GLOB_LENGTH)}`, "g"), /longer than 200/);
 });
 
-test("GSC_BRAND_REGEX_<SITEKEY> maps to projects and rejects unknown keys", () => {
+test("glob matching stays fast on very long paths and adversarial globs", () => {
+  const started = process.hrtime.bigint();
+  const longSegment = `/${"a".repeat(200000)}!`;
+  const manySegments = `${"/a".repeat(50000)}/b`;
+  const adversarial = ["/*a*a*a*a*a*a*a*a*b", "/**/a/**/a/**/a/**/c", "/(a+)+$", "/a*a*a*a*a*a*a*a*a*a*c"];
+  const matcher = createGlobMatcher(adversarial, "g");
+  assert.equal(matcher(longSegment), false);
+  assert.equal(matcher(manySegments), false);
+  assert.equal(matcher(`/${"a".repeat(1000)}`), false);
+  const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
+  assert.ok(elapsedMs < 2000, `took ${elapsedMs}ms`);
+});
+
+test("GSC_BRAND_REGEX_<SITEKEY> maps to projects, is never compiled locally and only length and shape are checked", () => {
   assert.equal(siteKey("acme-site"), "ACME_SITE");
   assert.equal(siteKey("Globex App.v2"), "GLOBEX_APP_V2");
-  const brands = parseBrandRegexes({ GSC_BRAND_REGEX_ACME_SITE: "acme|acmé", GSC_BRAND_REGEX_GLOBEX_APP: "  ", OTHER: "x" }, SITES);
-  assert.equal(brands.get("acme-site"), "acme|acmé");
+  const brands = parseBrandRegexes({ GSC_BRAND_REGEX_ACME_SITE: "(?i)acme|acmé", GSC_BRAND_REGEX_GLOBEX_APP: "  ", OTHER: "x" }, SITES);
+  assert.equal(brands.get("acme-site"), "(?i)acme|acmé");
   assert.equal(brands.has("globex-app"), false);
+  assert.equal(parseBrandRegexes({ GSC_BRAND_REGEX_ACME_SITE: "(a+)+$" }, SITES).get("acme-site"), "(a+)+$");
+  assert.equal(parseBrandRegexes({ GSC_BRAND_REGEX_ACME_SITE: "a".repeat(MAX_BRAND_REGEX_LENGTH) }, SITES).size, 1);
   assert.throws(() => parseBrandRegexes({ GSC_BRAND_REGEX_NOPE: "x" }, SITES), /does not match any project.*GSC_BRAND_REGEX_ACME_SITE/);
-  assert.throws(() => parseBrandRegexes({ GSC_BRAND_REGEX_ACME_SITE: "(?=x)" }, SITES), /not RE2-safe/);
+  assert.throws(() => parseBrandRegexes({ GSC_BRAND_REGEX_ACME_SITE: "a".repeat(MAX_BRAND_REGEX_LENGTH + 1) }, SITES), /longer than 200/);
+  assert.throws(() => parseBrandRegexes({ GSC_BRAND_REGEX_ACME_SITE: "a\nb" }, SITES), /single line/);
+  assert.throws(() => parseBrandRegexes({ GSC_BRAND_REGEX_ACME_SITE: "a\rb" }, SITES), /single line/);
+  assert.throws(() => validateBrandRegex("", "x"), /x is empty/);
   assert.equal(loadConfig({ ...BASE, GSC_BRAND_REGEX_ACME_SITE: "acme" }).brandRegexes.get("acme-site"), "acme");
+});
+
+test("GSC_STATE_DIR must be absolute and defaults to unset", () => {
+  assert.equal(loadConfig(BASE).stateDir, null);
+  assert.equal(loadConfig({ ...BASE, GSC_STATE_DIR: process.cwd() }).stateDir, process.cwd());
+  assert.throws(() => loadConfig({ ...BASE, GSC_STATE_DIR: "relative/dir" }), /GSC_STATE_DIR must be an absolute path/);
+  assert.equal(settingsOf({ sites: SITES }).stateDir, null);
 });
 
 test("GSC_INSPECT_URLS assigns URLs to the longest matching property and enforces the per-site cap", () => {

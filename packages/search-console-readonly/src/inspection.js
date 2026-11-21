@@ -1,11 +1,72 @@
-import { MAX_INSPECT_PER_SITE } from "./config.js";
+import { createHash, randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { MAX_INSPECT_PER_SITE, settingsOf } from "./config.js";
 import { errorClass, median } from "./util.js";
 
 export const INSPECT_URL = "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect";
 export const COVERAGE_CLASSES = ["crawled_not_indexed", "discovered_not_indexed", "blocked", "error", "other"];
+export const STATE_KEEP_DAYS = 7;
 
 const DAY_MS = 86400000;
+const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const caches = new WeakMap();
+const pruned = new Set();
+
+export class BudgetExhaustedError extends Error {
+  constructor() {
+    super("url inspection call budget reached");
+    this.name = "BudgetExhaustedError";
+    this.budgetExhausted = true;
+  }
+}
+
+const shortHash = (value) => createHash("sha256").update(value).digest("hex").slice(0, 16);
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(value), "utf8");
+  fs.renameSync(temp, file);
+}
+
+function claimSlot(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    for (let slot = 1; slot <= MAX_INSPECT_PER_SITE; slot++) {
+      try {
+        fs.closeSync(fs.openSync(path.join(dir, `slot-${slot}`), "wx"));
+        return true;
+      } catch (error) {
+        if (error?.code !== "EEXIST") return false;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function pruneOldDays(siteDir, day) {
+  if (pruned.has(siteDir)) return;
+  pruned.add(siteDir);
+  try {
+    const cutoff = new Date(Date.parse(`${day}T00:00:00Z`) - STATE_KEEP_DAYS * DAY_MS).toISOString().slice(0, 10);
+    for (const name of fs.readdirSync(siteDir)) {
+      if (DAY_PATTERN.test(name) && name < cutoff) fs.rmSync(path.join(siteDir, name), { recursive: true, force: true });
+    }
+  } catch {
+    return;
+  }
+}
 
 function cacheFor(ctx, siteUrl, day) {
   let all = caches.get(ctx);
@@ -16,10 +77,58 @@ function cacheFor(ctx, siteUrl, day) {
   const key = `${siteUrl}|${day}`;
   let entry = all.get(key);
   if (!entry) {
-    entry = { results: new Map(), unavailable: null, failed: 0 };
+    const { stateDir } = settingsOf(ctx.config);
+    const siteDir = stateDir ? path.join(stateDir, "inspect", shortHash(siteUrl)) : null;
+    entry = { results: new Map(), unavailable: null, calls: 0, dir: siteDir ? path.join(siteDir, day) : null };
+    if (siteDir) pruneOldDays(siteDir, day);
     all.set(key, entry);
   }
   return entry;
+}
+
+function known(entry, url) {
+  if (entry.results.has(url)) return entry.results.get(url);
+  if (!entry.dir) return null;
+  const stored = readJson(path.join(entry.dir, `result-${shortHash(url)}.json`));
+  if (stored === null || typeof stored !== "object") return null;
+  entry.results.set(url, stored);
+  return stored;
+}
+
+function remember(entry, url, value) {
+  entry.results.set(url, value);
+  if (!entry.dir) return;
+  try {
+    writeJson(path.join(entry.dir, `result-${shortHash(url)}.json`), value);
+  } catch {
+    return;
+  }
+}
+
+function unavailableReason(entry) {
+  if (entry.unavailable) return entry.unavailable;
+  if (!entry.dir) return null;
+  const stored = readJson(path.join(entry.dir, "unavailable.json"));
+  if (typeof stored?.reason !== "string") return null;
+  entry.unavailable = stored.reason;
+  return entry.unavailable;
+}
+
+function markUnavailable(entry, reason) {
+  entry.unavailable = reason;
+  if (!entry.dir) return;
+  try {
+    writeJson(path.join(entry.dir, "unavailable.json"), { reason });
+  } catch {
+    return;
+  }
+}
+
+function takeSlot(entry) {
+  if (entry.dir) return claimSlot(entry.dir);
+  if (entry.calls >= MAX_INSPECT_PER_SITE) return false;
+  entry.calls += 1;
+  return true;
 }
 
 export function classifyCoverage(status) {
@@ -47,24 +156,33 @@ export function summarizeInspection(data, nowMs) {
 }
 
 export async function inspectSite(ctx, site, urls, day) {
-  const cache = cacheFor(ctx, site.siteUrl, day);
-  for (const url of urls.slice(0, MAX_INSPECT_PER_SITE)) {
-    if (cache.results.size >= MAX_INSPECT_PER_SITE || cache.unavailable) break;
-    if (cache.results.has(url)) continue;
+  const entry = cacheFor(ctx, site.siteUrl, day);
+  const list = urls.slice(0, MAX_INSPECT_PER_SITE);
+  const onAttempt = () => {
+    if (!takeSlot(entry)) throw new BudgetExhaustedError();
+  };
+  for (const url of list) {
+    if (unavailableReason(entry)) break;
+    if (known(entry, url)) continue;
     try {
-      const data = await ctx.client.request("POST", INSPECT_URL, { inspectionUrl: url, siteUrl: site.siteUrl });
-      const summary = summarizeInspection(data, ctx.now().getTime());
-      if (summary) cache.results.set(url, summary);
-      else cache.failed += 1;
+      const data = await ctx.client.request("POST", INSPECT_URL, { inspectionUrl: url, siteUrl: site.siteUrl }, { retries: 0, onAttempt });
+      remember(entry, url, summarizeInspection(data, ctx.now().getTime()) ?? { failed: true });
     } catch (error) {
+      if (error?.budgetExhausted === true) break;
       if (error?.status === 401 || error?.status === 403 || error?.status === 429) {
-        cache.unavailable = errorClass(error, "urlInspection");
-      } else {
-        cache.failed += 1;
+        markUnavailable(entry, errorClass(error, "urlInspection"));
+        break;
       }
+      remember(entry, url, { failed: true });
     }
   }
-  return { results: [...cache.results.values()], unavailable: cache.unavailable, failed: cache.failed };
+  const states = list.map((url) => known(entry, url));
+  return {
+    results: states.filter((state) => state && !state.failed),
+    failed: states.filter((state) => state?.failed).length,
+    unchecked: states.filter((state) => !state).length,
+    unavailable: unavailableReason(entry),
+  };
 }
 
 function point(day, value, completeness) {
@@ -77,22 +195,27 @@ export async function collectInspection(ctx, site, urls, day) {
   const outcome = await inspectSite(ctx, site, urls, day);
   const dims = { project: site.project };
   const notes = [];
-  if (outcome.unavailable) notes.push(`${label}: url inspection unavailable, ${outcome.unavailable}`);
-  if (outcome.failed > 0) notes.push(`${label}: ${outcome.failed} inspected URLs returned no index status`);
+  if (outcome.unavailable) {
+    notes.push(`${label}: url inspection unavailable, ${outcome.unavailable}`);
+  } else if (outcome.unchecked > 0) {
+    notes.push(`${label}: url inspection call budget reached (${MAX_INSPECT_PER_SITE} calls per site per day), ${outcome.unchecked} URLs not inspected today`);
+  }
+  if (outcome.failed > 0) notes.push(`${label}: ${outcome.failed} URLs returned no index status today`);
   const results = outcome.results;
-  const known = !outcome.unavailable && results.length > 0;
-  const completeness = results.length === Math.min(urls.length, MAX_INSPECT_PER_SITE) && outcome.failed === 0 ? "complete" : "partial";
-  const count = (predicate) => (known ? results.filter(predicate).length : null);
+  const hasData = !outcome.unavailable && results.length > 0;
+  const complete = outcome.failed === 0 && outcome.unchecked === 0 && !outcome.unavailable;
+  const completeness = complete ? "complete" : "partial";
+  const count = (predicate) => (hasData ? results.filter(predicate).length : null);
   const crawl = results.map((entry) => entry.daysSinceCrawl).filter((value) => value !== null);
   const single = (metric, unit, value) => ({ metric, unit, dimensions: dims, points: [point(day, value, completeness)] });
   const series = [
-    single("inspected_urls", "urls", known ? results.length : null),
+    single("inspected_urls", "urls", hasData ? results.length : null),
     single("indexed_urls", "urls", count((entry) => entry.indexed)),
-    single("indexed_ratio", "ratio", known ? results.filter((entry) => entry.indexed).length / results.length : null),
+    single("indexed_ratio", "ratio", hasData ? results.filter((entry) => entry.indexed).length / results.length : null),
     single("canonical_mismatch_urls", "urls", count((entry) => entry.canonicalMismatch)),
     single("blocked_robots_urls", "urls", count((entry) => entry.robotsBlocked)),
-    single("days_since_last_crawl_max", "days", known && crawl.length > 0 ? Math.max(...crawl) : null),
-    single("days_since_last_crawl_p50", "days", known ? median(crawl) : null),
+    single("days_since_last_crawl_max", "days", hasData && crawl.length > 0 ? Math.max(...crawl) : null),
+    single("days_since_last_crawl_p50", "days", hasData ? median(crawl) : null),
   ];
   for (const coverageClass of COVERAGE_CLASSES) {
     series.push({
@@ -108,6 +231,7 @@ export async function collectInspection(ctx, site, urls, day) {
 export async function probeInspection(ctx, site, urls, day) {
   const outcome = await inspectSite(ctx, site, urls.slice(0, 1), day);
   if (outcome.unavailable) return { available: false, reason: outcome.unavailable };
+  if (outcome.unchecked > 0) return { available: false, reason: "call budget reached (urlInspection)" };
   if (outcome.results.length === 0) return { available: false, reason: "search console error (urlInspection)" };
   return { available: true, reason: null };
 }
