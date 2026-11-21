@@ -130,3 +130,89 @@ export function addDays(day, delta) {
   date.setUTCDate(date.getUTCDate() + delta);
   return date.toISOString().slice(0, 10);
 }
+
+export function eachDay(from, to) {
+  const days = [];
+  for (let day = from; day <= to; day = addDays(day, 1)) days.push(day);
+  return days;
+}
+
+export function sumNullable(values) {
+  let total = 0;
+  for (const value of values) {
+    if (!Number.isFinite(value)) return null;
+    total += value;
+  }
+  return total;
+}
+
+export function ratioOf(part, whole) {
+  if (!Number.isFinite(part) || !Number.isFinite(whole) || whole <= 0) return null;
+  return part / whole;
+}
+
+const GRAPHQL_PERMISSION_PATTERN = /access|permission|authori[sz]|forbidden|not allowed/i;
+const GRAPHQL_UNAVAILABLE_PATTERN = /unknown field|cannot query|no such|not enabled|not available|unsupported|not supported/i;
+
+export function classifyError(error, resource) {
+  const status = error?.status ?? null;
+  if (error?.code === "not_returned") return `not found or no access (${resource})`;
+  if (status === 401 || status === 403) return `permission denied (${resource})`;
+  if (status === 404) return `not found (${resource})`;
+  if (status === 429) return `rate limited (${resource})`;
+  if (status === null) return `network error (${resource})`;
+  if (status >= 500) return `cloudflare error ${status} (${resource})`;
+  if (status === 200) {
+    const message = String(error?.message ?? "");
+    if (GRAPHQL_PERMISSION_PATTERN.test(message)) return `permission denied (${resource})`;
+    if (GRAPHQL_UNAVAILABLE_PATTERN.test(message)) return `dataset unavailable (${resource})`;
+    return `cloudflare error (${resource})`;
+  }
+  return `cloudflare error ${status} (${resource})`;
+}
+
+const SAFE_VALUE_PATTERN = /[^A-Za-z0-9_.-]/g;
+
+export function safeDimension(value, fallback = "unknown") {
+  if (typeof value !== "string" || value === "") return fallback;
+  const cleaned = value.replace(SAFE_VALUE_PATTERN, "_").slice(0, 253);
+  return cleaned === "" ? fallback : cleaned;
+}
+
+export function floorDays(fromMs, toMs) {
+  return Math.floor((toMs - fromMs) / 86400000);
+}
+
+export function dailyPoints(range, { earliest = null, today }, valueAt) {
+  const points = [];
+  const unknown = (from, to) => points.push({ from, to, value: null, completeness: "unknown" });
+  if (earliest !== null && range.from < earliest) {
+    const olderTo = addDays(earliest, -1);
+    unknown(range.from, olderTo < range.to ? olderTo : range.to);
+  }
+  const liveFrom = earliest !== null && earliest > range.from ? earliest : range.from;
+  const liveTo = range.to < today ? range.to : today;
+  for (const day of eachDay(liveFrom, liveTo)) {
+    const cell = valueAt(day);
+    if (cell === null || cell === undefined || cell.value === null || cell.value === undefined) {
+      unknown(day, day);
+      continue;
+    }
+    points.push({
+      from: day,
+      to: day,
+      value: cell.value,
+      completeness: day >= today || cell.partial === true ? "partial" : "complete",
+    });
+  }
+  const futureFrom = addDays(today, 1) > range.from ? addDays(today, 1) : range.from;
+  if (futureFrom <= range.to) unknown(futureFrom, range.to);
+  return points;
+}
+
+export function adaptiveWindow(range, today, windowDays = 30) {
+  const earliest = addDays(today, -(windowDays - 1));
+  const from = range.from > earliest ? range.from : earliest;
+  const to = range.to < today ? range.to : today;
+  return { earliest, query: from <= to ? { from, to } : null };
+}

@@ -29,9 +29,21 @@ function register(route, options) {
   return { server, ctx };
 }
 
-test("registers the four tools", () => {
+const ALL_TOOLS = [
+  "billing_summary",
+  "host_traffic",
+  "list_zones",
+  "r2_usage",
+  "security_events",
+  "source_health",
+  "source_snapshot",
+  "ssl_certificates",
+  "zone_traffic",
+];
+
+test("registers the original four tools and the new read-only tools", () => {
   const { server } = register(healthyRoute);
-  assert.deepEqual([...server.tools.keys()].sort(), ["list_zones", "source_health", "source_snapshot", "zone_traffic"]);
+  assert.deepEqual([...server.tools.keys()].sort(), ALL_TOOLS);
 });
 
 test("list_zones returns only configured zones and reports a failing zone inline", async () => {
@@ -99,7 +111,7 @@ test("source_health and source_snapshot tools return contract documents", async 
   assert.equal(health.ok, true);
   const snapshot = parseText(await server.call("source_snapshot", { from: "2026-10-01", to: "2026-11-18" }));
   assertSnapshotShape(snapshot);
-  assert.equal(snapshot.series.length, 12);
+  assert.equal(snapshot.series.filter((s) => s.metric === "requests").length, 2);
 });
 
 test("source_snapshot returns an error result for an invalid range", async () => {
@@ -129,7 +141,7 @@ test("createServer wires config, client and tools over an in-memory MCP session"
   const client = new Client({ name: "test", version: "1.0.0" });
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   const listed = await client.listTools();
-  assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), ["list_zones", "source_health", "source_snapshot", "zone_traffic"]);
+  assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), ALL_TOOLS);
   const health = await client.callTool({ name: "source_health", arguments: {} });
   assert.equal(JSON.parse(health.content[0].text).ok, true);
   assert.ok(calls.length > 0);

@@ -156,7 +156,6 @@ test("source_snapshot builds monthly series per zone with the project dimension"
   assert.equal(snapshot.period.to, "2026-11-18T23:59:59.000Z");
   assert.equal(snapshot.generatedAt, "2026-11-18T12:00:00.000Z");
   assert.equal(snapshot.rawRef, null);
-  assert.equal(snapshot.series.length, 12);
   const requests = snapshot.series.find((s) => s.metric === "requests" && s.dimensions.project === "alpha");
   assert.deepEqual(requests.dimensions, { project: "alpha", zone: ZONE_A });
   assert.equal(requests.unit, "requests");
@@ -168,18 +167,13 @@ test("source_snapshot builds monthly series per zone with the project dimension"
   const betaBytes = snapshot.series.find((s) => s.metric === "bytes" && s.dimensions.project === "beta");
   assert.equal(betaBytes.unit, "bytes");
   assert.equal(betaBytes.points[0].value, 4000);
-  const metrics = new Set(snapshot.series.map((s) => s.metric));
-  assert.deepEqual([...metrics].sort(), [
-    "bytes",
-    "cached_requests",
-    "page_views",
-    "requests",
-    "threats",
-    "unique_visitors_daily_sum",
-  ]);
+  const legacy = ["bytes", "cached_requests", "page_views", "requests", "threats", "unique_visitors_daily_sum"];
+  const monthly = snapshot.series.filter((s) => s.dimensions.zone !== undefined && s.points.length === 3);
+  assert.deepEqual([...new Set(monthly.filter((s) => legacy.includes(s.metric)).map((s) => s.metric))].sort(), legacy);
+  assert.equal(monthly.filter((s) => legacy.includes(s.metric)).length, 12);
   assert.ok(snapshot.notes.some((note) => /sum of the daily unique visitors/.test(note)));
-  const keys = snapshot.series.map((s) => `${s.dimensions.project}|${s.dimensions.zone}|${s.metric}`);
-  assert.deepEqual(keys, [...keys].sort());
+  const legacyKeys = snapshot.series.filter((s) => legacy.includes(s.metric)).map((s) => `${s.dimensions.project}|${s.dimensions.zone}|${s.metric}`);
+  assert.deepEqual(legacyKeys, [...legacyKeys].sort());
   assert.ok(ctx.calls.every((call) => !/mutation/i.test(JSON.stringify(call.body ?? ""))));
 });
 

@@ -1,5 +1,5 @@
 import { CloudflareApiError, isAuthError } from "./client.js";
-import { messageOf, monthWindows } from "./util.js";
+import { messageOf, monthWindows, sumNullable } from "./util.js";
 
 export const TRAFFIC_QUERY = `query ZoneTraffic($zoneTag: string, $from: string, $to: string) {
   viewer {
@@ -23,7 +23,7 @@ export const TRAFFIC_METRICS = [
 ];
 
 function numberOf(value) {
-  return Number.isFinite(value) ? value : 0;
+  return Number.isFinite(value) ? value : null;
 }
 
 function toDay(row) {
@@ -77,10 +77,10 @@ export async function fetchTraffic(client, zoneTag, from, to) {
   return { windows, days, loaded, failed };
 }
 
+export const TRAFFIC_FIELDS = ["requests", "cachedRequests", "pageViews", "uniques", "threats", "bytes"];
+
 export function sumDays(days) {
   const totals = { requests: 0, cachedRequests: 0, pageViews: 0, uniques: 0, threats: 0, bytes: 0 };
-  for (const day of days) {
-    for (const key of Object.keys(totals)) totals[key] += day[key];
-  }
+  for (const key of Object.keys(totals)) totals[key] = sumNullable(days.map((day) => day[key]));
   return totals;
 }

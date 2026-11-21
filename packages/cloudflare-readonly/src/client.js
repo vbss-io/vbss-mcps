@@ -45,16 +45,17 @@ function firstCode(errors) {
   return errors[0]?.code ?? errors[0]?.extensions?.code ?? null;
 }
 
-export function createClient({ token, fetchImpl = globalThis.fetch, baseUrl = BASE_URL, sleep = defaultSleep, timeoutMs = 30000 }) {
-  const secrets = [token];
+export function createClient({ token, restToken = token, fetchImpl = globalThis.fetch, baseUrl = BASE_URL, sleep = defaultSleep, timeoutMs = 30000 }) {
+  const secrets = restToken === token ? [token] : [token, restToken];
 
-  async function send(method, path, { query, body } = {}) {
+  async function send(method, path, { query, body, primary = false } = {}) {
     assertReadOnly(method, path, body);
     const url = new URL(`${baseUrl}${path}`);
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
     }
-    const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+    const bearer = primary || method === "POST" ? token : restToken;
+    const headers = { Authorization: `Bearer ${bearer}`, Accept: "application/json" };
     const init = { method, headers, signal: AbortSignal.timeout(timeoutMs) };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -91,8 +92,8 @@ export function createClient({ token, fetchImpl = globalThis.fetch, baseUrl = BA
     return payload;
   }
 
-  async function get(path, query) {
-    const payload = await withRetry(() => send("GET", path, { query }), { sleep });
+  async function get(path, query, { primary = false } = {}) {
+    const payload = await withRetry(() => send("GET", path, { query, primary }), { sleep });
     if (payload.success === false) {
       throw new CloudflareApiError(redact(describeErrors(payload.errors) ?? "request was not successful", secrets), {
         status: 200,

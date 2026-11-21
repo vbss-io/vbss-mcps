@@ -28,8 +28,11 @@ test("loadConfig requires the token and zones and reads the optional account id"
   );
   assert.deepEqual(loadConfig({ CLOUDFLARE_API_TOKEN: " tok ", CLOUDFLARE_ZONES: "aaa:alpha" }), {
     token: "tok",
+    restToken: "tok",
     accountId: null,
     zones: [{ zoneTag: "aaa", project: "alpha" }],
+    hosts: [],
+    r2Buckets: [],
   });
   assert.equal(
     loadConfig({ CLOUDFLARE_API_TOKEN: "tok", CLOUDFLARE_ZONES: "aaa:alpha", CLOUDFLARE_ACCOUNT_ID: "acc1" }).accountId,

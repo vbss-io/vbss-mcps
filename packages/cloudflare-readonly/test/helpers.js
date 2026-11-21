@@ -51,7 +51,7 @@ export function makeFetch(route) {
   return { fetchImpl, calls };
 }
 
-export function makeContext(route, { zones, accountId = null } = {}) {
+export function makeContext(route, { zones, accountId = null, hosts = [], r2Buckets = [], restToken } = {}) {
   const { fetchImpl, calls } = makeFetch(route);
   const delays = [];
   const sleep = async (ms) => {
@@ -59,13 +59,16 @@ export function makeContext(route, { zones, accountId = null } = {}) {
   };
   const config = {
     token: TOKEN,
+    restToken: restToken ?? TOKEN,
     accountId,
+    hosts,
+    r2Buckets,
     zones: zones ?? [
       { zoneTag: ZONE_A, project: "alpha" },
       { zoneTag: ZONE_B, project: "beta" },
     ],
   };
-  const client = createClient({ token: TOKEN, fetchImpl, sleep });
+  const client = createClient({ token: TOKEN, restToken: restToken ?? TOKEN, fetchImpl, sleep });
   return { client, config, calls, delays };
 }
 
@@ -139,4 +142,71 @@ export function assertSnapshotShape(snapshot) {
       if (point.value === null) assert.equal(point.completeness, "unknown");
     }
   }
+}
+
+export const ACCOUNT = "acc1";
+
+export function zoneGql(field, rows) {
+  return json({ data: { viewer: { zones: [{ [field]: rows }] } }, errors: null });
+}
+
+export function accountGql(rows) {
+  return json({ data: { viewer: { accounts: [{ rows }] } }, errors: null });
+}
+
+export function hostRow(date, host, status, count, extra = {}) {
+  return {
+    count,
+    dimensions: { date, clientRequestHTTPHost: host, edgeResponseStatus: status },
+    sum: { edgeResponseBytes: count * 10, visits: Math.floor(count / 2) },
+    ...extra,
+  };
+}
+
+export function cacheRow(date, host, cacheStatus, count) {
+  return { count, dimensions: { date, clientRequestHTTPHost: host, cacheStatus } };
+}
+
+export function securityRow(date, action, source, count) {
+  return { count, dimensions: { date, action, source } };
+}
+
+export function storageRow(datetime, bucketName, payloadSize, objectCount = 1) {
+  return { dimensions: { datetime, bucketName }, max: { payloadSize, metadataSize: 0, objectCount } };
+}
+
+export function opsRow(datetime, bucketName, actionType, requests) {
+  return { dimensions: { datetime, bucketName, actionType }, sum: { requests } };
+}
+
+export function bandwidthRow(datetime, bucketName, bytesDownload, bytesUpload = 0) {
+  return { dimensions: { datetime, bucketName }, sum: { bytesDownload, bytesUpload } };
+}
+
+export function featureRoute(data = {}) {
+  const resolve = (call, name, fallback, wrap) => {
+    const value = name in data ? data[name] : fallback;
+    return typeof value === "function" ? value(call) : wrap(value);
+  };
+  return (call) => {
+    if (call.path === "/graphql") {
+      const query = call.body.query;
+      if (query.includes("httpRequests1dGroups")) return resolve(call, "traffic", [dayRow("2026-11-16"), dayRow("2026-11-17", 2)], gqlRows);
+      if (query.includes("cacheStatus")) return resolve(call, "cacheRows", [], (rows) => zoneGql("httpRequestsAdaptiveGroups", rows));
+      if (query.includes("httpRequestsAdaptiveGroups")) return resolve(call, "hostRows", [], (rows) => zoneGql("httpRequestsAdaptiveGroups", rows));
+      if (query.includes("firewallEventsAdaptiveGroups")) return resolve(call, "securityRows", [], (rows) => zoneGql("firewallEventsAdaptiveGroups", rows));
+      if (query.includes("r2StorageAdaptiveGroups")) return resolve(call, "r2Storage", [], accountGql);
+      if (query.includes("r2OperationsAdaptiveGroups")) return resolve(call, "r2Operations", [], accountGql);
+      if (query.includes("r2BandwidthUsageAdaptiveGroups")) return resolve(call, "r2Bandwidth", [], accountGql);
+    }
+    if (call.path.endsWith("/tokens/verify")) return resolve(call, "verify", { id: "t", status: "active" }, restOk);
+    if (call.path.endsWith("/ssl/certificate_packs")) return resolve(call, "packs", [], restOk);
+    if (call.path.endsWith("/subscription")) return resolve(call, "subscription", null, restOk);
+    if (call.path.endsWith("/subscriptions")) return resolve(call, "accountSubscriptions", [], restOk);
+    if (call.path.endsWith("/r2/metrics")) return resolve(call, "r2Metrics", { standard: {} }, restOk);
+    if (call.path.startsWith("/zones/")) {
+      return restOk({ id: call.path.split("/")[2], name: "example.test", status: "active", plan: { name: "Free" } });
+    }
+    throw new Error(`unexpected ${call.method} ${call.path}`);
+  };
 }

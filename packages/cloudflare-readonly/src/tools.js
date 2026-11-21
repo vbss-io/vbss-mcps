@@ -1,11 +1,13 @@
 import { z } from "zod";
 import { fetchTraffic, fetchZone, sumDays } from "./cloudflare.js";
 import { collectSourceHealth, collectSourceSnapshot } from "./source.js";
+import { registerExtraTools } from "./tools-extra.js";
 import { errorResult, messageOf, parseRange, textResult, truncatedResult } from "./util.js";
 
 export function registerTools(server, { client, config, now = () => new Date() }) {
-  const secrets = [config.token];
+  const secrets = [config.token, config.restToken].filter(Boolean);
   const failure = (error) => errorResult(messageOf(error, secrets));
+  registerExtraTools(server, { client, config, now, failure });
 
   server.tool(
     "list_zones",

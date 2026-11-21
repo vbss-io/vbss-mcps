@@ -91,7 +91,8 @@ test("fetchTraffic fails the window when the analytics API returns no zone and s
   );
   const result = await fetchTraffic(odd.client, ZONE_A, "2026-11-01", "2026-11-18");
   assert.equal(result.days.length, 1);
-  assert.equal(result.days[0].requests, 0);
+  assert.equal(result.days[0].requests, null);
+  assert.equal(result.days[0].uniques, null);
   const noGroups = makeContext(() => json({ data: { viewer: { zones: [{}] } } }));
   const empty = await fetchTraffic(noGroups.client, ZONE_A, "2026-11-01", "2026-11-18");
   assert.equal(empty.loaded[0].rowCount, 0);

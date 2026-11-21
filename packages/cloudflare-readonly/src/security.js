@@ -1,0 +1,60 @@
+import { CloudflareApiError } from "./client.js";
+import { dailyPoints, safeDimension, sumNullable } from "./util.js";
+
+export const SECURITY_ROW_LIMIT = 10000;
+
+export const SECURITY_QUERY = `query SecurityEvents($zoneTag: string, $from: Date, $to: Date) {
+  viewer {
+    zones(filter: { zoneTag: $zoneTag }) {
+      firewallEventsAdaptiveGroups(limit: ${SECURITY_ROW_LIMIT}, filter: { date_geq: $from, date_leq: $to }) {
+        count
+        dimensions { date action source }
+      }
+    }
+  }
+}`;
+
+export async function fetchSecurityEvents(client, zoneTag, from, to) {
+  const data = await client.graphql(SECURITY_QUERY, { zoneTag, from, to });
+  const zone = data?.viewer?.zones?.[0];
+  if (!zone) {
+    throw new CloudflareApiError("zone not returned by the analytics API", { status: 200, code: "not_returned" });
+  }
+  return zone.firewallEventsAdaptiveGroups ?? [];
+}
+
+export function aggregateSecurity(rows) {
+  const groups = new Map();
+  const days = new Set();
+  for (const row of rows) {
+    const day = row.dimensions?.date;
+    if (typeof day !== "string") continue;
+    days.add(day);
+    const action = safeDimension(row.dimensions?.action);
+    const source = safeDimension(row.dimensions?.source);
+    const key = `${action}|${source}`;
+    if (!groups.has(key)) groups.set(key, { action, source, days: new Map() });
+    const group = groups.get(key);
+    if (!group.days.has(day)) group.days.set(day, []);
+    group.days.get(day).push(Number.isFinite(row.count) ? row.count : null);
+  }
+  return { groups, days };
+}
+
+export function buildSecuritySeries({ zone, range, today, earliest, rows }) {
+  const { groups, days } = aggregateSecurity(rows);
+  const truncated = rows.length >= SECURITY_ROW_LIMIT;
+  const series = [...groups.keys()].sort().map((key) => {
+    const group = groups.get(key);
+    return {
+      metric: "security_events",
+      unit: "events",
+      dimensions: { project: zone.project, zone: zone.zoneTag, action: group.action, source: group.source },
+      points: dailyPoints(range, { earliest, today }, (day) => {
+        if (!days.has(day)) return null;
+        return { value: group.days.has(day) ? sumNullable(group.days.get(day)) : 0, partial: truncated };
+      }),
+    };
+  });
+  return { series, truncated };
+}
