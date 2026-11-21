@@ -21,9 +21,9 @@ const SITES = [
 ];
 const BASE = { GOOGLE_APPLICATION_CREDENTIALS: "/k", GSC_SITES: "https://www.acme.test/|acme-site,sc-domain:globex.test|globex-app" };
 
-test("defaults keep the base behaviour and enable the keyless features", () => {
+test("defaults keep the base behaviour and enable no new feature", () => {
   const config = loadConfig(BASE);
-  assert.deepEqual([...config.features].sort(), ["countries", "devices", "opportunities", "sitemaps"]);
+  assert.equal(config.features.size, 0);
   assert.deepEqual(config.types, []);
   assert.equal(config.pageGroups.size, 0);
   assert.equal(config.brandRegexes.size, 0);

@@ -67,7 +67,30 @@ export function parseJsonSafe(text) {
   }
 }
 
-const STATUS_CODE = /^[A-Z][A-Z_]{1,39}$/;
+const RPC_CODES = new Set([
+  "OK",
+  "CANCELLED",
+  "UNKNOWN",
+  "INVALID_ARGUMENT",
+  "DEADLINE_EXCEEDED",
+  "NOT_FOUND",
+  "ALREADY_EXISTS",
+  "PERMISSION_DENIED",
+  "RESOURCE_EXHAUSTED",
+  "FAILED_PRECONDITION",
+  "ABORTED",
+  "OUT_OF_RANGE",
+  "UNIMPLEMENTED",
+  "INTERNAL",
+  "UNAVAILABLE",
+  "DATA_LOSS",
+  "UNAUTHENTICATED",
+]);
+
+function rpcCode(value) {
+  if (typeof value !== "string") return null;
+  return RPC_CODES.has(value) ? value : "other";
+}
 
 export function createGoogleClient({ auth, fetchImpl, sleep = defaultSleep, now = () => Date.now() }) {
   async function request(method, url, body, { retries = MAX_RETRIES, onAttempt = null } = {}) {
@@ -98,7 +121,7 @@ export function createGoogleClient({ auth, fetchImpl, sleep = defaultSleep, now 
           { sleep, now, retries }
         );
       } catch (error) {
-        if (error?.budgetExhausted === true) throw error;
+        if (error?.budgetExhausted === true || error?.stateUnavailable === true) throw error;
         throw new GoogleApiError("Google API network error");
       }
       const text = await response.text();
@@ -109,7 +132,7 @@ export function createGoogleClient({ auth, fetchImpl, sleep = defaultSleep, now 
       }
       const data = parseJsonSafe(text);
       if (!response.ok) {
-        const code = STATUS_CODE.test(data?.error?.status ?? "") ? data.error.status : null;
+        const code = rpcCode(data?.error?.status);
         throw new GoogleApiError(`Google API HTTP ${response.status}${code ? ` ${code}` : ""}`, { status: response.status, code });
       }
       return data ?? {};

@@ -200,3 +200,17 @@ test("an unwritable result file does not break the run", () =>
     const third = await inspectSite(ok.ctx, ACME, [url], "2026-11-20");
     assert.equal(third.results.length, 1);
   }));
+
+test("an unusable state directory reports its own class and spends no calls", () =>
+  withTempDir(async (stateDir) => {
+    const blockerFile = path.join(stateDir, "not-a-dir");
+    fs.writeFileSync(blockerFile, "x");
+    const env = envWith(blockerFile, async () => pass());
+    const outcome = await inspectSite(env.ctx, ACME, urls("u", 2), DAY);
+    assert.equal(outcome.unavailable, "state dir unavailable");
+    assert.equal(env.apiCalls.length, 0);
+    const result = await collectInspection(env.ctx, ACME, urls("u", 2), DAY);
+    assert.deepEqual(result.notes, ["acme-site (https://www.acme.test/): url inspection unavailable, state dir unavailable"]);
+    assert.ok(result.series.every((entry) => entry.points[0].value === null));
+    assert.deepEqual(await probeInspection(env.ctx, ACME, urls("u", 1), DAY), { available: false, reason: "state dir unavailable" });
+  }));

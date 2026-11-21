@@ -2,7 +2,7 @@ import { collectBrand, collectCountries, collectDevices, collectGroups, collectO
 import { settingsOf } from "./config.js";
 import { addDays, formatDay, isPartialWindow, monthWindows, parseRange, partialThreshold } from "./dates.js";
 import { LAG_DAYS, fetchSearchRows, lagNote, siteUrlPath } from "./gsc.js";
-import { collectInspection, probeInspection } from "./inspection.js";
+import { collectInspection, probeInspection, unknownInspection } from "./inspection.js";
 import { isIsoDay, safePermissionLevel } from "./pii.js";
 import { collectSitemaps, listSitemaps } from "./sitemaps.js";
 import { GoogleAuthError } from "./google-auth.js";
@@ -173,7 +173,19 @@ function seriesFor(project, windows, byMonth, today, firstIncomplete) {
   }));
 }
 
+function usesWindowSeries(ctx, site) {
+  const settings = settingsOf(ctx.config);
+  const windowFeatures = ["devices", "countries", "opportunities"];
+  return (
+    windowFeatures.some((feature) => settings.features.has(feature)) ||
+    settings.types.length > 0 ||
+    settings.brandRegexes.has(site.project) ||
+    (settings.pageGroups.get(site.project)?.length ?? 0) > 0
+  );
+}
+
 async function resolveFirstIncomplete(ctx, site, now, toDate, notes) {
+  if (!usesWindowSeries(ctx, site)) return null;
   const today = new Date(`${formatDay(now)}T00:00:00Z`);
   if (toDate < addDays(today, -PROBE_WINDOW_DAYS)) return null;
   try {
@@ -196,6 +208,7 @@ async function resolveFirstIncomplete(ctx, site, now, toDate, notes) {
 async function collectEnrichment(ctx, site, { fromDate, toDate, now, firstIncomplete }) {
   const settings = settingsOf(ctx.config);
   const today = formatDay(now);
+  const todayDate = new Date(`${today}T00:00:00Z`);
   const partialFrom = partialThreshold(today, LAG_DAYS, firstIncomplete);
   const label = `${site.project} (${site.siteUrl})`;
   const series = [];
@@ -217,9 +230,15 @@ async function collectEnrichment(ctx, site, { fromDate, toDate, now, firstIncomp
   } else {
     notes.push(`${label}: the period starts in the future, enriched series were skipped`);
   }
-  if (settings.features.has("sitemaps")) absorb(await collectSitemaps(ctx, site, today));
   const urls = settings.inspectUrls.get(site.siteUrl) ?? [];
-  if (urls.length > 0) absorb(await collectInspection(ctx, site, urls, today));
+  const wantsSitemaps = settings.features.has("sitemaps");
+  if (fromDate <= todayDate && todayDate <= toDate) {
+    if (wantsSitemaps) absorb(await collectSitemaps(ctx, site, today));
+    if (urls.length > 0) absorb(await collectInspection(ctx, site, urls, today));
+  } else if (wantsSitemaps || urls.length > 0) {
+    notes.push(`${label}: sitemap and url inspection series describe today, the period does not include it so they are unknown`);
+    if (urls.length > 0) absorb(unknownInspection(site, formatDay(toDate)));
+  }
   return { series, notes };
 }
 

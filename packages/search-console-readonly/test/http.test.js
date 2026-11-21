@@ -171,7 +171,11 @@ test("non JSON error bodies are never echoed and an invalid status code is dropp
     return true;
   });
   const odd = createEnv({ api: async () => jsonResponse(400, { error: { status: "jane@example.test says hi", message: "x" } }) });
-  await assert.rejects(odd.client.request("GET", URL_SITE), (error) => error.message === "Google API HTTP 400" && error.code === null);
+  await assert.rejects(odd.client.request("GET", URL_SITE), (error) => error.message === "Google API HTTP 400 other" && error.code === "other");
+  const known = createEnv({ api: async () => jsonResponse(429, { error: { status: "RESOURCE_EXHAUSTED", message: "x" } }) });
+  await assert.rejects(known.client.request("GET", URL_SITE), (error) => error.message === "Google API HTTP 429 RESOURCE_EXHAUSTED" && error.code === "RESOURCE_EXHAUSTED");
+  const absent = createEnv({ api: async () => jsonResponse(400, { error: { status: 7 } }) });
+  await assert.rejects(absent.client.request("GET", URL_SITE), (error) => error.message === "Google API HTTP 400" && error.code === null);
 });
 
 test("a thrown fetch error is wrapped without leaking secrets", async () => {

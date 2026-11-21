@@ -93,7 +93,7 @@ test("device series carry daily points, mark days from the API first incomplete 
 
 test("monthly points use the API first incomplete date instead of the fixed lag", async () => {
   const env = make(
-    {},
+    { features: new Set(["devices"]) },
     async (call) => {
       if (call.body.dimensions.length === 0) return { rows: [row([], 10, 100, 0.1, 5)] };
       return { rows: [], metadata: { first_incomplete_date: "2026-11-19" } };
@@ -110,7 +110,7 @@ test("monthly points use the API first incomplete date instead of the fixed lag"
 
 test("a failing first incomplete probe falls back to the lag rule with a classed note", async () => {
   const env = make(
-    {},
+    { features: new Set(["devices"]) },
     async (call) => (call.body.dimensions.length === 0 ? { rows: [row([], 10, 100)] } : jsonResponse(500, { error: { message: `secret ${TEST_TOKEN}` } }))
   );
   const snapshot = await collectSourceSnapshot(env.ctx, PERIOD);
@@ -387,7 +387,7 @@ test("opportunity series degrade to unknown when queries fail or return no rows"
   assert.equal(find(empty, "impressions_by_position_bucket", { positionBucket: "1-3" }).points[0].value, null);
 });
 
-test("opportunity rows with missing values or truncation are partial", async () => {
+test("opportunity rows with missing values make the aggregate unknown", async () => {
   const env = make(
     { features: new Set(["opportunities"]) },
     baseApi((call, dims) => {
@@ -396,7 +396,11 @@ test("opportunity rows with missing values or truncation are partial", async () 
     })
   );
   const snapshot = await collectSourceSnapshot(env.ctx, PERIOD);
-  assert.equal(find(snapshot, "opportunity_pages", { project: "acme-site" }).points[0].completeness, "partial");
+  const pages = find(snapshot, "opportunity_pages", { project: "acme-site" }).points[0];
+  assert.deepEqual([pages.value, pages.completeness], [null, "unknown"]);
+  assert.equal(find(snapshot, "movers_up", { entity: "page" }).points[0].value, null);
+  assert.equal(find(snapshot, "impressions_by_position_bucket", { positionBucket: "4-10" }).points[0].value, 100);
+  assert.equal(find(snapshot, "opportunity_queries", { project: "acme-site" }).points[0].value, 1);
 });
 
 test("the enrichment window is skipped for a period that starts in the future", async () => {
@@ -458,7 +462,6 @@ test("pure helpers: windows, buckets, grouping and aggregation", () => {
   const pages = aggregatePages([row(["https://www.acme.test/games/x?a=1"], 1, 10, 0.1, 2), row(["https://www.acme.test/games/x#b"], 3, 30, 0.1, 4), row([""], 1, 1)]);
   assert.equal(pages.entities.size, 1);
   assert.equal(pages.entities.get("https://www.acme.test/games/x").position, (2 * 10 + 4 * 30) / 40);
-  assert.equal(pages.incomplete, false);
   const zero = aggregateQueries([row(["q"], 0, 0, 0, 0)]);
   assert.equal(zero.entities.get("q").position, null);
   const summary = summarizeGroups(zero.entities, groups);
@@ -526,4 +529,93 @@ test("the previous page group window is partial when it overlaps the partial thr
   );
   const second = await collectSourceSnapshot(early.ctx, PERIOD);
   assert.deepEqual(find(second, "clicks", { pageGroup: "game" }).points.map((point) => point.completeness), ["complete", "partial"]);
+});
+
+test("missing fields make brand, group, bucket and mover aggregates unknown instead of zero", async () => {
+  const groups = [{ name: "game", matches: glob("/games/**") }];
+  const gap = (keys, fields) => ({ keys, clicks: 1, impressions: 100, ctr: 0.1, position: 5, ...fields });
+  const env = make(
+    { brandRegexes: new Map([["acme-site", "acme"]]), pageGroups: new Map([["acme-site", groups]]), features: new Set(["opportunities"]) },
+    baseApi((call, dims) => {
+      const filter = call.body.dimensionFilterGroups?.[0]?.filters?.[0];
+      if (dims === "date") {
+        const clicks = filter?.operator === "includingRegex" ? null : 10;
+        return { rows: dailyRows(null, () => [{ clicks, impressions: 100 }]) };
+      }
+      if (dims === "page") {
+        return { rows: [gap(["https://www.acme.test/games/a"], { clicks: null }), gap(["https://www.acme.test/games/b"], { position: null }), gap(["https://www.acme.test/c"], {})] };
+      }
+      return { rows: [gap(["q1"], { impressions: null }), gap(["q2"], {})] };
+    })
+  );
+  const snapshot = await collectSourceSnapshot(env.ctx, PERIOD);
+  assert.equal(find(snapshot, "clicks", { brand: "branded" }).points[0].value, null);
+  assert.equal(find(snapshot, "clicks", { brand: "unlisted" }).points[0].value, null);
+  assert.equal(find(snapshot, "impressions", { brand: "unlisted" }).points[0].value, null);
+  const game = (metric) => find(snapshot, metric, { pageGroup: "game" }).points[1];
+  assert.equal(game("clicks").value, null);
+  assert.equal(game("impressions").value, 200);
+  assert.equal(game("ctr").value, null);
+  assert.equal(game("position").value, null);
+  assert.equal(game("pages_with_clicks").value, null);
+  assert.equal(game("pages_with_impressions").value, 2);
+  assert.equal(find(snapshot, "clicks", { pageGroup: "other" }).points[1].value, 1);
+  assert.equal(find(snapshot, "impressions_by_position_bucket", { positionBucket: "4-10" }).points[0].value, null);
+  assert.equal(find(snapshot, "movers_up", { entity: "query" }).points[0].value, null);
+  assert.equal(find(snapshot, "opportunity_queries", { project: "acme-site" }).points[0].value, null);
+  assert.equal(find(snapshot, "suppressed_queries", { project: "acme-site" }).points[0].value, 0);
+});
+
+test("non finite sums become unknown", async () => {
+  const groups = [{ name: "game", matches: glob("/games/**") }];
+  const env = make(
+    { pageGroups: new Map([["acme-site", groups]]) },
+    baseApi(() => ({ rows: [row(["https://www.acme.test/games/a"], 1e308, 1e308), row(["https://www.acme.test/games/b"], 1e308, 1e308)] }))
+  );
+  const snapshot = await collectSourceSnapshot(env.ctx, PERIOD);
+  const game = (metric) => find(snapshot, metric, { pageGroup: "game" }).points[1];
+  for (const metric of ["clicks", "impressions", "ctr", "position"]) {
+    assert.deepEqual([game(metric).value, game(metric).completeness], [null, "unknown"], metric);
+  }
+  assert.equal(game("pages_with_impressions").value, 2);
+});
+
+test("device and country sums with a missing field stay unknown", async () => {
+  const env = make(
+    { features: new Set(["devices", "countries"]) },
+    baseApi((call, dims) => {
+      if (dims === "date,device") return { rows: [row(["2026-11-01", "DESKTOP"], null, 10), row(["2026-11-01", "bad"], 1, 10), row(["2026-11-01", "worse"], 1, 10)] };
+      const countries = ["bra", "usa", "prt", "arg", "mex", "chl"];
+      return { rows: [...countries.map((c, i) => row(["2026-11-01", c], 5, 100 - i)), row(["2026-11-01", "col"], null, 1), row(["2026-11-01", "ven"], 2, 1)] };
+    })
+  );
+  const snapshot = await collectSourceSnapshot(env.ctx, PERIOD);
+  assert.equal(find(snapshot, "clicks", { device: "DESKTOP" }).points[0].value, null);
+  assert.equal(find(snapshot, "clicks", { device: "other" }).points[0].value, 2);
+  assert.equal(find(snapshot, "impressions", { device: "other" }).points[0].value, 20);
+  assert.equal(find(snapshot, "clicks", { country: "other" }).points[0].value, null);
+  assert.equal(find(snapshot, "impressions", { country: "other" }).points[0].value, 97);
+});
+
+test("sitemap and inspection series only describe a period that includes today", async () => {
+  const urls = ["https://www.acme.test/a"];
+  const env = make(
+    { features: new Set(["sitemaps"]), inspectUrls: new Map([[ACME.siteUrl, urls]]) },
+    async (call) => {
+      if (call.method === "GET") return { sitemap: [] };
+      if (call.url.includes("urlInspection")) return { inspectionResult: { indexStatusResult: { verdict: "PASS" } } };
+      return { rows: [row([], 1, 2)] };
+    }
+  );
+  const historic = await collectSourceSnapshot(env.ctx, { from: "2026-10-01", to: "2026-10-31" });
+  assert.equal(env.apiCalls.filter((call) => call.method === "GET" || call.url.includes("urlInspection")).length, 0);
+  const inspected = find(historic, "inspected_urls", { project: "acme-site" });
+  assert.deepEqual(inspected.points[0], { from: "2026-10-31", to: "2026-10-31", value: null, completeness: "unknown" });
+  assert.equal(historic.series.filter((entry) => entry.metric === "not_indexed_urls").length, 5);
+  assert.ok(historic.series.every((entry) => !entry.metric.startsWith("sitemap_")));
+  assert.ok(historic.notes.some((note) => /period does not include it/.test(note)));
+  const current = await collectSourceSnapshot(env.ctx, { from: "2026-11-01", to: "2026-11-18" });
+  assert.equal(find(current, "inspected_urls", { project: "acme-site" }).points[0].value, 1);
+  const future = await collectSourceSnapshot(env.ctx, { from: "2026-12-01", to: "2026-12-31" });
+  assert.equal(find(future, "inspected_urls", { project: "acme-site" }).points[0].value, null);
 });

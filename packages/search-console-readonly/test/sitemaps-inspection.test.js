@@ -230,7 +230,7 @@ test("the snapshot adds sitemap and inspection series next to the base series", 
       return { rows: [{ keys: [], clicks: 1, impressions: 2, ctr: 0.5, position: 3 }] };
     },
   });
-  const snapshot = await collectSourceSnapshot(env.ctx, { from: "2026-10-01", to: "2026-10-31" });
+  const snapshot = await collectSourceSnapshot(env.ctx, { from: "2026-11-01", to: "2026-11-18" });
   assert.ok(snapshot.series.some((entry) => entry.metric === "sitemap_errors"));
   assert.equal(point(snapshot, "inspected_urls", { project: "acme-site" }).value, 5);
   assert.equal(point(snapshot, "sitemap_pending", { sitemap: "/sitemap-games.xml" }).from, "2026-11-18");
@@ -269,7 +269,7 @@ test("source_health reports the feature set and feature-detects sitemaps and URL
   assert.equal(health.details["acme-site.sitemapCount"], 1);
   assert.equal(health.details["acme-site.urlInspection"], "available");
   assert.equal(env.apiCalls.filter((call) => call.url === INSPECT_URL).length, 1);
-  const snapshot = await collectSourceSnapshot(env.ctx, { from: "2026-10-01", to: "2026-10-31" });
+  const snapshot = await collectSourceSnapshot(env.ctx, { from: "2026-11-01", to: "2026-11-18" });
   assert.equal(point(snapshot, "inspected_urls", { project: "acme-site" }).value, 5);
   assert.equal(env.apiCalls.filter((call) => call.url === INSPECT_URL).length, 5);
 });

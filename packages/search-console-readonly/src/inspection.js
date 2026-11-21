@@ -38,21 +38,31 @@ function writeJson(file, value) {
   fs.renameSync(temp, file);
 }
 
+export const STATE_DIR_UNAVAILABLE = "state dir unavailable";
+
+export class StateUnavailableError extends Error {
+  constructor() {
+    super(STATE_DIR_UNAVAILABLE);
+    this.name = "StateUnavailableError";
+    this.stateUnavailable = true;
+  }
+}
+
 function claimSlot(dir) {
   try {
     fs.mkdirSync(dir, { recursive: true });
     for (let slot = 1; slot <= MAX_INSPECT_PER_SITE; slot++) {
       try {
         fs.closeSync(fs.openSync(path.join(dir, `slot-${slot}`), "wx"));
-        return true;
+        return "ok";
       } catch (error) {
-        if (error?.code !== "EEXIST") return false;
+        if (error?.code !== "EEXIST") return "error";
       }
     }
   } catch {
-    return false;
+    return "error";
   }
-  return false;
+  return "full";
 }
 
 function pruneOldDays(siteDir, day) {
@@ -126,9 +136,9 @@ function markUnavailable(entry, reason) {
 
 function takeSlot(entry) {
   if (entry.dir) return claimSlot(entry.dir);
-  if (entry.calls >= MAX_INSPECT_PER_SITE) return false;
+  if (entry.calls >= MAX_INSPECT_PER_SITE) return "full";
   entry.calls += 1;
-  return true;
+  return "ok";
 }
 
 export function classifyCoverage(status) {
@@ -158,8 +168,11 @@ export function summarizeInspection(data, nowMs) {
 export async function inspectSite(ctx, site, urls, day) {
   const entry = cacheFor(ctx, site.siteUrl, day);
   const list = urls.slice(0, MAX_INSPECT_PER_SITE);
+  let stateUnavailable = false;
   const onAttempt = () => {
-    if (!takeSlot(entry)) throw new BudgetExhaustedError();
+    const slot = takeSlot(entry);
+    if (slot === "error") throw new StateUnavailableError();
+    if (slot === "full") throw new BudgetExhaustedError();
   };
   for (const url of list) {
     if (unavailableReason(entry)) break;
@@ -168,6 +181,10 @@ export async function inspectSite(ctx, site, urls, day) {
       const data = await ctx.client.request("POST", INSPECT_URL, { inspectionUrl: url, siteUrl: site.siteUrl }, { retries: 0, onAttempt });
       remember(entry, url, summarizeInspection(data, ctx.now().getTime()) ?? { failed: true });
     } catch (error) {
+      if (error?.stateUnavailable === true) {
+        stateUnavailable = true;
+        break;
+      }
       if (error?.budgetExhausted === true) break;
       if (error?.status === 401 || error?.status === 403 || error?.status === 429) {
         markUnavailable(entry, errorClass(error, "urlInspection"));
@@ -181,13 +198,29 @@ export async function inspectSite(ctx, site, urls, day) {
     results: states.filter((state) => state && !state.failed),
     failed: states.filter((state) => state?.failed).length,
     unchecked: states.filter((state) => !state).length,
-    unavailable: unavailableReason(entry),
+    unavailable: unavailableReason(entry) ?? (stateUnavailable ? STATE_DIR_UNAVAILABLE : null),
   };
 }
 
 function point(day, value, completeness) {
-  if (value === null) return { from: day, to: day, value: null, completeness: "unknown" };
+  if (typeof value !== "number" || !Number.isFinite(value)) return { from: day, to: day, value: null, completeness: "unknown" };
   return { from: day, to: day, value, completeness };
+}
+
+export function unknownInspection(site, day) {
+  const dims = { project: site.project };
+  const empty = (metric, unit, dimensions = dims) => ({ metric, unit, dimensions, points: [point(day, null, "unknown")] });
+  const series = [
+    empty("inspected_urls", "urls"),
+    empty("indexed_urls", "urls"),
+    empty("indexed_ratio", "ratio"),
+    empty("canonical_mismatch_urls", "urls"),
+    empty("blocked_robots_urls", "urls"),
+    empty("days_since_last_crawl_max", "days"),
+    empty("days_since_last_crawl_p50", "days"),
+  ];
+  for (const coverageClass of COVERAGE_CLASSES) series.push(empty("not_indexed_urls", "urls", { ...dims, coverageClass }));
+  return { series, notes: [] };
 }
 
 export async function collectInspection(ctx, site, urls, day) {

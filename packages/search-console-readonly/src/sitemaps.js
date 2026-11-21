@@ -30,7 +30,7 @@ function ageHours(value, nowMs) {
 }
 
 function point(day, value) {
-  if (value === null || value === undefined) return { from: day, to: day, value: null, completeness: "unknown" };
+  if (typeof value !== "number" || !Number.isFinite(value)) return { from: day, to: day, value: null, completeness: "unknown" };
   return { from: day, to: day, value, completeness: "complete" };
 }
 

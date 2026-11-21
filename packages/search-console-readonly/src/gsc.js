@@ -1,6 +1,6 @@
 import { normalizeSiteUrl, settingsOf, SEARCH_TYPES } from "./config.js";
 import { addDays, formatDay, parseRange } from "./dates.js";
-import { INVALID, isIsoDay, redactQuery, resolveQueryTextMode, safeCountry, safeDay, safeDevice, stripPageUrl } from "./pii.js";
+import { INVALID, isIsoDay, redactQuery, resolveQueryTextMode, safeCountry, safeDay, safeDevice, safePageUrl } from "./pii.js";
 import { numberOf } from "./util.js";
 
 export const ALLOWED_DIMENSIONS = ["query", "page", "date", "country", "device"];
@@ -151,14 +151,14 @@ function incompleteNote(firstIncompleteDate, to) {
   return `Search Console reports data as incomplete from ${firstIncompleteDate} (Pacific time) onwards, days from that date are partial`;
 }
 
-function shapeRows(rows, dimensions, mode, minImpressions) {
+function shapeRows(rows, dimensions, mode, minImpressions, siteUrl) {
   const queryIndex = dimensions.indexOf("query");
   const pageIndex = dimensions.indexOf("page");
   let suppressed = 0;
   const shaped = [];
   for (const row of rows) {
     const keys = [...row.keys];
-    if (pageIndex !== -1) keys[pageIndex] = stripPageUrl(keys[pageIndex]);
+    if (pageIndex !== -1) keys[pageIndex] = safePageUrl(keys[pageIndex], siteUrl);
     const dateIndex = dimensions.indexOf("date");
     const countryIndex = dimensions.indexOf("country");
     const deviceIndex = dimensions.indexOf("device");
@@ -166,7 +166,7 @@ function shapeRows(rows, dimensions, mode, minImpressions) {
     if (countryIndex !== -1) keys[countryIndex] = safeCountry(keys[countryIndex], INVALID);
     if (deviceIndex !== -1) keys[deviceIndex] = safeDevice(keys[deviceIndex], INVALID);
     if (queryIndex !== -1 && mode !== "none") {
-      if ((row.impressions ?? 0) < minImpressions) {
+      if (!(row.impressions >= minImpressions)) {
         suppressed += 1;
         continue;
       }
@@ -212,7 +212,7 @@ export async function searchAnalytics(ctx, args) {
     const lag = lagNote(toDate, ctx.now());
     if (lag) notes.push(lag);
   }
-  const shaped = shapeRows(result.rows, dimensions, mode, settings.minImpressions);
+  const shaped = shapeRows(result.rows, dimensions, mode, settings.minImpressions, site.siteUrl);
   const hasQuery = dimensions.includes("query");
   if (hasQuery && mode === "none") {
     notes.push("Query text is hidden (queryText=none); pass queryText=redacted for filtered text, raw needs GSC_ALLOW_RAW_QUERIES=1 on the server");

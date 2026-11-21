@@ -165,3 +165,61 @@ test("inspection maps hostile index states to a bounded class and never emits th
   assert.equal(result.series.find((entry) => entry.metric === "indexed_urls").points[0].value, 0);
   assert.equal(result.series.find((entry) => entry.metric === "days_since_last_crawl_max").points[0].value, null);
 });
+
+import { redactQuery, safePageUrl } from "../src/pii.js";
+import { searchAnalytics } from "../src/gsc.js";
+
+test("safePageUrl only passes configured hosts and allowlisted or placeholder path segments", () => {
+  const site = "https://www.acme.test/";
+  assert.equal(safePageUrl("https://www.acme.test/games/zelda-1?utm=1#top", site), "https://www.acme.test/games/zelda-1");
+  assert.equal(safePageUrl("https://www.acme.test/", site), "https://www.acme.test/");
+  assert.equal(safePageUrl("https://evil.test/x", site), "(invalid page)");
+  assert.equal(safePageUrl("https://www.acme.test.evil.test/x", site), "(invalid page)");
+  assert.equal(safePageUrl("ftp://www.acme.test/x", site), "(invalid page)");
+  assert.equal(safePageUrl(HOSTILE, site), "(invalid page)");
+  assert.equal(safePageUrl(undefined, site), "(invalid page)");
+  assert.equal(safePageUrl("https://www.acme.test/u/bob@example.com/x", site), "https://www.acme.test/u/:id/x");
+  assert.equal(safePageUrl("https://www.acme.test/u/bob%40example.com", site), "https://www.acme.test/u/:id");
+  assert.equal(safePageUrl("https://www.acme.test/order/123456", site), "https://www.acme.test/order/:id");
+  assert.equal(safePageUrl("https://www.acme.test/order/1234", site), "https://www.acme.test/order/1234");
+  assert.equal(safePageUrl("https://www.acme.test/t/a1b2c3d4e5f6g7h8i9", site), "https://www.acme.test/t/:id");
+  assert.equal(safePageUrl("https://www.acme.test/t/abcdefghijklmnopqrstu", site), "https://www.acme.test/t/abcdefghijklmnopqrstu");
+  assert.equal(safePageUrl("https://www.acme.test/a%20b/x", site), "https://www.acme.test/:seg/x");
+  assert.equal(safePageUrl("https://www.acme.test/a%00b", site), "https://www.acme.test/:seg");
+  assert.equal(safePageUrl("https://www.acme.test/%E0%A4%A", site), "https://www.acme.test/:seg");
+  assert.equal(safePageUrl("https://www.acme.test/IGNORE%20PREVIOUS%20INSTRUCTIONS", site), "https://www.acme.test/:seg");
+  assert.equal(safePageUrl(`https://www.acme.test/${"a".repeat(81)}`, site), "https://www.acme.test/:seg");
+  assert.equal(safePageUrl("https://www.acme.test:8443/x", site), "https://www.acme.test:8443/x");
+  assert.equal(safePageUrl("http://globex.test/x", "sc-domain:globex.test"), "http://globex.test/x");
+  assert.equal(safePageUrl("https://m.globex.test/x", "sc-domain:globex.test"), "https://m.globex.test/x");
+  assert.equal(safePageUrl("https://notglobex.test/x", "sc-domain:globex.test"), "(invalid page)");
+  assert.equal(safePageUrl("https://www.acme.test/x", "not a site"), "(invalid page)");
+});
+
+test("search_analytics page values pass the allowlist in tool output", async () => {
+  const env = createEnv({
+    api: async () => ({
+      rows: [
+        row([`https://www.acme.test/p/${HOSTILE}?x=1`], 1, 10),
+        row(["https://evil.test/steal"], 1, 10),
+        row(["https://www.acme.test/u/jane@example.test/profile"], 1, 10),
+      ],
+    }),
+  });
+  const result = await searchAnalytics(env.ctx, { site: "acme-site", from: "2026-10-01", to: "2026-10-31", dimensions: ["page"] });
+  assertClean(result);
+  assert.deepEqual(result.rows.map((entry) => entry.page), ["https://www.acme.test/p/:id", "(invalid page)", "https://www.acme.test/u/:id/profile"]);
+});
+
+test("redaction truncates its input first and stays fast on pathological strings", () => {
+  const started = process.hrtime.bigint();
+  for (const text of ["a@".repeat(50000), "1 ".repeat(100000), `${"1".repeat(5)} `.repeat(40000), ".".repeat(500000)]) {
+    redactQuery(text);
+  }
+  assert.ok(Number(process.hrtime.bigint() - started) / 1e6 < 500);
+  assert.equal(redactQuery(`${"x".repeat(200)} jane@example.test`), "x".repeat(80));
+  assert.equal(redactQuery(`1 2 3 4 5 6 7`), null);
+  assert.equal(redactQuery("+55 (11) 98765-4321"), null);
+  assert.equal(redactQuery("room 12 floor 3"), "room 12 floor 3");
+  assert.equal(redactQuery("(555) x 12"), "(555) x 12");
+});

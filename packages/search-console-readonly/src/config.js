@@ -77,7 +77,7 @@ function parsePositiveInteger(value, name, fallback) {
 
 function parseFeatures(value) {
   const text = (value ?? "").trim();
-  if (!text) return new Set(SNAPSHOT_FEATURES);
+  if (!text) return new Set();
   if (text === "none") return new Set();
   const features = new Set();
   for (const item of text.split(",").map((entry) => entry.trim()).filter(Boolean)) {

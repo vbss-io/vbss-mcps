@@ -58,7 +58,7 @@ test("source_snapshot returns the contract v1 shape with monthly series per site
   assert.equal(pick(snapshot, "ctr", "acme-site").points[2].value, 0.075);
   assert.equal(pick(snapshot, "position", "acme-site").unit, "position");
   assert.equal(pick(snapshot, "position", "acme-site").points[0].value, 8.5);
-  assert.equal(env.apiCalls.length, 8);
+  assert.equal(env.apiCalls.length, 6);
   assert.deepEqual(env.apiCalls[0].body, {
     startDate: "2026-09-01",
     endDate: "2026-09-30",

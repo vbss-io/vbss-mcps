@@ -47,8 +47,16 @@ function series(metric, unit, dimensions, points) {
   return { metric, unit, dimensions, points };
 }
 
+function usable(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function add(acc, key, value) {
+  acc[key] = acc[key] === null || !usable(value) ? null : acc[key] + value;
+}
+
 function windowPoint(window, value, completeness) {
-  if (value === null || value === undefined) return { from: window.from, to: window.to, value: null, completeness: "unknown" };
+  if (!usable(value)) return { from: window.from, to: window.to, value: null, completeness: "unknown" };
   return { from: window.from, to: window.to, value, completeness };
 }
 
@@ -57,7 +65,8 @@ function dailyPoints(metric, days, byDay, anyRows, partialFrom, truncated) {
     const row = byDay.get(day);
     const completeness = day >= partialFrom || truncated ? "partial" : "complete";
     const value = row ? (row[metric] ?? null) : null;
-    if (value !== null) return { from: day, to: day, value, completeness };
+    if (usable(value)) return { from: day, to: day, value, completeness };
+    if (row) return { from: day, to: day, value: null, completeness: "unknown" };
     const countable = metric === "clicks" || metric === "impressions";
     if (!row && anyRows && countable && !truncated && day < partialFrom) return { from: day, to: day, value: 0, completeness };
     return { from: day, to: day, value: null, completeness: "unknown" };
@@ -159,8 +168,8 @@ export async function collectCountries(ctx, site, windows, partialFrom) {
     for (const row of rows) {
       if (top.includes(row.keys[1])) continue;
       const acc = otherByDay.get(row.keys[0]) ?? { clicks: 0, impressions: 0 };
-      acc.clicks += row.clicks ?? 0;
-      acc.impressions += row.impressions ?? 0;
+      add(acc, "clicks", row.clicks);
+      add(acc, "impressions", row.impressions);
       otherByDay.set(row.keys[0], acc);
     }
     out.push(
@@ -222,13 +231,14 @@ export async function collectBrand(ctx, site, windows, partialFrom, regex) {
     const nonBranded = loaded.nonBranded.byDay.get(day);
     const entry = {};
     for (const metric of ["clicks", "impressions"]) {
-      const value = (total[metric] ?? 0) - (branded?.[metric] ?? 0) - (nonBranded?.[metric] ?? 0);
-      if (value < 0) negative = true;
-      entry[metric] = value < 0 ? null : value;
+      const parts = [total[metric], branded ? branded[metric] : 0, nonBranded ? nonBranded[metric] : 0];
+      const value = parts.every(usable) ? parts[0] - parts[1] - parts[2] : null;
+      if (value !== null && value < 0) negative = true;
+      entry[metric] = usable(value) && value >= 0 ? value : null;
     }
     unlisted.set(day, entry);
-    const totalImpressions = total.impressions ?? 0;
-    share.set(day, { share: entry.impressions !== null && totalImpressions > 0 ? entry.impressions / totalImpressions : null });
+    const totalImpressions = total.impressions;
+    share.set(day, { share: entry.impressions !== null && usable(totalImpressions) && totalImpressions > 0 ? entry.impressions / totalImpressions : null });
   }
   if (negative) notes.push(`${label}: branded plus non-branded exceeded the property total on some days, unlisted is unknown there`);
   const out = [];
@@ -248,29 +258,34 @@ export async function collectBrand(ctx, site, windows, partialFrom, regex) {
 function toEntities(accumulators) {
   const entities = new Map();
   for (const [key, acc] of accumulators) {
-    entities.set(key, {
-      clicks: acc.clicks,
-      impressions: acc.impressions,
-      position: acc.impressions > 0 ? acc.weighted / acc.impressions : null,
-    });
+    const position = usable(acc.impressions) && acc.impressions > 0 && usable(acc.weighted) ? acc.weighted / acc.impressions : null;
+    entities.set(key, { clicks: acc.clicks, impressions: acc.impressions, position: usable(position) ? position : null });
   }
   return entities;
 }
 
+function weightedOf(row) {
+  if (!usable(row.impressions)) return null;
+  if (row.impressions === 0) return 0;
+  return usable(row.position) ? row.position * row.impressions : null;
+}
+
+function addRow(acc, row) {
+  add(acc, "clicks", row.clicks);
+  add(acc, "impressions", row.impressions);
+  add(acc, "weighted", weightedOf(row));
+}
+
 function aggregateRows(rows, keyOf) {
   const accumulators = new Map();
-  let incomplete = false;
   for (const row of rows) {
     const key = keyOf(row);
     if (!key) continue;
-    if (row.clicks === null || row.impressions === null) incomplete = true;
     const acc = accumulators.get(key) ?? { clicks: 0, impressions: 0, weighted: 0 };
-    acc.clicks += row.clicks ?? 0;
-    acc.impressions += row.impressions ?? 0;
-    acc.weighted += (row.position ?? 0) * (row.impressions ?? 0);
+    addRow(acc, row);
     accumulators.set(key, acc);
   }
-  return { entities: toEntities(accumulators), incomplete };
+  return { entities: toEntities(accumulators) };
 }
 
 export function aggregatePages(rows) {
@@ -294,20 +309,21 @@ export function summarizeGroups(entities, groups) {
   const summary = new Map(names.map((name) => [name, { clicks: 0, impressions: 0, weighted: 0, withImpressions: 0, withClicks: 0 }]));
   for (const [url, entity] of entities) {
     const acc = summary.get(assignGroup(url, groups));
-    acc.clicks += entity.clicks;
-    acc.impressions += entity.impressions;
-    acc.weighted += (entity.position ?? 0) * entity.impressions;
-    if (entity.impressions > 0) acc.withImpressions += 1;
-    if (entity.clicks > 0) acc.withClicks += 1;
+    add(acc, "clicks", entity.clicks);
+    add(acc, "impressions", entity.impressions);
+    add(acc, "weighted", weightedOf(entity));
+    add(acc, "withImpressions", usable(entity.impressions) ? Number(entity.impressions > 0) : null);
+    add(acc, "withClicks", usable(entity.clicks) ? Number(entity.clicks > 0) : null);
   }
   return names.map((name) => {
     const acc = summary.get(name);
+    const positive = usable(acc.impressions) && acc.impressions > 0;
     return {
       name,
       clicks: acc.clicks,
       impressions: acc.impressions,
-      ctr: acc.impressions > 0 ? acc.clicks / acc.impressions : null,
-      position: acc.impressions > 0 ? acc.weighted / acc.impressions : null,
+      ctr: positive && usable(acc.clicks) ? acc.clicks / acc.impressions : null,
+      position: positive && usable(acc.weighted) ? acc.weighted / acc.impressions : null,
       pagesWithImpressions: acc.withImpressions,
       pagesWithClicks: acc.withClicks,
     };
@@ -344,7 +360,7 @@ export async function collectGroups(ctx, site, windows, partialFrom, groups) {
     const aggregated = aggregatePages(result.rows);
     summaries.push({
       groups: new Map(summarizeGroups(aggregated.entities, groups).map((entry) => [entry.name, entry])),
-      completeness: frame.partial || result.truncated || aggregated.incomplete ? "partial" : "complete",
+      completeness: frame.partial || result.truncated ? "partial" : "complete",
       empty: result.rows.length === 0,
     });
   }
@@ -377,7 +393,9 @@ export function summarizeOpportunities(entities, minImpressions) {
     ["11-20", []],
   ]);
   for (const entity of entities.values()) {
-    if (entity.impressions < minImpressions || entity.position === null) continue;
+    if (!usable(entity.impressions)) return null;
+    if (entity.impressions < minImpressions) continue;
+    if (!usable(entity.clicks) || !usable(entity.position)) return null;
     const bucket = positionBucket(entity.position);
     if (buckets.has(bucket)) buckets.get(bucket).push({ ...entity, ctr: entity.clicks / entity.impressions });
   }
@@ -403,7 +421,9 @@ export function summarizeMovers(current, previous, { minImpressions, minClicks }
   for (const key of keys) {
     const now = current.get(key) ?? { clicks: 0, impressions: 0 };
     const before = previous.get(key) ?? { clicks: 0, impressions: 0 };
+    if (!usable(now.impressions) || !usable(before.impressions)) return null;
     if (Math.max(now.impressions, before.impressions) < minImpressions) continue;
+    if (!usable(now.clicks) || !usable(before.clicks)) return null;
     const delta = now.clicks - before.clicks;
     if (delta >= minClicks) up += 1;
     else if (delta <= -minClicks) down += 1;
@@ -414,7 +434,9 @@ export function summarizeMovers(current, previous, { minImpressions, minClicks }
 export function summarizePositionBuckets(entities) {
   const totals = new Map(POSITION_BUCKETS.map((bucket) => [bucket, 0]));
   for (const entity of entities.values()) {
-    if (entity.position === null) continue;
+    if (!usable(entity.impressions)) return null;
+    if (entity.impressions === 0) continue;
+    if (!usable(entity.position)) return null;
     const bucket = positionBucket(entity.position);
     totals.set(bucket, totals.get(bucket) + entity.impressions);
   }
@@ -427,8 +449,7 @@ async function loadEntities(ctx, site, notes, label, kind, window, aggregate) {
   );
   if (!result) return null;
   notes.push(...truncationNote(label, `${kind} opportunity`, result));
-  const aggregated = aggregate(result.rows);
-  return { entities: aggregated.entities, partial: result.truncated || aggregated.incomplete, empty: result.rows.length === 0 };
+  return { entities: aggregate(result.rows).entities, partial: result.truncated, empty: result.rows.length === 0 };
 }
 
 export async function collectOpportunities(ctx, site, windows, partialFrom) {
@@ -474,7 +495,9 @@ export async function collectOpportunities(ctx, site, windows, partialFrom) {
   }
   const queries = loaded.query.current;
   const queriesKnown = queries !== null && !queries.empty;
-  const suppressed = queriesKnown ? [...queries.entities.values()].filter((entity) => entity.impressions < settings.minImpressions).length : null;
+  const suppressed = queriesKnown
+    ? [...queries.entities.values()].filter((entity) => usable(entity.impressions) && entity.impressions < settings.minImpressions).length
+    : null;
   out.push(series("suppressed_queries", "count", dims, [windowPoint(current, suppressed, queriesKnown ? completeness(queries) : "unknown")]));
   const pages = loaded.page.current;
   const pagesKnown = pages !== null && !pages.empty;
