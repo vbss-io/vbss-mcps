@@ -24,6 +24,7 @@ const MAX_ERROR_CODE = 99999;
 const OTHER_GROUP = "(other)";
 const REAL_OTHER = "(other: value)";
 const WITHHELD_NOTE = "current month withheld until it closes";
+const PERIOD_SHAPE = /^\d{4}-\d{2}(?:-\d{2})?$/;
 const UNREADABLE_COUNT = "unrecognized response shape (health count)";
 const NO_DATA_NOTE = "no publishable data for this period";
 const AUTH_FAILURE_PATTERN = /authentication failed|AuthenticationFailed/i;
@@ -246,41 +247,51 @@ function tooGranular(metric, rows) {
   return new Set(rows.map((row) => row.key)).size > metric.maxDistinct;
 }
 
+function textForm(item) {
+  try {
+    return String(item);
+  } catch {
+    return "?";
+  }
+}
+
+function periodOf(doc) {
+  return doc !== null && typeof doc === "object" ? doc._id?.period : undefined;
+}
+
 function readRows(metric, documents, windows, maxRows, notes) {
   const label = metricKey(metric);
   const known = new Set(windows.map((window) => window.key));
   let docs = documents;
   if (docs.length > maxRows) {
-    const boundary = docs[maxRows]._id?.period;
+    const boundary = periodOf(docs[maxRows]);
     docs = docs.slice(0, maxRows);
-    if (docs.length > 0 && docs[docs.length - 1]._id?.period === boundary) {
-      docs = docs.filter((doc) => doc._id?.period !== boundary);
+    if (docs.length > 0 && periodOf(docs[docs.length - 1]) === boundary) {
+      docs = docs.filter((doc) => periodOf(doc) !== boundary);
     }
     notes.push(`${label}: more than ${maxRows} groups returned, the result was truncated and totals may be incomplete`);
   }
   const rows = [];
-  let ignored = false;
-  let unsafe = 0;
+  const poison = new Set();
+  let unreadable = false;
   for (const doc of docs) {
-    const period = doc._id?.period;
-    const value = readNumber(doc.value);
-    const count = toCount(doc.count);
-    if (typeof period !== "string" || !known.has(period) || value === null || count === null) {
-      ignored = true;
+    const period = periodOf(doc);
+    const value = readNumber(doc?.value);
+    const count = toCount(doc?.count);
+    if (typeof period !== "string" || !known.has(period) || !Number.isFinite(value) || count === null) {
+      unreadable = true;
+      if (typeof period === "string" && known.has(period)) poison.add(period);
+      else if (typeof period !== "string" || !PERIOD_SHAPE.test(period)) known.forEach((key) => poison.add(key));
       continue;
     }
     const raw = metric.dimensions.map((_, index) => doc._id[`d${index}`]);
     const tuple = raw.map(scalarDimension);
     const scalar = tuple.every((item) => item !== null);
-    if (!scalar) unsafe += 1;
-    const identity = raw.map((item, index) => (tuple[index] === null ? { raw: item } : tuple[index]));
+    const identity = raw.map((item, index) => (tuple[index] === null ? { raw: textForm(item) } : tuple[index]));
     rows.push({ period, tuple, scalar, key: JSON.stringify(identity), value, count });
   }
-  if (ignored) notes.push(`${label}: groups ignored because the date, the value or the count could not be read`);
-  if (unsafe > 0) {
-    notes.push(`${label}: ${unsafe} groups had dimension values outside the allowed shape; they were folded into ${OTHER_GROUP} or withheld`);
-  }
-  return rows;
+  if (unreadable) notes.push(`${label}: some groups could not be read; the affected periods are unknown`);
+  return { rows, poison };
 }
 
 function mergeRows(rows) {
@@ -298,22 +309,24 @@ function mergeRows(rows) {
   return [...groups.values()];
 }
 
-function settle(values, tally) {
+function settle(values, tally, poison) {
   const clean = new Map();
   for (const [period, value] of values) {
+    if (poison.has(period)) continue;
     if (inRange(value)) clean.set(period, value);
     else tally.unknown += 1;
   }
   return clean;
 }
 
-function seriesFor(metric, rows, view) {
-  const tally = { unknown: 0 };
+function seriesFor(metric, rows, view, poison) {
+  const tally = { unknown: 0, unsafe: 0 };
   if (rows.length === 0) return { series: [failedSeries(metric, view)], emitted: [], tally };
   const minSize = metric.minGroupSize;
   const kept = new Map();
   const others = new Map();
   for (const group of mergeRows(rows)) {
+    if (!group.scalar && group.count >= minSize) tally.unsafe += 1;
     if (group.scalar && group.count >= minSize) {
       const id = JSON.stringify(group.tuple);
       if (!kept.has(id)) kept.set(id, { tuple: group.tuple, values: new Map() });
@@ -331,9 +344,9 @@ function seriesFor(metric, rows, view) {
   for (const [period, other] of others) {
     if (other.count >= minSize) otherValues.set(period, other.value);
   }
-  const groups = [...kept.values()].map((group) => ({ ...group, values: settle(group.values, tally) }));
+  const groups = [...kept.values()].map((group) => ({ ...group, values: settle(group.values, tally, poison) }));
   if (otherValues.size > 0) {
-    groups.push({ tuple: metric.dimensions.map(() => OTHER_GROUP), values: settle(otherValues, tally) });
+    groups.push({ tuple: metric.dimensions.map(() => OTHER_GROUP), values: settle(otherValues, tally, poison) });
   }
   if (groups.length === 0 && metric.dimensions.length === 0) groups.push({ tuple: [], values: new Map() });
   if (groups.length === 0) return { series: [failedSeries(metric, view)], emitted: [], tally };
@@ -424,7 +437,7 @@ export async function collectSourceSnapshot(
         const pipeline = buildMetricPipeline(metric, queryRange, timezone, maxRows);
         guard(config, metric, pipeline);
         const documents = await runAggregate(clientManager, key, metric, pipeline);
-        const rows = readRows(metric, documents, queried, maxRows, notes);
+        const { rows, poison } = readRows(metric, documents, queried, maxRows, notes);
         if (tooGranular(metric, rows)) {
           notes.push(
             `${label}: ${granularNote(metric)} in the window, maxDistinct is ${metric.maxDistinct}); no dimension values emitted`
@@ -433,10 +446,15 @@ export async function collectSourceSnapshot(
           series.push(failedSeries(metric, view));
           continue;
         }
-        const built = seriesFor(metric, rows, view);
+        const built = seriesFor(metric, rows, view, poison);
         series.push(...built.series);
+        if (built.tally.unsafe > 0) {
+          notes.push(
+            `${metricKey(metric)}: ${built.tally.unsafe} groups had dimension values outside the allowed shape; they were folded into ${OTHER_GROUP}`
+          );
+        }
         if (built.tally.unknown > 0) {
-          notes.push(`${metricKey(metric)}: ${built.tally.unknown} totals were not finite or out of range and are unknown`);
+          notes.push(`${metricKey(metric)}: some totals were not finite or out of range and are unknown`);
         }
         if (hasUnpublishedPoint(built.series, queried)) notes.push(`${metricKey(metric)}: ${NO_DATA_NOTE}`);
         for (const row of built.emitted) {
