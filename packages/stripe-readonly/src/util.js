@@ -1,4 +1,16 @@
 export const REDACTED = "[REDACTED]";
+
+export class ValidationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ValidationError";
+  }
+}
+
+export const MIN_YEAR = 2000;
+export const MAX_YEAR = 2100;
+export const MIN_EPOCH_SECONDS = Date.UTC(MIN_YEAR, 0, 1) / 1000;
+export const MAX_EPOCH_SECONDS = Date.UTC(MAX_YEAR, 11, 31, 23, 59, 59) / 1000;
 export const UNATTRIBUTED = "unattributed";
 
 const KEY_PATTERN = /\b(?:rk|sk|pk)_(?:live|test)_[A-Za-z0-9*_]+/g;
@@ -47,11 +59,15 @@ export function redact(text, secrets = []) {
 }
 
 export function errorClass(error, { permission = null } = {}) {
-  if (error?.name !== "StripeApiError") return messageOf(error);
+  if (error?.name === "ValidationError") return String(error.message);
+  if (error?.name !== "StripeApiError") return "unexpected error";
+  if (typeof error.className === "string") return error.className;
   const status = error.status ?? null;
-  if (status === null) return "network error";
-  if (status === 404) return "not found";
+  if (!Number.isInteger(status)) return "network error";
+  if (status === 400) return "bad request";
+  if (status === 401) return "unauthorized";
   if (status === 403) return permission === null ? "permission denied" : `permission denied (${permission})`;
+  if (status === 404) return "not found";
   if (status === 429) return "rate limited";
   return `stripe error ${status}`;
 }
@@ -62,10 +78,6 @@ export function pathSegment(value) {
     throw new Error(`Invalid path segment "${text}"`);
   }
   return encodeURIComponent(text);
-}
-
-export function messageOf(error, secrets = []) {
-  return redact(error?.message ? error.message : String(error), secrets);
 }
 
 export function parseRetryAfter(value, nowMs = Date.now()) {
@@ -100,16 +112,21 @@ export async function withRetry(fn, { retries = 2, sleep = defaultSleep } = {}) 
 }
 
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const SAFE_DAY_TEXT = /^[0-9A-Za-z:+. -]{1,40}$/;
 
 export function normalizeDay(value, label) {
   if (typeof value !== "string" || value.trim() === "") {
-    throw new Error(`${label} is required (ISO date)`);
+    throw new ValidationError(`${label} is required (ISO date)`);
   }
   const text = value.trim();
   const day = DAY_PATTERN.test(text) ? text : text.slice(0, 10);
   const parsed = new Date(`${day}T00:00:00Z`);
   if (!DAY_PATTERN.test(day) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) {
-    throw new Error(`Invalid ${label}: "${value}"`);
+    throw new ValidationError(SAFE_DAY_TEXT.test(text) ? `Invalid ${label}: "${text}"` : `Invalid ${label}: not an ISO date`);
+  }
+  const year = Number(day.slice(0, 4));
+  if (year < MIN_YEAR || year > MAX_YEAR) {
+    throw new ValidationError(`Invalid ${label}: year must be between ${MIN_YEAR} and ${MAX_YEAR}`);
   }
   return day;
 }
@@ -124,11 +141,11 @@ export function parseRange(from, to) {
   const fromDay = normalizeDay(from, "from");
   const toDay = normalizeDay(to, "to");
   if (toDay < fromDay) {
-    throw new Error(`Invalid date range: to (${to}) is before from (${from})`);
+    throw new ValidationError(`Invalid date range: to (${toDay}) is before from (${fromDay})`);
   }
   const spanDays = (Date.parse(`${toDay}T00:00:00Z`) - Date.parse(`${fromDay}T00:00:00Z`)) / 86400000 + 1;
   if (spanDays > MAX_RANGE_DAYS) {
-    throw new Error(`Date range spans ${spanDays} days, the maximum is ${MAX_RANGE_DAYS}`);
+    throw new ValidationError(`Date range spans ${spanDays} days, the maximum is ${MAX_RANGE_DAYS}`);
   }
   return { from: fromDay, to: toDay };
 }
@@ -231,5 +248,6 @@ export function bucketOf(seconds, timeZone, groupBy) {
 }
 
 export function isoOfSeconds(seconds) {
-  return Number.isFinite(seconds) ? new Date(seconds * 1000).toISOString() : null;
+  if (!Number.isInteger(seconds) || seconds < MIN_EPOCH_SECONDS || seconds > MAX_EPOCH_SECONDS) return null;
+  return new Date(seconds * 1000).toISOString();
 }

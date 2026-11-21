@@ -147,7 +147,7 @@ test("unattributed money is emitted under the unattributed project, never droppe
   assert.equal(valueOf(find(snapshot, "fees", "unattributed", "BRL"), "2026-11").value, 4.8);
   assert.equal(valueOf(find(snapshot, "net", "unattributed", "BRL"), "2026-11").value, 45.2);
   assert.equal(find(snapshot, "gross", "unattributed", "USD"), undefined);
-  assert.ok(snapshot.notes.some((note) => note.includes("without a STRIPE_APP_PROJECTS mapping") && note.includes("otherapp")));
+  assert.ok(snapshot.notes.some((note) => note.includes("outside STRIPE_APP_PROJECTS") && !note.includes("otherapp")));
   assert.ok(snapshot.notes.some((note) => note.includes("other categories") && note.includes("transfer (1)")));
   for (const series of snapshot.series) {
     assert.equal(series.dimensions.currency, series.unit === "subscriptions" || series.unit === "payments" ? series.dimensions.currency : series.unit);
@@ -193,7 +193,7 @@ test("subscription metrics: new, canceled, failed payments, active and mrr", asy
   assert.equal(find(snapshot, "mrr", "proj-img", "BRL").unit, "BRL");
   assert.equal(find(snapshot, "subscriptions_active", "proj-sage", "BRL").points[0].value, 2);
   assert.deepEqual(find(snapshot, "mrr", "proj-sage", "BRL").points, [{ from: "2026-11-18", to: "2026-11-18", value: null, completeness: "unknown" }]);
-  assert.ok(snapshot.notes.some((note) => note === "vbss: mrr unknown for 1 active subscription with tiered, metered or no flat unit amount prices (project proj-sage, currency BRL)"));
+  assert.ok(snapshot.notes.some((note) => note === "vbss: mrr unknown for 1 active subscription with tiered, metered, incomplete or no flat unit amount prices (project proj-sage, currency BRL)"));
   assert.equal(find(snapshot, "subscriptions_active", "proj-rt", "USD").points[0].value, 0);
   assert.equal(find(snapshot, "subscriptions_trialing", "proj-rt", "USD").points[0].value, 1);
   assert.deepEqual(find(snapshot, "subscriptions_trialing", "proj-rt", "USD").points, [{ from: "2026-11-18", to: "2026-11-18", value: 1, completeness: "partial" }]);
@@ -220,8 +220,8 @@ test("revision is stable for identical content and changes with the content", as
 test("buckets by the configured time zone", async () => {
   const data = baseData();
   data.transactions = [
-    txn("txn_z1", "2026-11-01T02:00:00Z", "charge", 1000, 50, "brl", chargeObject("ch_z1", { metadata: { appId: "sage" } })),
-    txn("txn_z2", "2026-11-01T04:00:00Z", "charge", 2000, 100, "brl", chargeObject("ch_z2", { metadata: { appId: "sage" } })),
+    txn("txn_z1XXXXXX", "2026-11-01T02:00:00Z", "charge", 1000, 50, "brl", chargeObject("ch_z1XXXXXX", { metadata: { appId: "sage" } })),
+    txn("txn_z2XXXXXX", "2026-11-01T04:00:00Z", "charge", 2000, 100, "brl", chargeObject("ch_z2XXXXXX", { metadata: { appId: "sage" } })),
   ];
   data.subscriptions = [];
   data.invoices = [];
@@ -348,15 +348,15 @@ test("a vanished customer never leaks its id or Stripe's message into snapshot n
   const data = baseData();
   const route = makeRoute(data);
   const ctx = makeContext((call) => {
-    if (call.path.startsWith("/v1/customers/") && call.path !== "/v1/customers/cus_4") {
-      return stripeFail(404, "No such customer: 'cus_gone'", { code: "resource_missing" });
+    if (call.path.startsWith("/v1/customers/") && call.path !== "/v1/customers/cus_4XXXXXXX") {
+      return stripeFail(404, "No such customer: 'cus_goneXXXX'", { code: "resource_missing" });
     }
-    if (call.path === "/v1/payouts") return stripeFail(500, "oops cus_gone for acct_1Private");
+    if (call.path === "/v1/payouts") return stripeFail(500, "oops cus_goneXXXX for acct_1Private");
     return route(call);
   });
   const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
   const text = JSON.stringify(snapshot);
-  assert.equal(text.includes("cus_gone"), false);
+  assert.equal(text.includes("cus_goneXXXX"), false);
   assert.equal(text.includes("No such customer"), false);
   assert.equal(/\b(cus|pi|ch|in|sub|re|dp|txn)_[A-Za-z0-9]+/.test(text), false);
   assert.ok(snapshot.notes.some((note) => /^vbss: customer lookup failed \(not found\), app attribution fell back for \d+ items?$/.test(note)));
@@ -367,13 +367,13 @@ test("a failed query note carries only the error class", async () => {
   const route = makeRoute(data);
   for (const [status, expected] of [[404, "not found"], [429, "rate limited"], [418, "stripe error 418"]]) {
     const ctx = makeContext((call) => (call.path === "/v1/invoices"
-      ? stripeFail(status, "bad thing on cus_gone", { headers: { "retry-after": "0" } })
+      ? stripeFail(status, "bad thing on cus_goneXXXX", { headers: { "retry-after": "0" } })
       : route(call)));
     const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
     assert.ok(snapshot.notes.includes(`vbss: invoices query failed (${expected})`), expected);
   }
   const network = makeContext((call) => {
-    if (call.path === "/v1/invoices") throw new Error("socket cus_gone");
+    if (call.path === "/v1/invoices") throw new Error("socket cus_goneXXXX");
     return route(call);
   });
   const snapshot = await collectSourceSnapshot(network, RANGE, NOW);
@@ -391,7 +391,7 @@ test("period uses the real UTC instants of local midnight in the configured time
 
 test("mrr excludes trialing subscriptions and is known when every active price is flat", async () => {
   const data = baseData();
-  data.subscriptions = data.subscriptions.filter((item) => item.id !== "sub_6");
+  data.subscriptions = data.subscriptions.filter((item) => item.id !== "sub_6XXXXXXX");
   const snapshot = await collectSourceSnapshot(makeContext(makeRoute(data)), RANGE, NOW);
   assert.equal(find(snapshot, "mrr", "proj-sage", "BRL").points[0].value, 20);
   assert.equal(find(snapshot, "mrr", "proj-rt", "USD").points[0].value, 0);
@@ -411,25 +411,40 @@ test("past_due subscriptions get their own point and stay out of mrr", async () 
   assert.equal(find(unknown, "subscriptions_past_due", "proj-img", "BRL").points[0].value, null);
 });
 
-test("records without a currency never produce a null dimension and are counted in notes", async () => {
-  const data = baseData();
-  data.transactions.push(
-    txn("txn_nc1", "2026-11-16T10:00:00Z", "charge", 100, 5, null, chargeObject("ch_nc1", { metadata: { appId: "sage" } })),
-    txn("txn_nc2", "2026-11-16T11:00:00Z", "charge", 100, 5, undefined, chargeObject("ch_nc2", { metadata: { appId: "sage" } }))
+test("records without a currency fail the whole source closed, never a null dimension", async () => {
+  const withoutCurrency = (mutate) => {
+    const data = baseData();
+    mutate(data);
+    return data;
+  };
+  const money = await collectSourceSnapshot(
+    makeContext(makeRoute(withoutCurrency((data) => data.transactions.push(txn("txn_nc1XXXXX", "2026-11-16T10:00:00Z", "charge", 100, 5, null, chargeObject("ch_nc1XXXXX")))))),
+    RANGE,
+    NOW
   );
-  data.subscriptions.push(
-    subscription("sub_nc", "active", "2026-11-04T10:00:00Z", [{ price: { unit_amount: 100, recurring: { interval: "month" } }, quantity: 1 }], { currency: null, metadata: { appId: "indigo" } })
+  assertSnapshotShape(money);
+  assert.ok(money.notes.includes("vbss: balance_transactions query failed (unrecognized response shape (balance_transactions))"));
+  assert.ok(find(money, "gross", "proj-img", "BRL").points.every((point) => point.value === null && point.completeness === "unknown"));
+  const subs = await collectSourceSnapshot(
+    makeContext(makeRoute(withoutCurrency((data) => data.subscriptions.push(
+      subscription("sub_ncXXXXXX", "active", "2026-11-04T10:00:00Z", [{ price: { unit_amount: 100, recurring: { interval: "month", interval_count: 1 } }, quantity: 1 }], { currency: null })
+    )))),
+    RANGE,
+    NOW
   );
-  data.invoices.push({ id: "in_nc", status: "open", attempt_count: 1, created: seconds("2026-11-09T10:00:00Z"), currency: null, customer: "cus_1" });
-  const snapshot = await collectSourceSnapshot(makeContext(makeRoute(data)), RANGE, NOW);
-  assertSnapshotShape(snapshot);
-  for (const series of snapshot.series) {
-    assert.match(series.dimensions.currency, /^[A-Z]{3}$/);
-    assert.match(series.dimensions.project, /^[A-Za-z0-9_.-]+$/);
+  assertSnapshotShape(subs);
+  assert.ok(subs.notes.includes("vbss: subscriptions query failed (unexpected response (subscriptions))"));
+  assert.ok(find(subs, "subscriptions_new", "proj-img", "BRL").points.every((point) => point.value === null));
+  const invoices = await collectSourceSnapshot(
+    makeContext(makeRoute(withoutCurrency((data) => data.invoices.push({ id: "in_ncXXXXXX", status: "open", attempt_count: 1, created: seconds("2026-11-09T10:00:00Z"), currency: null, customer: "cus_1XXXXXXX" })))),
+    RANGE,
+    NOW
+  );
+  assert.ok(invoices.notes.includes("vbss: invoices query failed (unrecognized response shape (invoices))"));
+  for (const snapshot of [money, subs, invoices]) {
+    for (const series of snapshot.series) {
+      assert.match(series.dimensions.currency, /^[A-Z]{3}$/);
+      assert.match(series.dimensions.project, /^[A-Za-z0-9_.-]+$/);
+    }
   }
-  assert.ok(snapshot.notes.includes("vbss: 2 balance transactions without a currency were left out of the series"));
-  assert.ok(snapshot.notes.includes("vbss: 1 subscription without a currency were left out of the series"));
-  assert.ok(snapshot.notes.includes("vbss: 1 failed invoice without a currency were left out of the series"));
-  assert.equal(valueOf(find(snapshot, "gross", "proj-sage", "BRL"), "2026-11").value, 50);
-  assert.equal(find(snapshot, "subscriptions_active", "proj-img", "BRL").points[0].value, 1);
 });

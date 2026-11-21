@@ -1,6 +1,6 @@
 {
   "name": "@vbss-ai/mcp-stripe-readonly",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Read-only Stripe MCP server for balance, revenue, fees, refunds, disputes, payouts, subscriptions and a source contract v1 snapshot",
   "keywords": [

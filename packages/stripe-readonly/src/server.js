@@ -9,7 +9,7 @@ export function createServer({ env = process.env, fetchImpl = globalThis.fetch, 
   for (const account of config.accounts) {
     clients[account.key] = createClient({ apiKey: account.apiKey, apiVersion: config.apiVersion, fetchImpl, sleep });
   }
-  const server = new McpServer({ name: "Stripe Readonly MCP", version: "1.0.0" });
+  const server = new McpServer({ name: "Stripe Readonly MCP", version: "1.1.0" });
   registerTools(server, { config, clients, now });
   return server;
 }

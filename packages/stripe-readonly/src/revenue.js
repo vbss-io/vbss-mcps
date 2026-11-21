@@ -1,7 +1,10 @@
+import { unexpectedResponse } from "./client.js";
 import { createAggregator, projectFor } from "./ledger.js";
 import { createResolver, fetchBalanceTransactions, fetchInvoices, fetchSubscriptions } from "./stripe.js";
-import { monthlyMinorOf, normalizeCurrency, toMajor } from "./money.js";
+import { isSafeMinor, monthlyMinorOf, toMajor } from "./money.js";
 import { addDays, dayStartSeconds, redact, UNATTRIBUTED } from "./util.js";
+
+const SUBSCRIPTION_RESOURCE = "subscriptions";
 
 export function rangeSeconds(range, timeZone) {
   return {
@@ -12,7 +15,7 @@ export function rangeSeconds(range, timeZone) {
 
 export async function collectRevenue(client, config, range, groupBy) {
   const { fromSeconds, untilSeconds } = rangeSeconds(range, config.timeZone);
-  const resolver = createResolver(client);
+  const resolver = createResolver(client, { appProjects: config.appProjects });
   const aggregator = createAggregator({ timeZone: config.timeZone, groupBy });
   const result = await fetchBalanceTransactions(client, { fromSeconds, untilSeconds, maxPages: config.maxPages });
   for (const txn of result.items) {
@@ -23,7 +26,6 @@ export async function collectRevenue(client, config, range, groupBy) {
     rows: aggregator.rows(),
     payouts: aggregator.payouts(),
     ignored: aggregator.ignored(),
-    noCurrency: aggregator.noCurrency(),
     truncated: result.truncated,
     oldestCreatedSeconds: oldest,
     transactionCount: result.items.length,
@@ -32,29 +34,40 @@ export async function collectRevenue(client, config, range, groupBy) {
 }
 
 function intervalOf(item) {
-  const recurring = item?.price?.recurring ?? item?.plan ?? null;
-  if (!recurring?.interval) return null;
-  return { interval: recurring.interval, intervalCount: recurring.interval_count > 0 ? recurring.interval_count : 1 };
+  const recurring = item.price?.recurring ?? item.plan ?? null;
+  if (!recurring) return null;
+  return { interval: recurring.interval, intervalCount: recurring.interval_count };
+}
+
+function currencyOf(subscription) {
+  const first = subscription.items.data[0];
+  const currency = subscription.currency ?? first?.price?.currency ?? first?.plan?.currency ?? null;
+  if (currency === null) throw unexpectedResponse(SUBSCRIPTION_RESOURCE);
+  return currency;
+}
+
+function monthlyTotal(items) {
+  const values = items.map(monthlyMinorOf);
+  if (values.some((value) => value === null)) return { monthlyMinor: 0, mrrUnknown: true };
+  const total = values.reduce((sum, value) => sum + value, 0);
+  return isSafeMinor(total) ? { monthlyMinor: total, mrrUnknown: false } : { monthlyMinor: 0, mrrUnknown: true };
 }
 
 export async function collectSubscriptions(client, config) {
-  const resolver = createResolver(client);
+  const resolver = createResolver(client, { appProjects: config.appProjects });
   const result = await fetchSubscriptions(client, { maxPages: config.maxPages });
   const subscriptions = [];
   for (const subscription of result.items) {
-    const items = Array.isArray(subscription.items?.data) ? subscription.items.data : [];
-    const currency = normalizeCurrency(subscription.currency ?? items[0]?.price?.currency ?? items[0]?.plan?.currency);
-    const monthlyValues = items.map(monthlyMinorOf);
-    const mrrUnknown = monthlyValues.some((value) => value === null);
-    const monthlyMinor = monthlyValues.reduce((sum, value) => sum + (value ?? 0), 0);
+    const items = subscription.items.data;
+    const total = monthlyTotal(items);
     subscriptions.push({
-      status: subscription.status ?? "unknown",
-      createdSeconds: subscription.created ?? null,
+      status: subscription.status,
+      createdSeconds: subscription.created,
       endedSeconds: subscription.ended_at ?? subscription.canceled_at ?? null,
-      currency,
+      currency: currencyOf(subscription),
       app: await resolver.appOfSubscription(subscription),
-      monthlyMinor,
-      mrrUnknown,
+      monthlyMinor: total.monthlyMinor,
+      mrrUnknown: total.mrrUnknown || subscription.items.has_more === true,
       intervals: items.map(intervalOf).filter((value) => value !== null),
     });
   }
@@ -63,22 +76,18 @@ export async function collectSubscriptions(client, config) {
 
 export async function collectFailedPayments(client, config, range) {
   const { fromSeconds, untilSeconds } = rangeSeconds(range, config.timeZone);
-  const resolver = createResolver(client);
+  const resolver = createResolver(client, { appProjects: config.appProjects });
   const result = await fetchInvoices(client, { fromSeconds, untilSeconds, maxPages: config.maxPages });
   const failures = [];
-  let noCurrency = 0;
+  let unrecognizedStatus = 0;
   for (const invoice of result.items) {
-    const failed = (invoice.attempt_count ?? 0) >= 1 && (invoice.status === "open" || invoice.status === "uncollectible");
+    if (invoice.status === "other") unrecognizedStatus += 1;
+    const failed = invoice.attempt_count >= 1 && (invoice.status === "open" || invoice.status === "uncollectible");
     if (!failed) continue;
-    const currency = normalizeCurrency(invoice.currency);
-    if (currency === null) {
-      noCurrency += 1;
-      continue;
-    }
-    failures.push({ createdSeconds: invoice.created, currency, app: await resolver.appOfInvoice(invoice) });
+    failures.push({ createdSeconds: invoice.created, currency: invoice.currency, app: await resolver.appOfInvoice(invoice) });
   }
   const oldest = result.items.length > 0 ? result.items[result.items.length - 1].created : null;
-  return { failures, noCurrency, truncated: result.truncated, oldestCreatedSeconds: oldest, warnings: resolver.warnings() };
+  return { failures, unrecognizedStatus, truncated: result.truncated, oldestCreatedSeconds: oldest, warnings: resolver.warnings() };
 }
 
 function bump(map, key, init) {
@@ -105,7 +114,7 @@ export function summarizeSubscriptions(config, account, data) {
       seen.add(key);
       bump(intervals, key, () => ({ interval, intervalCount, subscriptions: 0 })).subscriptions += 1;
     }
-    if (item.status === "active" && item.currency !== null) {
+    if (item.status === "active") {
       const entry = bump(mrr, `${item.currency}|${app}`, () => ({
         currency: item.currency,
         app,
@@ -115,8 +124,9 @@ export function summarizeSubscriptions(config, account, data) {
         unknown: 0,
       }));
       entry.subscriptions += 1;
-      if (item.mrrUnknown) entry.unknown += 1;
-      else entry.minor += item.monthlyMinor;
+      const next = entry.minor + item.monthlyMinor;
+      if (item.mrrUnknown || !isSafeMinor(next)) entry.unknown += 1;
+      else entry.minor = next;
     }
   }
   const mrrRows = [...mrr.values()]
@@ -129,10 +139,12 @@ export function summarizeSubscriptions(config, account, data) {
   const totals = new Map();
   for (const entry of mrr.values()) {
     const total = bump(totals, entry.currency, () => ({ currency: entry.currency, minor: 0, unknown: 0 }));
-    total.minor += entry.minor;
+    const next = total.minor + entry.minor;
+    if (isSafeMinor(next)) total.minor = next;
+    else total.unknown += 1;
     total.unknown += entry.unknown;
   }
-  const missingCurrency = data.subscriptions.filter((item) => item.currency === null).length;
+  const unrecognizedStatus = byStatus.other ?? 0;
   const unknownTotal = mrrRows.reduce((sum, row) => sum + row.unknownSubscriptions, 0);
   return {
     account: account.key,
@@ -148,9 +160,9 @@ export function summarizeSubscriptions(config, account, data) {
       .sort((a, b) => a.currency.localeCompare(b.currency)),
     truncated: data.truncated,
     notes: [
-      ...(unknownTotal > 0 ? [`mrr unknown for ${unknownTotal} active subscription${unknownTotal === 1 ? "" : "s"} with tiered, metered or no flat unit amount prices`] : []),
+      ...(unknownTotal > 0 ? [`mrr unknown for ${unknownTotal} active subscription${unknownTotal === 1 ? "" : "s"} with tiered, metered, incomplete or no flat unit amount prices`] : []),
       ...(data.truncated ? ["subscription list truncated, totals are partial"] : []),
-      ...(missingCurrency > 0 ? [`${missingCurrency} subscription${missingCurrency === 1 ? "" : "s"} without a currency were left out of mrr`] : []),
+      ...(unrecognizedStatus > 0 ? [`${unrecognizedStatus} subscription${unrecognizedStatus === 1 ? "" : "s"} with an unrecognized status are counted as other`] : []),
       ...data.warnings,
     ].map((note) => redact(note)),
   };

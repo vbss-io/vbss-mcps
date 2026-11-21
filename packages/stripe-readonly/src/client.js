@@ -1,16 +1,31 @@
-import { defaultSleep, messageOf, parseRetryAfter, redact, withRetry } from "./util.js";
+import { defaultSleep, parseRetryAfter, withRetry } from "./util.js";
 
 export const BASE_URL = "https://api.stripe.com";
 
 export class StripeApiError extends Error {
-  constructor(message, { status = null, code = null, type = null, retryAfterMs = null } = {}) {
+  constructor(message, { status = null, retryAfterMs = null, className = null, expired = false } = {}) {
     super(message);
     this.name = "StripeApiError";
     this.status = status;
-    this.code = code;
-    this.type = type;
     this.retryAfterMs = retryAfterMs;
+    this.className = className;
+    this.expired = expired;
   }
+}
+
+export function resourceOf(path) {
+  const segment = String(path).split("/")[2] ?? "";
+  return /^[a-z_]+$/.test(segment) ? segment : "unknown";
+}
+
+export function shapeError(resource) {
+  const className = `unrecognized response shape (${resource})`;
+  return new StripeApiError(className, { status: 200, className });
+}
+
+export function unexpectedResponse(resource) {
+  const className = `unexpected response (${resource})`;
+  return new StripeApiError(className, { status: 200, className });
 }
 
 export function isAuthError(error) {
@@ -22,7 +37,7 @@ export function isPermissionError(error) {
 }
 
 export function isExpiredCredential(error) {
-  return error?.code === "api_key_expired" || (isAuthError(error) && /expired/i.test(error.message));
+  return error?.expired === true;
 }
 
 export function buildQuery(params, searchParams = new URLSearchParams()) {
@@ -51,6 +66,13 @@ function hasDotSegment(path) {
   });
 }
 
+function expiredBy(status, payload) {
+  const error = payload !== null && typeof payload === "object" ? payload.error : null;
+  if (error === null || typeof error !== "object") return false;
+  if (error.code === "api_key_expired") return true;
+  return status === 401 && typeof error.message === "string" && /expired/i.test(error.message);
+}
+
 export function createClient({ apiKey, apiVersion, fetchImpl = globalThis.fetch, baseUrl = BASE_URL, sleep = defaultSleep, timeoutMs = 30000 }) {
   const secrets = [apiKey];
 
@@ -71,8 +93,8 @@ export function createClient({ apiKey, apiVersion, fetchImpl = globalThis.fetch,
     let response;
     try {
       response = await fetchImpl(url.toString(), init);
-    } catch (error) {
-      throw new StripeApiError(`request failed: ${messageOf(error, secrets)}`);
+    } catch {
+      throw new StripeApiError("network error", { className: "network error" });
     }
     let payload = null;
     try {
@@ -82,21 +104,18 @@ export function createClient({ apiKey, apiVersion, fetchImpl = globalThis.fetch,
       if (error instanceof SyntaxError) {
         payload = null;
       } else {
-        throw new StripeApiError(`failed to read response: ${messageOf(error, secrets)}`, { status: response.status });
+        throw new StripeApiError("network error", { status: null, className: "network error" });
       }
     }
+    const status = Number.isInteger(response.status) ? response.status : null;
     if (!response.ok) {
-      const detail = payload?.error?.message ?? (response.statusText || "request failed");
-      throw new StripeApiError(`HTTP ${response.status}: ${redact(detail, secrets)}`, {
-        status: response.status,
-        code: payload?.error?.code ?? null,
-        type: payload?.error?.type ?? null,
+      throw new StripeApiError(`HTTP ${status}`, {
+        status,
+        expired: expiredBy(status, payload),
         retryAfterMs: parseRetryAfter(response.headers?.get?.("retry-after")),
       });
     }
-    if (payload === null) {
-      throw new StripeApiError("response was not valid JSON", { status: response.status });
-    }
+    if (payload === null) throw unexpectedResponse(resourceOf(path));
     return payload;
   }
 

@@ -96,7 +96,9 @@ test("revenue_summary groups by month, currency and app with refunds, disputes a
   assert.equal(row("JPY", "sage").gross, 3000);
   assert.equal(row("USD", "ridge-line").net, 19.12);
   assert.equal(row("BRL", "unattributed").project, "unattributed");
-  assert.equal(row("BRL", "otherapp").project, "unattributed");
+  assert.equal(row("BRL", "otherapp"), undefined);
+  assert.equal(row("BRL", "unattributed").gross, 50);
+  assert.ok(account.notes.some((note) => note.includes("outside STRIPE_APP_PROJECTS")));
   assert.deepEqual(account.payouts, [{ period: "2026-11", currency: "BRL", payouts: 80 }]);
   assert.ok(account.notes.some((note) => note.includes("transfer (1)")));
   const text = JSON.stringify(result);
@@ -134,8 +136,8 @@ test("list_balance_transactions returns sanitized rows with app and project, hon
   ]);
   assert.equal(first.app, "indigo");
   assert.equal(first.project, "proj-img");
-  assert.equal(account.transactions.find((item) => item.id === "txn_t4").app, "unattributed");
-  assert.equal(account.transactions.find((item) => item.id === "txn_t5").amount, -30);
+  assert.equal(account.transactions.find((item) => item.id === "txn_t4XXXXXX").app, "unattributed");
+  assert.equal(account.transactions.find((item) => item.id === "txn_t5XXXXXX").amount, -30);
   const text = JSON.stringify(result);
   assert.ok(!text.includes("Private description") && !text.includes("cus_") && !text.includes("private@example.test"));
   const txnCall = ctx.calls.find((call) => call.path === "/v1/balance_transactions");
@@ -151,10 +153,10 @@ test("list_balance_transactions returns sanitized rows with app and project, hon
 test("list_payouts returns the sanitized payout fields", async () => {
   const { server } = setup();
   const [account] = parseText(await server.call("list_payouts", { from: "2026-11-01", to: "2026-11-18", limit: 50 })).accounts;
-  assert.deepEqual(account.payouts, [{ id: "po_1", amount: 80, currency: "BRL", arrival_date: "2026-11-12T00:00:00.000Z", status: "paid" }]);
+  assert.deepEqual(account.payouts, [{ id: "po_1XXXXXXX", amount: 80, currency: "BRL", arrival_date: "2026-11-12T00:00:00.000Z", status: "paid" }]);
   assert.equal(account.moreAvailable, false);
   const text = JSON.stringify(account);
-  assert.ok(!text.includes("ba_private") && !text.includes("description"));
+  assert.ok(!text.includes("ba_privateX") && !text.includes("description"));
   assert.equal((await server.call("list_payouts", { from: "x", to: "y", limit: 5 })).isError, true);
 });
 
@@ -176,13 +178,13 @@ test("subscriptions_summary counts by status, app and interval and computes mrr 
   });
   assert.equal(summary.mrr.some((item) => item.currency === "USD"), false);
   assert.deepEqual(summary.mrrByCurrency, [{ currency: "BRL", mrr: null }]);
-  assert.ok(summary.notes.includes("mrr unknown for 1 active subscription with tiered, metered or no flat unit amount prices"));
+  assert.ok(summary.notes.includes("mrr unknown for 1 active subscription with tiered, metered, incomplete or no flat unit amount prices"));
   assert.equal(JSON.stringify(summary).includes("cus_"), false);
 });
 
 test("subscriptions_summary handles truncation, missing apps and failures", async () => {
   const data = baseData();
-  data.subscriptions = data.subscriptions.map((item) => ({ ...item, metadata: {}, customer: "cus_unknown" }));
+  data.subscriptions = data.subscriptions.map((item) => ({ ...item, metadata: {}, customer: "cus_unknownX" }));
   const config = { ...makeConfig(), maxPages: 1 };
   const { server } = setup(data, { config, route: makeRoute(data, { pageSize: 3 }) });
   const [summary] = parseText(await server.call("subscriptions_summary")).accounts;
@@ -234,7 +236,7 @@ test("createServer builds one client per account and refuses secret keys", async
 
 test("subscriptions_summary reports a known mrr when every active price is flat", async () => {
   const data = baseData();
-  data.subscriptions = data.subscriptions.filter((item) => item.id !== "sub_6");
+  data.subscriptions = data.subscriptions.filter((item) => item.id !== "sub_6XXXXXXX");
   const { server } = setup(data);
   const [summary] = parseText(await server.call("subscriptions_summary")).accounts;
   assert.deepEqual(summary.mrrByCurrency, [{ currency: "BRL", mrr: 30 }]);
@@ -245,8 +247,8 @@ test("tool outputs and errors never carry Stripe free text or customer ids", asy
   const data = baseData();
   const route = makeRoute(data);
   const { server } = setup(data, {
-    route: (call) => (call.path === "/v1/customers/cus_3" || call.path === "/v1/customers/cus_s2"
-      ? stripeFail(404, "No such customer: 'cus_gone'", { code: "resource_missing" })
+    route: (call) => (call.path === "/v1/customers/cus_3XXXXXXX" || call.path === "/v1/customers/cus_s2XXXXXX"
+      ? stripeFail(404, "No such customer: 'cus_goneXXXX'", { code: "resource_missing" })
       : route(call)),
   });
   const outputs = [
@@ -256,13 +258,13 @@ test("tool outputs and errors never carry Stripe free text or customer ids", asy
   ];
   for (const output of outputs) {
     const text = output.content[0].text;
-    assert.equal(text.includes("cus_gone"), false);
+    assert.equal(text.includes("cus_goneXXXX"), false);
     assert.equal(text.includes("No such customer"), false);
     assert.equal(/\bcus_/.test(text), false);
   }
   const [account] = parseText(outputs[0]).accounts;
   assert.ok(account.notes.includes("customer lookup failed (not found), app attribution fell back for 1 item"));
-  const failing = setup(data, { route: () => stripeFail(500, "Something with cus_gone and rk_test_abc12345") });
+  const failing = setup(data, { route: () => stripeFail(500, "Something with cus_goneXXXX and rk_test_abc12345") });
   const refused = await failing.server.call("revenue_summary", { from: "2026-11-01", to: "2026-11-18", groupBy: "month" });
   const [entry] = parseText(refused).accounts;
   assert.equal(entry.error, "stripe error 500");
@@ -279,16 +281,18 @@ test("subscriptions_summary counts past_due separately and documents that mrr is
   assert.match(server.tools.get("subscriptions_summary").description, /trialing and past_due are not in MRR/);
 });
 
-test("records without a currency are left out with a note instead of producing a null dimension", async () => {
+test("records without a currency make the affected tool report a class instead of a partial result", async () => {
   const data = baseData();
-  data.transactions.push(txn("txn_nc", "2026-11-16T10:00:00Z", "charge", 100, 5, null, chargeObject("ch_nc", { metadata: { appId: "sage" } })));
-  data.subscriptions.push({ ...data.subscriptions[0], id: "sub_nc", currency: null, items: { data: [{ price: { unit_amount: 100, recurring: { interval: "month" } }, quantity: 1 }] } });
+  data.transactions.push(txn("txn_ncXXXXXX", "2026-11-16T10:00:00Z", "charge", 100, 5, null, chargeObject("ch_ncXXXXXX", { metadata: { appId: "sage" } })));
+  data.subscriptions.push({ ...data.subscriptions[0], id: "sub_ncXXXXXX", currency: null, items: { data: [{ price: { unit_amount: 100, recurring: { interval: "month", interval_count: 1 } }, quantity: 1 }] } });
   const { server } = setup(data);
   const [revenue] = parseText(await server.call("revenue_summary", { from: "2026-11-01", to: "2026-11-18", groupBy: "month" })).accounts;
-  assert.ok(revenue.notes.includes("1 balance transaction without a currency were left out"));
-  assert.ok(revenue.rows.every((row) => /^[A-Z]{3}$/.test(row.currency)));
+  assert.equal(revenue.error, "unrecognized response shape (balance_transactions)");
+  assert.equal(revenue.rows, undefined);
   const [summary] = parseText(await server.call("subscriptions_summary")).accounts;
-  assert.ok(summary.notes.includes("1 subscription without a currency were left out of mrr"));
-  assert.ok(summary.mrr.every((row) => /^[A-Z]{3}$/.test(row.currency)));
-  assert.equal(summary.total, 8);
+  assert.equal(summary.error, "unexpected response (subscriptions)");
+  const listed = parseText(await server.call("list_balance_transactions", { from: "2026-11-01", to: "2026-11-18", limit: 100 })).accounts[0];
+  assert.equal(listed.count, listed.transactions.length);
+  assert.ok(listed.notes.includes("1 balance transaction with an unrecognized shape were left out"));
+  assert.ok(listed.transactions.every((item) => /^[A-Z]{3}$/.test(item.currency)));
 });

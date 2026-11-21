@@ -12,13 +12,15 @@ import {
   publicTransaction,
 } from "./stripe.js";
 import { toMajor } from "./money.js";
-import { errorClass, errorResult, parseRange, redact, textResult, truncatedResult, UNATTRIBUTED } from "./util.js";
+import { errorClass, errorResult, parseRange, redact, textResult, truncatedResult, UNATTRIBUTED, ValidationError } from "./util.js";
+
+const SAFE_NAME = /^[A-Za-z0-9_.-]{1,40}$/;
 
 function selectAccounts(config, name) {
   if (name === undefined) return config.accounts;
   const found = config.accounts.find((account) => account.key === name || account.label === name);
   if (!found) {
-    throw new Error(`Account "${name}" is not configured. Configured: ${config.accounts.map((account) => account.key).join(", ")}`);
+    throw new ValidationError(`Account ${SAFE_NAME.test(name) ? `"${name}"` : "name"} is not configured. Configured: ${config.accounts.map((account) => account.key).join(", ")}`);
   }
   return [found];
 }
@@ -89,7 +91,6 @@ export function registerTools(server, { config, clients, now = () => new Date() 
         const accounts = await perAccount(account, async (entry, client) => {
           const data = await collectRevenue(client, config, range, groupBy);
           const notes = [...data.warnings];
-          if (data.noCurrency > 0) notes.push(`${data.noCurrency} balance transaction${data.noCurrency === 1 ? "" : "s"} without a currency were left out`);
           if (data.truncated) notes.push(`balance transaction list truncated after ${data.transactionCount} items, older periods are partial`);
           const ignored = ignoredNote(data.ignored);
           if (ignored !== null) notes.push(ignored);
@@ -125,14 +126,16 @@ export function registerTools(server, { config, clients, now = () => new Date() 
         const range = parseRange(from, to);
         const accounts = await perAccount(account, async (entry, client) => {
           const { fromSeconds, untilSeconds } = rangeSeconds(range, config.timeZone);
-          const result = await fetchBalanceTransactions(client, { fromSeconds, untilSeconds, type: type ?? null, limit, maxPages: 1 });
-          const resolver = createResolver(client);
+          const result = await fetchBalanceTransactions(client, { fromSeconds, untilSeconds, type: type ?? null, limit, maxPages: 1, onInvalid: "skip" });
+          const resolver = createResolver(client, { appProjects: config.appProjects });
           const transactions = [];
           for (const txn of result.items) {
             const app = await resolver.appOfTransaction(txn);
             transactions.push(publicTransaction(txn, app ?? UNATTRIBUTED, projectFor(config, entry, app)));
           }
-          return { count: transactions.length, moreAvailable: result.truncated, transactions, notes: resolver.warnings().map((note) => redact(note, secrets)) };
+          const notes = resolver.warnings();
+          if (result.invalid > 0) notes.push(`${result.invalid} balance transaction${result.invalid === 1 ? "" : "s"} with an unrecognized shape were left out`);
+          return { count: transactions.length, moreAvailable: result.truncated, transactions, notes: notes.map((note) => redact(note, secrets)) };
         });
         return truncatedResult({ accounts });
       } catch (error) {
@@ -155,8 +158,9 @@ export function registerTools(server, { config, clients, now = () => new Date() 
         const range = parseRange(from, to);
         const accounts = await perAccount(account, async (_, client) => {
           const { fromSeconds, untilSeconds } = rangeSeconds(range, config.timeZone);
-          const result = await fetchPayouts(client, { fromSeconds, untilSeconds, limit, maxPages: 1 });
-          return { count: result.items.length, moreAvailable: result.truncated, payouts: result.items.map(publicPayout) };
+          const result = await fetchPayouts(client, { fromSeconds, untilSeconds, limit, maxPages: 1, onInvalid: "skip" });
+          const notes = result.invalid > 0 ? [`${result.invalid} payout${result.invalid === 1 ? "" : "s"} with an unrecognized shape were left out`] : [];
+          return { count: result.items.length, moreAvailable: result.truncated, payouts: result.items.map(publicPayout), notes };
         });
         return truncatedResult({ accounts });
       } catch (error) {
