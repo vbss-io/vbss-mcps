@@ -1,3 +1,4 @@
+import { BROWSERS, COUNTRIES, OPERATING_SYSTEMS, OTHER_NAME } from "./names.js";
 import { isRecord, toNumber } from "./util.js";
 
 export const REDACTED_LABEL = "(redacted)";
@@ -9,7 +10,8 @@ export const MAX_COUNT = 1e12;
 export const MAX_PAGES_PER_SESSION = 1000;
 export const MAX_PERCENT = 100;
 export const MAX_DIGITS_PER_VALUE = 4;
-export const MAX_NAME_WORDS = 4;
+export const MAX_HOST_DIGITS = 8;
+export const MAX_HOST_DIGIT_RUN = 4;
 export const MAX_PATH_SEGMENTS = 6;
 export const MAX_HOST_LENGTH = 100;
 export const MAX_DECODE_ROUNDS = 3;
@@ -17,8 +19,6 @@ export const ROW_CAP = 1000;
 
 const KNOWN_TOKENS = new Set(["(direct)", "(none)", NOT_SET_LABEL, "(other)", REDACTED_LABEL]);
 const SOURCE_SIDE = /^[a-z0-9][a-z0-9._-]{0,48}$/;
-const COUNTRY_VALUE = /^\p{L}[\p{L} ()'’&-]{0,48}$/u;
-const NAME_WORD = /^\p{L}[\p{L}.-]{0,19}$/u;
 const VERSION_SUFFIX = /\s+v?\d{1,4}(\.\d{1,4}){0,3}$/i;
 const CONTROL = new RegExp("[\x00-\x1f\x7f-\x9f" + String.fromCharCode(0x2028, 0x2029) + "]");
 const HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -110,29 +110,35 @@ export function sanitizeSourceSide(value) {
   return SOURCE_SIDE.test(lower) && digitCount(lower) <= MAX_DIGITS_PER_VALUE ? lower : REDACTED_LABEL;
 }
 
-export function sanitizeName(value) {
-  const text = textOf(value);
-  if (text === null) return REDACTED_LABEL;
-  const trimmed = text.trim();
-  if (!trimmed) return NOT_SET_LABEL;
-  if (KNOWN_TOKENS.has(trimmed.toLowerCase())) return trimmed.toLowerCase();
-  const words = trimmed.replace(VERSION_SUFFIX, "").split(/ +/);
-  const valid = words.length <= MAX_NAME_WORDS && words.every((word) => NAME_WORD.test(word)) && !isTokenLike(trimmed);
-  return valid ? words.join(" ") : REDACTED_LABEL;
+function nameKey(text) {
+  return text
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
 }
 
-export function sanitizeCountry(value) {
-  const text = textOf(value);
-  if (text === null) return REDACTED_LABEL;
-  const trimmed = text.trim();
-  if (!trimmed) return NOT_SET_LABEL;
-  if (KNOWN_TOKENS.has(trimmed.toLowerCase())) return trimmed.toLowerCase();
-  const words = trimmed.split(/\s+/).length;
-  return COUNTRY_VALUE.test(trimmed) && words <= MAX_NAME_WORDS && !isTokenLike(trimmed) ? trimmed : REDACTED_LABEL;
+function closedNames(allowed, { stripVersion }) {
+  const canonical = new Map(allowed.map((item) => [nameKey(item), item]));
+  return (value) => {
+    const text = textOf(value);
+    if (text === null) return OTHER_NAME;
+    const key = nameKey(stripVersion ? text.trim().replace(VERSION_SUFFIX, "") : text);
+    if (!key) return NOT_SET_LABEL;
+    if (key === NOT_SET_LABEL) return NOT_SET_LABEL;
+    return canonical.get(key) ?? OTHER_NAME;
+  };
 }
+
+export const sanitizeBrowser = closedNames(BROWSERS, { stripVersion: true });
+export const sanitizeOs = closedNames(OPERATING_SYSTEMS, { stripVersion: true });
+export const sanitizeCountry = closedNames(COUNTRIES, { stripVersion: false });
 
 function validHost(host) {
   if (host.length === 0 || host.length > MAX_HOST_LENGTH || isTokenLike(host)) return false;
+  if (/\d{5}/.test(host) || digitCount(host) > MAX_HOST_DIGITS) return false;
   const labels = host.split(".");
   return labels.every((label) => HOST_LABEL.test(label)) && !/^\d+$/.test(labels[labels.length - 1]);
 }
@@ -196,20 +202,40 @@ function numeric({ max }) {
   };
 }
 
-function dimension(sanitizer, empty) {
+function dimension(sanitizer) {
   return (value) => {
-    if (value === null || value === undefined) return { value: empty, invalid: false };
-    const result = sanitizer(value);
-    return { value: result, invalid: typeof value !== "string" };
+    if (value === null || value === undefined || (typeof value === "string" && value.trim() === "")) {
+      return { value: null, invalid: false };
+    }
+    if (typeof value !== "string") return { reject: true };
+    return { value: sanitizer(value), invalid: false };
   };
 }
 
-const RULES = new Map(
+const DIMENSION_RULES = new Map(
   [
+    ["device", "device", sanitizeDevice],
+    ["os", "os", sanitizeOs],
+    ["browser", "browser", sanitizeBrowser],
+    ["country", "country", sanitizeCountry],
+    ["country/region", "country", sanitizeCountry],
+    ["countryregion", "country", sanitizeCountry],
+    ["source", "source", sanitizeSourceSide],
+    ["medium", "medium", sanitizeSourceSide],
+    ["campaign", "campaign", sanitizeSourceSide],
+    ["channel", "channel", sanitizeChannel],
+    ["url", "url", sanitizeUrl],
+    ["referrerurl", "url", sanitizeUrl],
+  ].map(([key, group, sanitizer]) => [key, { group, apply: dimension(sanitizer) }])
+);
+
+const RULES = new Map([
+  ...DIMENSION_RULES,
+  ...[
     ["totalsessioncount", "sessions", numeric(COUNT)],
     ["totalbotsessioncount", "botSessions", numeric(COUNT)],
     ["distinctusercount", "users", numeric(COUNT)],
-    ["distantusercount", "users", numeric(COUNT)],
+    ["distantusercount", "distantUsers", numeric(COUNT)],
     ["pagespersessionpercentage", "pagesPerSession", numeric(PAGES)],
     ["sessionscount", "sessionsCount", numeric(COUNT)],
     ["sessionswithmetricpercentage", "sessionsWithMetric", numeric(PERCENT)],
@@ -218,25 +244,18 @@ const RULES = new Map(
     ["totaltime", "totalTime", numeric(COUNT)],
     ["activetime", "activeTime", numeric(COUNT)],
     ["visitscount", "visits", numeric(COUNT)],
-    ["device", "device", dimension(sanitizeDevice, UNKNOWN_DEVICE)],
-    ["os", "os", dimension(sanitizeName, NOT_SET_LABEL)],
-    ["browser", "browser", dimension(sanitizeName, NOT_SET_LABEL)],
-    ["country", "country", dimension(sanitizeCountry, NOT_SET_LABEL)],
-    ["country/region", "country", dimension(sanitizeCountry, NOT_SET_LABEL)],
-    ["countryregion", "country", dimension(sanitizeCountry, NOT_SET_LABEL)],
-    ["source", "source", dimension(sanitizeSourceSide, NOT_SET_LABEL)],
-    ["medium", "medium", dimension(sanitizeSourceSide, NOT_SET_LABEL)],
-    ["campaign", "campaign", dimension(sanitizeSourceSide, NOT_SET_LABEL)],
-    ["channel", "channel", dimension(sanitizeChannel, NOT_SET_LABEL)],
-    ["url", "url", dimension(sanitizeUrl, NOT_SET_LABEL)],
-    ["referrerurl", "url", dimension(sanitizeUrl, NOT_SET_LABEL)],
-  ].map(([key, group, apply]) => [key, { group, apply }])
-);
+  ].map(([key, group, apply]) => [key, { group, apply }]),
+]);
 
 const KEY_SHAPE = /^[A-Za-z/]{1,40}$/;
 const TITLE_KEY = /title/i;
+const LABEL_KEY = "name";
 
-export function sanitizeRow(row) {
+export function labelRuleFor(dimensions) {
+  return Array.isArray(dimensions) && dimensions.length === 1 ? (DIMENSION_RULES.get(String(dimensions[0]).toLowerCase()) ?? null) : null;
+}
+
+export function sanitizeRow(row, labelRule = null) {
   if (!isRecord(row)) return null;
   const output = {};
   const seen = new Set();
@@ -244,14 +263,16 @@ export function sanitizeRow(row) {
   let invalidFields = 0;
   for (const [key, value] of Object.entries(row)) {
     if (TITLE_KEY.test(key)) continue;
-    const rule = KEY_SHAPE.test(key) ? RULES.get(key.toLowerCase()) : undefined;
-    if (rule === undefined) {
+    const lower = key.toLowerCase();
+    const rule = KEY_SHAPE.test(key) ? (lower === LABEL_KEY ? labelRule : RULES.get(lower)) : null;
+    if (rule === null || rule === undefined) {
       droppedFields += 1;
       continue;
     }
     if (seen.has(rule.group)) return null;
     seen.add(rule.group);
     const result = rule.apply(value);
+    if (result.reject) return null;
     if (result.invalid) invalidFields += 1;
     output[key] = result.value;
   }

@@ -180,7 +180,7 @@ const NUMERIC_PATTERN = /^-?\d+(\.\d+)?$/;
 export function toNumber(value) {
   let number = null;
   if (typeof value === "number") number = value;
-  else if (typeof value === "string" && NUMERIC_PATTERN.test(value)) number = Number(value);
+  else if (typeof value === "string" && NUMERIC_PATTERN.test(value.trim())) number = Number(value.trim());
   if (number === null || !Number.isFinite(number)) return null;
   return number === 0 ? 0 : number;
 }

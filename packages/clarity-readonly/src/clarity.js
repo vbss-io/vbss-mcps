@@ -4,7 +4,7 @@ import {
   MAX_PAGES_PER_SESSION,
   MAX_PERCENT,
   ROW_CAP,
-  UNKNOWN_DEVICE,
+  labelRuleFor,
   sanitizeRow,
 } from "./breakdowns.js";
 import { shapeError } from "./client.js";
@@ -81,26 +81,27 @@ export function metricValue(metric, value) {
   return { value: number, invalid: false };
 }
 
-function sanitizeBlock(metric, information) {
+function sanitizeBlock(metric, information, labelRule) {
   const rows = [];
   let rejectedRows = Math.max(0, information.length - ROW_CAP);
   let fields = 0;
   for (const raw of information.slice(0, ROW_CAP)) {
-    const result = sanitizeRow(raw);
+    const result = sanitizeRow(raw, labelRule);
     if (result === null) {
       rejectedRows += 1;
       continue;
     }
     rows.push(result.row);
-    fields += result.droppedFields + result.invalidFields;
+    fields += result.invalidFields;
   }
   return { block: { metric, rows, rejectedRows, truncated: information.length >= ROW_CAP }, fields };
 }
 
-export function parseBlocks(payload) {
+export function parseBlocks(payload, dimensions = []) {
   const parsed = Payload.safeParse(payload);
   if (!parsed.success) throw shapeError();
   const dropped = { blocks: Math.max(0, parsed.data.length - MAX_BLOCKS), rows: 0, fields: 0 };
+  const labelRule = labelRuleFor(dimensions);
   const candidates = new Map();
   for (const item of parsed.data.slice(0, MAX_BLOCKS)) {
     const shape = BlockShape.safeParse(item);
@@ -117,7 +118,7 @@ export function parseBlocks(payload) {
       dropped.blocks += occurrences.length;
       continue;
     }
-    const { block, fields } = sanitizeBlock(metric, occurrences[0]);
+    const { block, fields } = sanitizeBlock(metric, occurrences[0], labelRule);
     dropped.rows += block.rejectedRows;
     dropped.fields += fields;
     blocks.push(block);
@@ -125,8 +126,9 @@ export function parseBlocks(payload) {
   return { blocks, dropped };
 }
 
-export function validateStoredBlocks(stored) {
+export function validateStoredBlocks(stored, dimensions = []) {
   if (!Array.isArray(stored) || stored.length > MAX_BLOCKS) return null;
+  const labelRule = labelRuleFor(dimensions);
   const seen = new Set();
   const blocks = [];
   for (const item of stored) {
@@ -135,8 +137,8 @@ export function validateStoredBlocks(stored) {
     seen.add(shape.data.metric);
     const rows = [];
     for (const raw of shape.data.rows) {
-      const result = sanitizeRow(raw);
-      if (result === null || result.droppedFields > 0 || result.invalidFields > 0) return null;
+      const result = sanitizeRow(raw, labelRule);
+      if (result === null || result.invalidFields > 0) return null;
       rows.push(result.row);
     }
     const block = { metric: shape.data.metric, rows, rejectedRows: shape.data.rejectedRows, truncated: shape.data.truncated };
@@ -169,7 +171,7 @@ export function extractTotals(blocks) {
   const traffic = singleRow(blocks, "Traffic");
   const totals = {
     sessions: numeric(pick(traffic, "totalSessionCount")),
-    users: numeric(pick(traffic, "distinctUserCount", "distantUserCount")),
+    users: numeric(pick(traffic, "distinctUserCount")) ?? numeric(pick(traffic, "distantUserCount")),
     bot_sessions: numeric(pick(traffic, "totalBotSessionCount")),
     pages_per_session: numeric(pick(traffic, "pagesPerSessionPercentage")),
     scroll_depth_avg: numeric(pick(singleRow(blocks, "ScrollDepth"), "averageScrollDepth")),
@@ -181,14 +183,23 @@ export function extractTotals(blocks) {
   return totals;
 }
 
+function labelOf(row) {
+  const label = pick(row, "Device", "name");
+  return typeof label === "string" ? label : null;
+}
+
 export function extractDevices(blocks) {
   const traffic = findBlock(blocks, "Traffic");
   if (!traffic || traffic.rejectedRows > 0 || traffic.truncated || traffic.rows.length === 0) return null;
   const devices = {};
+  const unlabeled = [];
   for (const row of traffic.rows) {
-    const device = pick(row, "Device");
-    const name = typeof device === "string" ? device : UNKNOWN_DEVICE;
+    const name = labelOf(row);
     const sessions = numeric(pick(row, "totalSessionCount"));
+    if (name === null) {
+      unlabeled.push(sessions);
+      continue;
+    }
     const known = Object.hasOwn(devices, name);
     if (sessions === null || (known && devices[name] === null)) {
       devices[name] = null;
@@ -197,5 +208,11 @@ export function extractDevices(blocks) {
     const total = (known ? devices[name] : 0) + sessions;
     devices[name] = total > MAX_COUNT ? null : total;
   }
-  return devices;
+  const names = Object.keys(devices);
+  if (names.length === 0) return null;
+  if (unlabeled.length === 0) return devices;
+  const values = names.map((name) => devices[name]);
+  if (unlabeled.length > 1 || unlabeled[0] === null || values.includes(null)) return null;
+  const sum = values.reduce((total, value) => total + value, 0);
+  return sum === unlabeled[0] ? devices : null;
 }

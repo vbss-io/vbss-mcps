@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { DEVICE_VALUES, MAX_COUNT } from "./breakdowns.js";
+import { MAX_COUNT, sanitizeDevice } from "./breakdowns.js";
 import { TOTAL_METRICS, metricValue, validateDropped, validateStoredBlocks } from "./clarity.js";
 import { DAY_MS, errorClassOf, isRecord, parseInstant, toNumber } from "./util.js";
 
@@ -16,17 +16,20 @@ function normalizeDevices(raw) {
   if (raw === null || raw === undefined) return { devices: null, invalid: 0 };
   if (!isRecord(raw)) return { devices: null, invalid: 1 };
   const devices = {};
+  let invalid = 0;
   for (const [name, value] of Object.entries(raw)) {
-    if (!DEVICE_VALUES.has(name)) return { devices: null, invalid: 1 };
-    if (value === null) {
-      devices[name] = null;
+    const label = sanitizeDevice(name);
+    const count = value === null ? null : toNumber(value);
+    const known = Object.hasOwn(devices, label);
+    if (value !== null && (count === null || count < 0 || count > MAX_COUNT)) invalid += 1;
+    if (count === null || (known && devices[label] === null)) {
+      devices[label] = null;
       continue;
     }
-    const count = toNumber(value);
-    if (count === null || count < 0 || count > MAX_COUNT) return { devices: null, invalid: 1 };
-    devices[name] = count;
+    const total = (known ? devices[label] : 0) + count;
+    devices[label] = total > MAX_COUNT ? null : total;
   }
-  return { devices, invalid: 0 };
+  return { devices, invalid };
 }
 
 export function normalizeHistoryEntry(raw, nowMs) {
@@ -57,15 +60,19 @@ export function normalizeAttempt(raw, nowMs) {
   return { at: new Date(at).toISOString(), ok: shape.data.ok, status: shape.data.status, error };
 }
 
+function dimensionsOf(signature) {
+  return String(signature).split("|")[1]?.split(",").filter(Boolean) ?? [];
+}
+
 export function normalizeCache(raw, signature, nowMs) {
   if (!isRecord(raw) || raw.signature !== signature) return null;
   const fetched = instantOf(raw.fetchedAt, nowMs);
-  const blocks = validateStoredBlocks(raw.blocks);
+  const blocks = validateStoredBlocks(raw.blocks, dimensionsOf(signature));
   const dropped = validateDropped(raw.dropped);
   if (fetched === null || blocks === null || dropped === null) return null;
   return { fetchedAt: new Date(fetched).toISOString(), blocks, dropped };
 }
 
 export function isExhaustedMarker(raw) {
-  return isRecord(raw) && raw.purpose === "exhausted";
+  return isRecord(raw) && Object.keys(raw).length === 1 && raw.purpose === "exhausted";
 }

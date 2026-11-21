@@ -114,7 +114,9 @@ test("timezone helpers", () => {
 
 test("toNumber converts numeric strings only", () => {
   assert.equal(toNumber("12"), 12);
-  assert.equal(toNumber(" 1.5 "), null);
+  assert.equal(toNumber(" 1.5 "), 1.5);
+  assert.equal(toNumber("1,200"), null);
+  assert.equal(toNumber("1 200"), null);
   assert.equal(toNumber("1.5"), 1.5);
   assert.equal(toNumber("1e5"), null);
   assert.equal(toNumber("NaN"), null);

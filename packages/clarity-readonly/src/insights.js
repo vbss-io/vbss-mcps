@@ -52,7 +52,7 @@ export function createService({ config, state, clients, now = () => new Date() }
     const at = now().toISOString();
     let parsed;
     try {
-      parsed = parseBlocks(await clients[entry.key].getInsights(params));
+      parsed = parseBlocks(await clients[entry.key].getInsights(params), params.dimensions);
     } catch (error) {
       await bestEffort(async () => {
         if (error?.quotaExceeded) await state.exhaust(entry.key);

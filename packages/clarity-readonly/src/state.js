@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { COLLECTION_RESERVE, HARD_DAILY_LIMIT } from "./config.js";
 import { instantOf, isExhaustedMarker, normalizeAttempt, normalizeCache, normalizeHistoryEntry } from "./schemas.js";
-import { addDays, isRealDay, utcDay } from "./util.js";
+import { addDays, isRealDay, localDay, utcDay } from "./util.js";
 
 export const MAX_HISTORY_DAYS = 1000;
 export const MAX_CACHE_ENTRIES = 12;
@@ -132,9 +132,10 @@ export function createState({ store, config, now = () => new Date(), pid = proce
 
   async function historyDays(key) {
     await init();
+    const today = localDay(now(), config.timezone);
     return (await store.list(`history/${key}`))
       .map((name) => HISTORY_FILE_PATTERN.exec(name)?.[1])
-      .filter((day) => isRealDay(day))
+      .filter((day) => isRealDay(day) && day <= today)
       .sort();
   }
 
