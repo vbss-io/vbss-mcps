@@ -4,6 +4,7 @@ import { fetchWithRetry, GoogleApiError, parseJsonSafe, parseRetryAfter, default
 import { createEnv, jsonResponse, TEST_KEYS, TEST_TOKEN } from "./helpers.js";
 
 const URL_API = "https://www.googleapis.com/webmasters/v3/sites/x/searchAnalytics/query";
+const URL_SITE = "https://www.googleapis.com/webmasters/v3/sites/x";
 
 test("parseRetryAfter handles seconds, dates and garbage", () => {
   assert.equal(parseRetryAfter("7", 0), 7000);
@@ -105,7 +106,7 @@ test("the client sends the bearer token and a JSON body", async () => {
 
 test("the client omits the body and content type for GET and tolerates an empty answer", async () => {
   const env = createEnv({ api: async () => new Response("", { status: 200 }) });
-  const result = await env.client.request("GET", URL_API);
+  const result = await env.client.request("GET", URL_SITE);
   assert.deepEqual(result, {});
   assert.equal(env.apiCalls[0].headers["content-type"], undefined);
   assert.equal(env.apiCalls[0].body, undefined);
@@ -163,13 +164,13 @@ test("API errors carry status, code and a redacted message", async () => {
 test("non JSON error bodies are truncated and an empty body is described", async () => {
   const long = "x".repeat(1000);
   const env = createEnv({ api: async () => new Response(long, { status: 400 }) });
-  await assert.rejects(env.client.request("GET", URL_API), (error) => {
+  await assert.rejects(env.client.request("GET", URL_SITE), (error) => {
     assert.ok(error.message.length <= 600);
     assert.equal(error.code, null);
     return true;
   });
   const empty = createEnv({ api: async () => new Response("", { status: 400 }) });
-  await assert.rejects(empty.client.request("GET", URL_API), /no response body/);
+  await assert.rejects(empty.client.request("GET", URL_SITE), /no response body/);
 });
 
 test("a thrown fetch error is wrapped without leaking secrets", async () => {
@@ -182,7 +183,7 @@ test("a thrown fetch error is wrapped without leaking secrets", async () => {
     },
     sleep: async () => {},
   });
-  await assert.rejects(client.request("GET", URL_API), (error) => {
+  await assert.rejects(client.request("GET", URL_SITE), (error) => {
     assert.match(error.message, /Google API request failed: ECONNRESET/);
     assert.ok(!error.message.includes(TEST_TOKEN));
     return true;

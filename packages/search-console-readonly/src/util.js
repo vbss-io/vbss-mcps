@@ -58,3 +58,29 @@ export function compareStrings(a, b) {
   if (a < b) return -1;
   return a > b ? 1 : 0;
 }
+
+export function numberOf(value) {
+  if (value === undefined || value === null || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+export function errorClass(error, resource) {
+  const status = error?.status ?? null;
+  if (status === null) return `network error (${resource})`;
+  if (status === 404) return `not found (${resource})`;
+  if (status === 401 || status === 403) return `permission denied (${resource})`;
+  if (status === 429) return `rate limited (${resource})`;
+  return `search console error ${status} (${resource})`;
+}
+
+export function median(values) {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+export function sortedDimensions(dimensions) {
+  return JSON.stringify(Object.fromEntries(Object.entries(dimensions).sort(([a], [b]) => compareStrings(a, b))));
+}

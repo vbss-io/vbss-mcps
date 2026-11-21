@@ -61,8 +61,12 @@ export function monthWindows(fromDate, toDate) {
   return windows;
 }
 
-export function isPartialWindow(window, today, lagDays) {
+export function partialThreshold(today, lagDays, firstIncompleteDate = null) {
+  if (firstIncompleteDate) return firstIncompleteDate;
+  return formatDay(addDays(new Date(`${today}T00:00:00Z`), -lagDays));
+}
+
+export function isPartialWindow(window, today, lagDays, firstIncompleteDate = null) {
   if (window.from > window.calendarStart || window.to < window.calendarEnd) return true;
-  const threshold = addDays(new Date(`${today}T00:00:00Z`), -lagDays);
-  return window.to >= formatDay(threshold);
+  return window.to >= partialThreshold(today, lagDays, firstIncompleteDate);
 }

@@ -26,6 +26,20 @@ export function parseRetryAfter(value, nowMs) {
   return Math.max(0, date - nowMs);
 }
 
+const ALLOWED_GET = /^https:\/\/www\.googleapis\.com\/webmasters\/v3\/sites(?:\/[^/?#]+(?:\/sitemaps(?:\/[^/?#]+)?)?)?(?:\?[^#]*)?$/;
+const ALLOWED_POST = [
+  /^https:\/\/www\.googleapis\.com\/webmasters\/v3\/sites\/[^/?#]+\/searchAnalytics\/query$/,
+  /^https:\/\/searchconsole\.googleapis\.com\/v1\/urlInspection\/index:inspect$/,
+];
+
+export function assertAllowedRequest(method, url) {
+  const text = String(url);
+  const allowed = method === "GET" ? ALLOWED_GET.test(text) : method === "POST" && ALLOWED_POST.some((pattern) => pattern.test(text));
+  if (!allowed) {
+    throw new GoogleApiError(`Request blocked: ${method} to this endpoint is not on the read-only allowlist`);
+  }
+}
+
 function isRetryable(status) {
   return status === 429 || status >= 500;
 }
@@ -57,6 +71,7 @@ export function parseJsonSafe(text) {
 
 export function createGoogleClient({ auth, fetchImpl, sleep = defaultSleep, now = () => Date.now() }) {
   async function request(method, url, body) {
+    assertAllowedRequest(method, url);
     let refreshed = false;
     for (;;) {
       const token = await auth.getToken();
