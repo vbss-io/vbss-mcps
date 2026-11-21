@@ -1,9 +1,9 @@
 import { listAdminResource, probeAdminApi } from "./admin.js";
-import { BREAKDOWNS, BREAKDOWN_KEYS, EVENT_NAME_PATTERN, OTHER_LABEL, sanitizeLabel } from "./breakdowns.js";
+import { BREAKDOWNS, BREAKDOWN_KEYS, isSafeEventName, OTHER_LABEL, sanitizeLabel } from "./breakdowns.js";
 import { DEFAULT_KEY_EVENTS_TOP } from "./config.js";
 import { addDays, dayWindows, formatDay, isPartialWindow, monthWindows, parseRange, todayIn } from "./dates.js";
 import { fetchRealtimeActiveUsers, fetchReportRows, REALTIME_WINDOW_MINUTES } from "./ga4.js";
-import { classifyError, compareStrings, describeTokenFailure, sha256 } from "./util.js";
+import { classifyError, compareStrings, describeTokenFailure, InputError, sha256 } from "./util.js";
 
 export const CONTRACT_VERSION = 1;
 export const LAG_DAYS = 2;
@@ -76,8 +76,8 @@ async function checkProperty(ctx, property, today, settings) {
     facts[`${prefix}.quotaTokensConsumed`] = result.quota.consumed;
     facts[`${prefix}.quotaTokensPerDayRemaining`] = result.quota.remaining;
     for (const row of result.rows) {
-      const day = `${row.dimensions[0].slice(0, 4)}-${row.dimensions[0].slice(4, 6)}-${row.dimensions[0].slice(6, 8)}`;
-      if ((row.metrics[0] ?? 0) > 0 && (latest === null || day > latest)) latest = day;
+      const day = dayKeyOf(row.dimensions[0]);
+      if (day !== null && (row.metrics[0] ?? 0) > 0 && (latest === null || day > latest)) latest = day;
     }
     facts[`${prefix}.latestDataDay`] = latest;
     await checkRealtime(ctx, property, facts);
@@ -196,8 +196,8 @@ function degradedBy(report) {
   return report.flags.thresholded || report.flags.sampled || report.flags.otherRow;
 }
 
-function gapsUnknown(report) {
-  return report.flags.thresholded || report.flags.sampled;
+function canZeroFill(report, skipped) {
+  return !report.flags.thresholded && !report.flags.sampled && !report.truncated && skipped === 0;
 }
 
 function metricSeries(run, metricDefs, byPeriod, extra, { degraded = false, lagFor = () => LAG_DAYS } = {}) {
@@ -227,9 +227,8 @@ function mergeMetrics(existing, incoming, metricDefs) {
   return metricDefs.map((metric, index) => {
     const a = existing[index];
     const b = incoming[index];
-    if (a === null || a === undefined) return b ?? null;
-    if (b === null || b === undefined) return a;
-    return metric.additive ? a + b : b;
+    if (a === null || a === undefined || b === null || b === undefined) return null;
+    return metric.additive ? a + b : null;
   });
 }
 
@@ -298,16 +297,22 @@ function eventTotals(rows, keyOf, run) {
     const period = keyOf(row.dimensions[0]);
     const name = row.dimensions[1];
     if (period === null) continue;
-    if (!EVENT_NAME_PATTERN.test(name) || sanitizeLabel(name) !== name) {
+    if (!isSafeEventName(name)) {
       skipped += 1;
       continue;
     }
     const periods = byName.get(name) ?? new Map();
-    periods.set(period, (periods.get(period) ?? 0) + (row.metrics[0] ?? 0));
+    const value = row.metrics[0];
+    const existing = periods.get(period);
+    if (value === null || value === undefined) {
+      if (existing === undefined) periods.set(period, null);
+    } else {
+      periods.set(period, (existing ?? 0) + value);
+    }
     byName.set(name, periods);
   }
   if (skipped > 0) run.notes.push(`${run.label}: ${skipped} event rows skipped (unsupported event name format)`);
-  return byName;
+  return { byName, skipped };
 }
 
 async function collectKeyEvents(run) {
@@ -328,14 +333,14 @@ async function collectKeyEvents(run) {
       limit: SNAPSHOT_ROW_LIMIT,
     });
     run.notes.push(...report.notes.map((note) => `${run.label} key events: ${note}`));
-    const byName = eventTotals(report.rows, run.granularity.keyOf, run);
+    const { byName, skipped } = eventTotals(report.rows, run.granularity.keyOf, run);
     const names = new Set([...byName.keys(), ...registered.keys()]);
-    const totalOf = (name) => [...(byName.get(name)?.values() ?? [])].reduce((sum, value) => sum + value, 0);
+    const totalOf = (name) => [...(byName.get(name)?.values() ?? [])].reduce((sum, value) => sum + (value ?? 0), 0);
     const ranked = [...names]
       .sort((a, b) => totalOf(b) - totalOf(a) || compareStrings(a, b))
       .slice(0, run.settings.keyEventsTop);
     const degraded = degradedBy(report);
-    const zeroFill = !gapsUnknown(report);
+    const zeroFill = canZeroFill(report, skipped);
     for (const name of ranked) {
       const periods = byName.get(name);
       const createdOn = registered.get(name) ?? null;
@@ -368,18 +373,23 @@ async function collectFunnel(run, steps) {
       limit: SNAPSHOT_ROW_LIMIT,
     });
     run.notes.push(...report.notes.map((note) => `${run.label} funnel: ${note}`));
-    const byName = eventTotals(report.rows, run.granularity.keyOf, run);
+    const { byName, skipped } = eventTotals(report.rows, run.granularity.keyOf, run);
     const degraded = degradedBy(report);
-    const zeroFill = !gapsUnknown(report);
+    const zeroFill = canZeroFill(report, skipped);
     steps.forEach((step, index) => {
       const periods = byName.get(step);
-      const firstSeen = periods ? [...periods.keys()].sort(compareStrings)[0] : null;
+      const firstSeen = periods
+        ? [...periods.entries()]
+            .filter(([, value]) => value !== null)
+            .map(([key]) => key)
+            .sort(compareStrings)[0] ?? null
+        : null;
       const points = pointsFrom(
         run.windows,
         (window) => {
           if (!periods) return null;
           if (periods.has(window.key)) return periods.get(window.key);
-          return zeroFill && window.key >= firstSeen && run.basePeriods.has(window.key) ? 0 : null;
+          return zeroFill && firstSeen !== null && window.key >= firstSeen && run.basePeriods.has(window.key) ? 0 : null;
         },
         run.today,
         LAG_DAYS,
@@ -410,10 +420,10 @@ function seriesKey(series) {
 function buildWindows(granularityName, granularity, fromDate, toDate) {
   const windows = granularity.windows(fromDate, toDate);
   if (granularityName === "month" && windows.length > MAX_SNAPSHOT_MONTHS) {
-    throw new Error(`Snapshot period spans ${windows.length} months, the maximum is ${MAX_SNAPSHOT_MONTHS}`);
+    throw new InputError(`Snapshot period spans ${windows.length} months, the maximum is ${MAX_SNAPSHOT_MONTHS}`);
   }
   if (granularityName === "day" && windows.length > MAX_SNAPSHOT_DAYS) {
-    throw new Error(
+    throw new InputError(
       `Snapshot period spans ${windows.length} days, the maximum is ${MAX_SNAPSHOT_DAYS} with GA4_SNAPSHOT_GRANULARITY=day`
     );
   }

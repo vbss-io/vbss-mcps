@@ -1,35 +1,46 @@
+import { isSafeEventName } from "./breakdowns.js";
 import { classifyError } from "./util.js";
 
 const ADMIN_BASE = "https://analyticsadmin.googleapis.com/v1beta";
 const ADMIN_PAGE_SIZE = 200;
 const ADMIN_MAX_PAGES = 5;
-const SAFE_NAME = /^[A-Za-z0-9_.:-]{1,100}$/;
+const PAGE_TOKEN = /^[A-Za-z0-9_=.-]{1,2000}$/;
+const ENUM_NAME = /^[A-Z][A-Z_]{0,39}$/;
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
 
-function safeText(value) {
-  return typeof value === "string" && SAFE_NAME.test(value) ? value : null;
+function safeName(value) {
+  return isSafeEventName(value) ? value : null;
+}
+
+function safeEnum(value) {
+  return typeof value === "string" && ENUM_NAME.test(value) ? value : null;
+}
+
+function safeTime(value) {
+  return typeof value === "string" && ISO_TIME.test(value) && !Number.isNaN(Date.parse(value)) ? value : null;
 }
 
 function mapKeyEvent(item) {
-  const eventName = safeText(item?.eventName);
+  const eventName = safeName(item?.eventName);
   if (eventName === null) return null;
   return {
     eventName,
-    countingMethod: safeText(item.countingMethod),
-    createTime: typeof item.createTime === "string" ? item.createTime : null,
+    countingMethod: safeEnum(item.countingMethod),
+    createTime: safeTime(item.createTime),
     custom: item.custom === true,
   };
 }
 
 function mapCustomDimension(item) {
-  const parameterName = safeText(item?.parameterName);
+  const parameterName = safeName(item?.parameterName);
   if (parameterName === null) return null;
-  return { parameterName, scope: safeText(item.scope) };
+  return { parameterName, scope: safeEnum(item.scope) };
 }
 
 function mapCustomMetric(item) {
-  const parameterName = safeText(item?.parameterName);
+  const parameterName = safeName(item?.parameterName);
   if (parameterName === null) return null;
-  return { parameterName, scope: safeText(item.scope), measurementUnit: safeText(item.measurementUnit) };
+  return { parameterName, scope: safeEnum(item.scope), measurementUnit: safeEnum(item.measurementUnit) };
 }
 
 const RESOURCES = {
@@ -55,7 +66,7 @@ export async function listAdminResource(client, propertyId, name, { pageSize = A
         if (mapped === null) skipped += 1;
         else items.push(mapped);
       }
-      pageToken = typeof data.nextPageToken === "string" && data.nextPageToken ? data.nextPageToken : null;
+      pageToken = typeof data.nextPageToken === "string" && PAGE_TOKEN.test(data.nextPageToken) ? data.nextPageToken : null;
       if (pageToken === null) break;
     }
   } catch (error) {

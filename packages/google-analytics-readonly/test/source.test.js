@@ -318,7 +318,7 @@ test("source_health marks the credential expired on invalid_grant and skips prop
   assert.equal(health.details.tokenOk, false);
   assert.equal(env.apiCalls.length, 0);
   assert.equal(health.problems.length, 1);
-  assert.match(health.problems[0], /^token exchange failed \(HTTP 400, invalid_grant\)$/);
+  assert.match(health.problems[0], /^token exchange failed \(400, invalid_grant\)$/);
   assert.ok(!JSON.stringify(health).includes("PRIVATE KEY"));
 });
 

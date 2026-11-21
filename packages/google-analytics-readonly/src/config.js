@@ -1,4 +1,4 @@
-import { EVENT_NAME_PATTERN, parseDimensionList } from "./breakdowns.js";
+import { isSafeEventName, parseDimensionList } from "./breakdowns.js";
 import { validateTimeZone } from "./dates.js";
 
 export const SCOPE = "https://www.googleapis.com/auth/analytics.readonly";
@@ -91,7 +91,7 @@ function parseFunnelEvents(value, properties) {
     if (steps.length === 0) throw new Error(`GA4_FUNNEL_EVENTS entry "${entry}" has no events`);
     if (steps.length > MAX_FUNNEL_STEPS) throw new Error(`GA4_FUNNEL_EVENTS allows at most ${MAX_FUNNEL_STEPS} events per funnel`);
     for (const step of steps) {
-      if (!EVENT_NAME_PATTERN.test(step)) throw new Error(`GA4_FUNNEL_EVENTS event "${step}" is not a valid GA4 event name`);
+      if (!isSafeEventName(step)) throw new Error(`GA4_FUNNEL_EVENTS event "${step}" is not a valid GA4 event name`);
     }
     if (new Set(steps).size !== steps.length) throw new Error(`GA4_FUNNEL_EVENTS entry "${entry}" repeats an event`);
     funnels[key] = steps;

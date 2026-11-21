@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BREAKDOWN_KEYS, BREAKDOWNS, parseDimensionList, sanitizeLandingPage } from "../src/breakdowns.js";
+import { BREAKDOWN_KEYS, BREAKDOWNS, parseDimensionList } from "../src/breakdowns.js";
 import { DEFAULT_KEY_EVENTS_TOP, loadConfig, MAX_FUNNEL_STEPS, MAX_KEY_EVENTS_TOP } from "../src/config.js";
 import { dayWindows, formatDay } from "../src/dates.js";
 import { fetchRealtimeActiveUsers, fetchReportRows, REALTIME_WINDOW_MINUTES } from "../src/ga4.js";
@@ -53,13 +53,18 @@ test("source_health adds a realtime liveness check, Admin API status, quota and 
   assert.equal(REALTIME_WINDOW_MINUTES, 30);
 });
 
-test("source_health reports no activity as zero active users and defaults features to off", async () => {
-  const env = createEnv({ properties: [{ id: "111111111", project: "acme-site" }], api: healthApi({ realtime: () => ({}) }) });
-  const health = await collectSourceHealth(env.ctx);
-  assert.equal(health.details["acme-site.realtimeActiveUsers30m"], 0);
-  assert.equal(health.details["acme-site.funnelEvents"], "off");
-  assert.equal(health.details.snapshotDimensions, "none");
-  assert.equal(health.details["acme-site.quotaTokensConsumed"], null);
+test("source_health reports realtime as unknown for an empty answer and zero for an explicit empty row list", async () => {
+  const properties = [{ id: "111111111", project: "acme-site" }];
+  const empty = await collectSourceHealth(createEnv({ properties, api: healthApi({ realtime: () => ({}) }) }).ctx);
+  assert.equal(empty.details["acme-site.realtimeOk"], true);
+  assert.equal(empty.details["acme-site.realtimeActiveUsers30m"], null);
+  const explicit = await collectSourceHealth(createEnv({ properties, api: healthApi({ realtime: () => ({ rows: [] }) }) }).ctx);
+  assert.equal(explicit.details["acme-site.realtimeActiveUsers30m"], 0);
+  const counted = await collectSourceHealth(createEnv({ properties, api: healthApi({ realtime: () => ({ rowCount: 0 }) }) }).ctx);
+  assert.equal(counted.details["acme-site.realtimeActiveUsers30m"], 0);
+  assert.equal(empty.details["acme-site.funnelEvents"], "off");
+  assert.equal(empty.details.snapshotDimensions, "none");
+  assert.equal(empty.details["acme-site.quotaTokensConsumed"], null);
 });
 
 test("a realtime or Admin API failure never fails the health and is reported as an error class", async () => {
@@ -174,18 +179,6 @@ test("parseDimensionList accepts aliases, dedupes and returns the canonical orde
   assert.deepEqual(parseDimensionList("device,channels,Device"), ["channel", "device"]);
   assert.deepEqual(parseDimensionList("source,landing,new-vs-returning"), ["source_medium", "landing_page", "new_vs_returning"]);
   assert.equal(BREAKDOWNS.channel.metrics, null);
-});
-
-test("sanitizeLandingPage guards against ids, query strings and deep paths", () => {
-  assert.equal(sanitizeLandingPage(undefined), "(not set)");
-  assert.equal(sanitizeLandingPage("(not set)"), "(not set)");
-  assert.equal(sanitizeLandingPage("/pricing?plan=plus#top"), "/pricing");
-  assert.equal(sanitizeLandingPage("/guides/zelda/walkthrough/part-1"), "/guides/zelda");
-  assert.equal(sanitizeLandingPage("/order/0123456789abcdef0123/items"), "/order/:id");
-  assert.equal(sanitizeLandingPage("/s/session;jsessionid=1"), "/s/:id");
-  assert.equal(sanitizeLandingPage("/y/2026"), "/y/:id");
-  assert.equal(sanitizeLandingPage("/y/202"), "/y/202");
-  assert.equal(sanitizeLandingPage("?only=query"), "/");
 });
 
 test("dayWindows lists every day inclusive and classifyError maps statuses to classes", () => {

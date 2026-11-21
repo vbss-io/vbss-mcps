@@ -1,3 +1,5 @@
+import { InputError } from "./util.js";
+
 const DAY_MS = 86400000;
 const DAY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?:T[\d:.]+Z?)?$/;
 
@@ -37,11 +39,11 @@ export function parseDay(value, label) {
   const text = String(value ?? "").trim();
   const match = DAY_PATTERN.exec(text);
   if (!match) {
-    throw new Error(`${label} must be an ISO date (YYYY-MM-DD), got "${text}"`);
+    throw new InputError(`${label} must be an ISO date (YYYY-MM-DD), got "${text}"`);
   }
   const date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
   if (formatDay(date) !== text.slice(0, 10)) {
-    throw new Error(`${label} is not a valid calendar date: "${text}"`);
+    throw new InputError(`${label} is not a valid calendar date: "${text}"`);
   }
   return date;
 }
@@ -50,11 +52,11 @@ export function parseRange(from, to, { maxDays = null } = {}) {
   const fromDate = parseDay(from, "from");
   const toDate = parseDay(to, "to");
   if (toDate < fromDate) {
-    throw new Error(`Invalid date range: to (${formatDay(toDate)}) is before from (${formatDay(fromDate)})`);
+    throw new InputError(`Invalid date range: to (${formatDay(toDate)}) is before from (${formatDay(fromDate)})`);
   }
   const spanDays = Math.round((toDate.getTime() - fromDate.getTime()) / DAY_MS) + 1;
   if (maxDays !== null && spanDays > maxDays) {
-    throw new Error(`Date range spans ${spanDays} days, the maximum is ${maxDays}`);
+    throw new InputError(`Date range spans ${spanDays} days, the maximum is ${maxDays}`);
   }
   return { fromDate, toDate };
 }

@@ -1,5 +1,6 @@
-import { sanitizeLabel, sanitizeLandingPage } from "./breakdowns.js";
+import { isSafeEventName, MAX_PATH_SEGMENTS, REDACTED_LABEL, sanitizeEnum, sanitizeLabel, sanitizeLandingPage } from "./breakdowns.js";
 import { formatDay, parseRange } from "./dates.js";
+import { InputError } from "./util.js";
 
 export const ALLOWED_METRICS = [
   "activeUsers",
@@ -39,13 +40,19 @@ export const MAX_METRICS = 10;
 export const MAX_DIMENSIONS = 4;
 
 const FREE_TEXT_DIMENSIONS = {
+  date: (value) => (/^\d{8}$/.test(value) ? value : REDACTED_LABEL),
+  month: (value) => (/^\d{2}$/.test(value) ? value : REDACTED_LABEL),
   sessionSource: sanitizeLabel,
   sessionMedium: sanitizeLabel,
   sessionSourceMedium: sanitizeLabel,
-  firstUserDefaultChannelGroup: sanitizeLabel,
-  eventName: sanitizeLabel,
-  landingPage: (value) => sanitizeLandingPage(value, Infinity),
-  pagePath: (value) => sanitizeLandingPage(value, Infinity),
+  firstUserDefaultChannelGroup: sanitizeEnum,
+  sessionDefaultChannelGroup: sanitizeEnum,
+  deviceCategory: sanitizeEnum,
+  country: sanitizeEnum,
+  newVsReturning: sanitizeEnum,
+  eventName: (value) => (isSafeEventName(value) ? value : REDACTED_LABEL),
+  landingPage: (value) => sanitizeLandingPage(value, MAX_PATH_SEGMENTS),
+  pagePath: (value) => sanitizeLandingPage(value, MAX_PATH_SEGMENTS),
 };
 
 function safeDimensionValue(name, value) {
@@ -72,29 +79,29 @@ export function resolveProperty(config, reference) {
     (property) => property.id === text || property.project.toLowerCase() === text.toLowerCase()
   );
   if (!found) {
-    throw new Error(`Property "${reference}" is not allowed. Allowed properties: ${describeProperties(config)}`);
+    throw new InputError(`Property "${reference}" is not allowed. Allowed properties: ${describeProperties(config)}`);
   }
   return found;
 }
 
 export function validateNames(values, allowed, label, { min, max }) {
   if (!Array.isArray(values)) {
-    throw new Error(`${label}s must be an array`);
+    throw new InputError(`${label}s must be an array`);
   }
   if (values.length < min) {
-    throw new Error(`At least ${min} ${label} is required`);
+    throw new InputError(`At least ${min} ${label} is required`);
   }
   if (values.length > max) {
-    throw new Error(`At most ${max} ${label}s are allowed`);
+    throw new InputError(`At most ${max} ${label}s are allowed`);
   }
   const names = [];
   for (const value of values) {
     const name = String(value).trim();
     if (!allowed.includes(name)) {
-      throw new Error(`${label} "${name}" is not allowed. Allowed ${label}s: ${allowed.join(", ")}`);
+      throw new InputError(`${label} "${name}" is not allowed. Allowed ${label}s: ${allowed.join(", ")}`);
     }
     if (names.includes(name)) {
-      throw new Error(`${label} "${name}" is listed more than once`);
+      throw new InputError(`${label} "${name}" is listed more than once`);
     }
     names.push(name);
   }
@@ -104,7 +111,7 @@ export function validateNames(values, allowed, label, { min, max }) {
 export function resolveLimit(value) {
   if (value === undefined || value === null) return DEFAULT_ROW_LIMIT;
   if (!Number.isInteger(value) || value < 1) {
-    throw new Error("limit must be a positive integer");
+    throw new InputError("limit must be a positive integer");
   }
   return Math.min(value, MAX_ROW_LIMIT);
 }
@@ -188,8 +195,9 @@ export async function fetchRealtimeActiveUsers(client, propertyId) {
     returnPropertyQuota: true,
   });
   const first = data.rows?.[0]?.metricValues?.[0]?.value;
+  const hasAnswer = Array.isArray(data.rows) || data.rowCount === 0;
   return {
-    activeUsers: data.rows?.length ? numberOf(first) : 0,
+    activeUsers: data.rows?.length ? numberOf(first) : hasAnswer ? 0 : null,
     windowMinutes: REALTIME_WINDOW_MINUTES,
     quota: quotaOf(data),
   };

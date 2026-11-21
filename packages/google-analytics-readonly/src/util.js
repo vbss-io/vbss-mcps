@@ -7,6 +7,13 @@ export function messageOf(error) {
   return error?.message ? String(error.message) : String(error);
 }
 
+export class InputError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "InputError";
+  }
+}
+
 export function classifyError(error, resource) {
   const status = error?.status ?? null;
   if (status === null) return "network error";
@@ -22,7 +29,7 @@ export function describeTokenFailure(error) {
   const status = error?.status ?? null;
   if (status === null) return "network error";
   const code = typeof error?.code === "string" && /^[a-z_]{1,40}$/.test(error.code) ? `, ${error.code}` : "";
-  return `HTTP ${status}${code}`;
+  return `${status}${code}`;
 }
 
 export function redactSecrets(text, known = []) {

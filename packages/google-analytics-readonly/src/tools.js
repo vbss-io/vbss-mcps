@@ -11,14 +11,17 @@ import {
   runReport,
 } from "./ga4.js";
 import { collectSourceHealth, collectSourceSnapshot } from "./source.js";
+import { GoogleAuthError } from "./google-auth.js";
 import { GoogleApiError } from "./http.js";
-import { classifyError, errorResult, messageOf, textResult, truncatedResult } from "./util.js";
+import { classifyError, describeTokenFailure, errorResult, InputError, textResult, truncatedResult } from "./util.js";
 
 function failure(ctx, error) {
+  if (error instanceof InputError) return errorResult(ctx.auth.redact(error.message));
+  if (error instanceof GoogleAuthError) return errorResult(`token exchange failed (${describeTokenFailure(error)})`);
   if (error instanceof GoogleApiError) {
     return errorResult(`Google Analytics request failed: ${classifyError(error, "request")}`);
   }
-  return errorResult(ctx.auth.redact(messageOf(error)));
+  return errorResult("Unexpected error");
 }
 
 export function registerTools(server, ctx) {

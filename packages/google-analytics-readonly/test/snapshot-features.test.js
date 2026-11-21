@@ -174,9 +174,9 @@ test("landing pages lose the query string, collapse id-like segments, are cut at
   });
   const snapshot = await collectSourceSnapshot(env.ctx, RANGE);
   const labels = snapshot.series.filter((series) => series.metric === "sessions" && series.dimensions.landing_page).map((series) => series.dimensions.landing_page);
-  assert.deepEqual(labels.sort(), ["/", "/:id", "/a/b", "/blog/post-1", "/p/a%ZZ", "/t/:id", "/u/:id", "/users/:id", "(not set)", "/:id/x"].sort());
+  assert.deepEqual(labels.sort(), ["/", "/:id", "/a/b", "/blog/post-1", "/t/abcdefghijklmnopqrstuvwxyz", "/u/:id", "/users/:id", "(not set)", "/:id/x"].sort());
   assert.equal(find(snapshot, "sessions", { project: "acme-site", landing_page: "/blog/post-1" }).points[1].value, 15);
-  assert.equal(find(snapshot, "sessions", { project: "acme-site", landing_page: "/:id" }).points[1].value, 1);
+  assert.equal(find(snapshot, "sessions", { project: "acme-site", landing_page: "/:id" }).points[1].value, 2);
   const text = JSON.stringify(snapshot);
   assert.ok(!text.includes("example.com") && !text.includes("123456") && !text.includes("utm"));
 });
@@ -296,7 +296,6 @@ function keyEventsApi(overrides = {}) {
         return reportRows([
           [["202610", "sign_up"], [7]],
           [["202611", "sign_up"], [2]],
-          [["202609", "Bad Name!"], [5]],
         ]);
       },
     },
@@ -318,9 +317,25 @@ test("key events by name use the zero rule: 0 only for registered events with ro
   assert.deepEqual(completeness(find(snapshot, "keyEvents", { project: "acme-site", event: "purchase" })), ["unknown", "unknown", "partial"]);
   assert.deepEqual(values(find(snapshot, "keyEvents", { project: "acme-site", event: "never_fired" })), [0, 0, 0]);
   assert.deepEqual(values(find(snapshot, "keyEvents", { project: "acme-site", event: "no_create_time" })), [null, null, null]);
-  assert.equal(find(snapshot, "keyEvents", { project: "acme-site", event: "Bad Name!" }), undefined);
-  assert.ok(snapshot.notes.includes("acme-site (111111111): 1 event rows skipped (unsupported event name format)"));
   assert.deepEqual(values(find(snapshot, "keyEvents", { project: "acme-site" })), [5, 6, 1]);
+});
+
+test("a key event row dropped by the name guard turns every gap unknown instead of zero", async () => {
+  const env = createEnv({
+    properties: ONE,
+    extraConfig: { keyEventsTop: 4 },
+    api: keyEventsApi({
+      byDimension: {
+        eventName: () => reportRows([[["202610", "sign_up"], [7]], [["202609", "Bad Name!"], [5]], [["202609", "lead_11987654321"], [1]]]),
+      },
+    }),
+  });
+  const snapshot = await collectSourceSnapshot(env.ctx, RANGE);
+  assert.deepEqual(values(find(snapshot, "keyEvents", { project: "acme-site", event: "sign_up" })), [null, 7, null]);
+  assert.deepEqual(values(find(snapshot, "keyEvents", { project: "acme-site", event: "never_fired" })), [null, null, null]);
+  assert.equal(find(snapshot, "keyEvents", { project: "acme-site", event: "Bad Name!" }), undefined);
+  assert.ok(snapshot.notes.includes("acme-site (111111111): 2 event rows skipped (unsupported event name format)"));
+  assert.ok(!JSON.stringify(snapshot).includes("11987654321"));
 });
 
 test("key events by name keep only the top N events ranked by total, ties by name", async () => {
@@ -399,7 +414,6 @@ test("the funnel proxy emits one activeUsers series per step and marks steps wit
             [["202610", "view"], [100]],
             [["202611", "view"], [30]],
             [["202610", "sign_up"], [20]],
-            [["202610", "not a name!"], [1]],
           ]);
         },
       },
