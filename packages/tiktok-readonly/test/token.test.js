@@ -721,3 +721,17 @@ test("waiting for an orphan seed marker is capped at about 10 seconds", async ()
   assert.ok(waited >= WAIT_MS && waited < WAIT_MS + 1000, `waited ${waited} ms`);
   assert.equal(WAIT_MS, 10000);
 });
+
+test("retry claims of older seqs never inflate the attempt index or the backoff of the current seq", async () => {
+  const files = defaultFiles(chain("retro", expiredAccess({ refreshToken: "rft.first-first-first-1", refreshHash: sha("rft.first-first-first-1") }), expiredAccess()));
+  for (const name of ["1", "1.retry1", "1.retry2", "1.failed"]) files[at("refresh", "retro", name)] = name === "1.failed" ? JSON.stringify({ attempt: 2, at: "x", error: "rate limited" }) : "{}";
+  const ctx = makeContext(() => tokenOk(), { files });
+  for (const name of ["1", "1.retry1", "1.retry2", "1.failed"]) ctx.fs.mtimes.set(at("refresh", "retro", name), ctx.clock.ms - 1000);
+  const session = await ctx.tokens.ensureAccess(account);
+  assert.equal(session.accessToken, ACCESS);
+  const view = viewOf(ctx);
+  assert.ok(view.refresh.includes("2"));
+  assert.ok(!view.refresh.some((name) => name.startsWith("2.retry")));
+  assert.equal(ctx.calls.filter((call) => call.path === "/v2/oauth/token/")[0].form.refresh_token, REFRESH);
+  assert.equal(view.tokens.length, 3);
+});

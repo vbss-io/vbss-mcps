@@ -53,7 +53,7 @@ Sem as variáveis obrigatórias válidas o servidor encerra na partida dizendo q
 | Tool | Descrição |
 | --- | --- |
 | `list_accounts` | Totais de cada conta de `TIKTOK_ACCOUNTS`: `follower_count`, `following_count`, `likes_count`, `video_count`. Sem nome, avatar nem bio. Conta que falha vem com `error` |
-| `list_videos` | `account` (chave ou projeto único), `limit` (1 a 20, padrão 20), `cursor` (o `nextCursor` anterior), `max_pages` (1 a 10, padrão 1): `id`, `create_time` (ISO), `duration`, `view_count`, `like_count`, `comment_count`, `share_count`, do mais novo para o mais antigo, mais `skipped` (linhas ilegíveis) e `degraded` (vídeos com contador ilegível, que vem `null`) |
+| `list_videos` | `account` (chave ou projeto único), `limit` (1 a 20, padrão 20), `cursor` (o `nextCursor` anterior), `max_pages` (1 a 10, padrão 1): `id`, `create_time` (ISO), `duration`, `view_count`, `like_count`, `comment_count`, `share_count`, do mais novo para o mais antigo, mais `hasMore` (ainda há páginas depois das lidas), `nextCursor` (o cursor para continuar, ou `null`), `skipped` (linhas ilegíveis), `duplicates` (vídeos repetidos entre páginas, contados uma vez) e `degraded` (vídeos com contador ilegível, que vem `null`) |
 | `source_health` | Documento de saúde (contrato v1): credencial por conta, alcance e totais atuais. Grava os totais de hoje no histórico |
 | `source_snapshot` | Snapshot (contrato v1) de `{ from, to }`: séries diárias e mensais por conta. Grava os totais de hoje no histórico |
 
@@ -65,7 +65,7 @@ Sem as variáveis obrigatórias válidas o servidor encerra na partida dizendo q
 - Por conta: `expired` também quando a cadeia de tokens está danificada (veja "Diretório de estado"). `unknown` (sem token no estado nem semente, diretório de estado ilegível, ou renovação pendente/em espera com o access token vencido, caso em que o problema traz o horário da próxima tentativa; o problema diz "credential missing" ou o erro do arquivo); `expired` (refresh token vencido pela data ou recusado pelo TikTok com `invalid_grant`); `expiring` (faltam menos de 30 dias); `valid`. Só alguns problemas trazem a instrução "run the auth helper" (`node src/auth.js <chave>`): credencial ausente (`credential missing`), credencial expirada (refresh token vencido pela data, ou recusado com `invalid_grant`, ou access token recusado e não renovável), refresh token vencendo em menos de 30 dias e escopo não concedido (que manda autorizar de novo com o auxiliar). Renovação pendente ou em espera, falha de consulta e diretório de estado ilegível não trazem a instrução: o problema descreve o erro (e, na renovação, o horário da próxima tentativa).
 - `ok` é `true` só com todas as contas `valid` ou `expiring` e alcançáveis (`expiring` gera aviso em `problems`, mas não derruba `ok`).
 - `latestDataAt` é o instante da leitura bem-sucedida; sem nenhuma leitura, o último dia do histórico válido. `coverage` vai do primeiro ao último dia do histórico com totais válidos e data até hoje (arquivo corrompido, incompleto ou de dia futuro não conta).
-- `details` traz só escalares: `account.<chave>.credential`, `reachable`, `followers`, `likes`, `videos`, `refreshExpiresAt`, `error`, e `refreshDiscarded` quando uma renovação foi descartada porque o auxiliar de autorização gravou um token mais novo no meio dela.
+- `details` traz só escalares: `account.<chave>.credential`, `reachable`, `followers`, `likes`, `videos`, `refreshExpiresAt`, `error`, e `refreshError` (a classe do último erro de renovação, por exemplo `rate limited`, ou `(invalid)` se o marcador no estado não for uma classe conhecida), `refreshDiscarded` quando uma renovação foi descartada porque o auxiliar de autorização gravou um token mais novo no meio dela.
 
 `source_snapshot`:
 
@@ -162,7 +162,7 @@ Limites conhecidos:
 
 - Uma resposta de renovação sem um `refresh_token` válido é recusada, mesmo que o TikTok já tenha rotacionado o token do lado dele; nesse caso a próxima renovação recebe `invalid_grant` e é preciso rodar o auxiliar de autorização. Já com um `refresh_token` válido e `access_token` ou `expires_in` ruins, o token rotacionado é sempre gravado como a seq N+1 (sem access token), com um marcador de falha que impõe a espera de 5 minutos antes da próxima renovação a partir dela.
 - Conta sem nenhum vídeo: se a Display API omitir `videos` na resposta (em vez de devolver lista vazia), as séries de conteúdo ficam `unknown` com a nota de formato não reconhecido, em vez de 0. Premissa não verificada contra a API real.
-- A lista de vídeos não tem deduplicação por id: o TikTok não documenta repetição entre páginas.
+- No teto de páginas, um vídeo mais novo escondido na cauda não lida da lista não pode ser detectado: a verificação de ordem só vê o que foi lido.
 - O formato de `create_time` (segundos Unix) e do `cursor` (milissegundos) segue a documentação pública e não foi exercitado contra a API real.
 
 ## Alternativa: usar a partir do clone

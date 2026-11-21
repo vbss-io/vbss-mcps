@@ -66,8 +66,10 @@ function failedRecord(value) {
 }
 
 function attemptIndex(name, seq) {
-  if (name === String(seq)) return 0;
-  const numbered = /^\.retry(\d+)$/.exec(name.slice(String(seq).length));
+  const prefix = String(seq);
+  if (name === prefix) return 0;
+  if (!name.startsWith(`${prefix}.retry`)) return null;
+  const numbered = /^\.retry(\d+)$/.exec(name.slice(prefix.length));
   return numbered ? Number(numbered[1]) : null;
 }
 
