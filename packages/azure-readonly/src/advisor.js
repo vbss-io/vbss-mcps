@@ -1,5 +1,5 @@
 import { describeFailure, failureNote } from "./errors.js";
-import { safeEnum, safeName, safeResourceType, safeTitle } from "./safe.js";
+import { safeEnum, safeGuid, safeName, safeResourceType, safeTypePath } from "./safe.js";
 import { currentWindow, dayPoint, makeSeries } from "./series-util.js";
 
 export const ADVISOR_CATEGORIES = ["Cost", "Security", "HighAvailability", "Performance", "OperationalExcellence"];
@@ -7,13 +7,13 @@ export const HEALTH_STATES = ["Available", "Unavailable", "Degraded", "Unknown"]
 export const IMPACTS = ["High", "Medium", "Low"];
 
 const ADVISOR_QUERY =
-  'advisorresources | where type =~ "microsoft.advisor/recommendations" | project category = tostring(properties.category), impact = tostring(properties.impact), title = tostring(properties.shortDescription.problem)';
+  'advisorresources | where type =~ "microsoft.advisor/recommendations" | project category = tostring(properties.category), impact = tostring(properties.impact), recommendationTypeId = tostring(properties.recommendationTypeId), resourceType = tostring(properties.impactedField), resourceName = tostring(properties.impactedValue)';
 const HEALTH_QUERY =
   'healthresources | where type =~ "microsoft.resourcehealth/availabilitystatuses" | project id, state = tostring(properties.availabilityState)';
 
 async function runGraph(ctx, key, query) {
   const result = await ctx.memo(`graph|${ctx.subscriptionId}|${key}`, () =>
-    ctx.clients.resourceGraph.resources({ subscriptions: [ctx.subscriptionId], query, options: { top: 1000 } })
+    ctx.gate.retry(() => ctx.clients.resourceGraph.resources({ subscriptions: [ctx.subscriptionId], query, options: { top: 1000 } }))
   );
   return { rows: result?.data ?? [], truncated: result?.resultTruncated === "true" };
 }
@@ -24,7 +24,9 @@ export async function fetchAdvisor(ctx) {
   const items = rows.map((row) => ({
     category: safeEnum(row.category, ADVISOR_CATEGORIES),
     impact: safeEnum(row.impact, IMPACTS),
-    title: safeTitle(row.title),
+    recommendationTypeId: safeGuid(row.recommendationTypeId),
+    resourceType: safeTypePath(row.resourceType),
+    resourceName: safeName(row.resourceName),
   }));
   for (const item of items) counts.set(item.category, (counts.get(item.category) ?? 0) + 1);
   return { counts, items, truncated };

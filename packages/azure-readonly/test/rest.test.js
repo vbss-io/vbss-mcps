@@ -96,13 +96,23 @@ test("204 and invalid JSON bodies come back as null", async () => {
 test("429 and 5xx are retried honoring Retry-After and then succeed", async () => {
   const { client, sleeps } = setup([
     response(429, "slow down body", { "retry-after": "7" }),
-    response(503, "unavailable", { "retry-after": "500" }),
+    response(503, "unavailable", { "retry-after": "60" }),
     response(529, "busy"),
     response(200, { ok: true }),
   ]);
   const result = await client.get(MGMT);
   assert.deepEqual(result.body, { ok: true });
   assert.deepEqual(sleeps, [7000, 60000, 4000]);
+});
+
+test("a Retry-After above the cap stops the retries and returns throttled with the hint", async () => {
+  const { client, requests, sleeps } = setup([response(503, "x", { "retry-after": "120" }), response(200, {})]);
+  await assert.rejects(
+    () => client.get(MGMT),
+    (error) => error.message === "throttled" && error.statusCode === 503 && error.retryAfterMs === 120000
+  );
+  assert.equal(requests.length, 1);
+  assert.deepEqual(sleeps, []);
 });
 
 test("retry exhaustion throws a class without the response text", async () => {

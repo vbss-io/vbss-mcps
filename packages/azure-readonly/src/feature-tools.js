@@ -5,7 +5,8 @@ import { parseRange } from "./cost.js";
 import { computeCredit } from "./credit.js";
 import { describeFailure } from "./errors.js";
 import { InputError } from "./errors.js";
-import { buildContext } from "./features.js";
+import { createBudget } from "./cost-gate.js";
+import { buildContext, gateFor, pacingOf } from "./features.js";
 import { computeMonthEndForecast } from "./forecast.js";
 import { expiringWithin, listSecretMetadata } from "./keyvault.js";
 import { fetchQuotas } from "./quotas.js";
@@ -15,7 +16,7 @@ import { collectVmMetrics } from "./vm.js";
 
 const MAX_TITLES = 50;
 
-function contextFor(clientManager, now, settings, { organization, subscriptionId, from, to, only }) {
+async function contextFor(clientManager, now, settings, { organization, subscriptionId, from, to, only }) {
   const declared = clientManager.getSubscriptionIds(organization);
   const target = subscriptionId ?? declared[0];
   if (!declared.includes(target)) {
@@ -23,7 +24,12 @@ function contextFor(clientManager, now, settings, { organization, subscriptionId
   }
   const current = now();
   const range = from && to ? parseRange(from, to) : { fromDate: current, toDate: current };
+  const pacing = pacingOf(settings);
+  const budget = createBudget(pacing);
   const ctx = buildContext(clientManager, {
+    pacing,
+    budget,
+    gate: await gateFor(clientManager, organization, target, pacing, budget),
     org: organization,
     subscriptionId: target,
     fromDate: range.fromDate,
@@ -53,7 +59,7 @@ export function registerFeatureTools(server, clientManager, { now, settings }) {
     "Estimated Azure credit status from configuration (AZURE_<ORG>_CREDIT_START, _CREDIT_END, _CREDIT_INITIAL, _CREDIT_CURRENCY): exact days remaining, estimated consumption (ActualCost since the start date, lags up to 72h) and estimated remaining credit, null when the initial amount is missing or the currency does not match. No Azure API exposes the Sponsorship balance.",
     { organization },
     wrap("cost", async (args) => {
-      const ctx = open({ organization: args.organization });
+      const ctx = await open({ organization: args.organization });
       if (!ctx.config.credit) {
         return {
           organization: args.organization,
@@ -75,7 +81,7 @@ export function registerFeatureTools(server, clientManager, { now, settings }) {
       withinDays: z.number().int().min(0).max(3650).default(30).describe("Return enabled secrets expiring within this many days, including already expired ones"),
     },
     wrap("keyvault", async (args) => {
-      const ctx = open({ organization: args.organization });
+      const ctx = await open({ organization: args.organization });
       const configured = ctx.config.keyVaults ?? [];
       if (configured.length === 0) {
         return { organization: args.organization, configured: false, hint: `Set AZURE_${args.organization.toUpperCase()}_KEYVAULTS` };
@@ -109,7 +115,7 @@ export function registerFeatureTools(server, clientManager, { now, settings }) {
     "Month-end cost forecast from Cost Management (actual plus forecast); when the offer does not support it, falls back to a linear run-rate over the days with data and says so in method.",
     { organization, subscriptionId },
     wrap("cost", async (args) => {
-      const ctx = open(args);
+      const ctx = await open(args);
       const forecast = await computeMonthEndForecast(ctx);
       return {
         organization: args.organization,
@@ -130,7 +136,7 @@ export function registerFeatureTools(server, clientManager, { now, settings }) {
     "Daily Azure OpenAI / AI Foundry usage per deployment: prompt, completion and total tokens, requests and HTTP 429 count. Accounts come from AZURE_<ORG>_AI_RESOURCES or are discovered by type. Needs Monitoring Reader.",
     { organization, subscriptionId, ...period, account: z.string().optional().describe("Only this account name") },
     wrap("metrics", async (args) => {
-      const ctx = open({ ...args, only: args.account });
+      const ctx = await open({ ...args, only: args.account });
       const { series, notes } = await collectAiUsage(ctx);
       return { organization: args.organization, subscriptionId: ctx.subscriptionId, series, notes };
     })
@@ -141,7 +147,7 @@ export function registerFeatureTools(server, clientManager, { now, settings }) {
     "Daily average and maximum VM metrics: CPU percent, available memory, disk and network bytes, CPU credits when the size exposes them. VMs come from AZURE_<ORG>_VMS or are discovered. Needs Monitoring Reader.",
     { organization, subscriptionId, ...period, vm: z.string().optional().describe("Only this VM name") },
     wrap("metrics", async (args) => {
-      const ctx = open({ ...args, only: args.vm });
+      const ctx = await open({ ...args, only: args.vm });
       const { series, notes } = await collectVmMetrics(ctx);
       return { organization: args.organization, subscriptionId: ctx.subscriptionId, series, notes };
     })
@@ -149,14 +155,14 @@ export function registerFeatureTools(server, clientManager, { now, settings }) {
 
   server.tool(
     "get_advisor_recommendations",
-    "Azure Advisor recommendation counts by category (Resource Graph advisorresources) plus the titles of the top items. Needs Reader.",
-    { organization, subscriptionId, category: z.string().optional().describe("Only titles of this category") },
+    "Azure Advisor recommendation counts by category (Resource Graph advisorresources) plus the top items as allowlisted fields only (category, impact, recommendationTypeId, impacted resource type and name, no free-text titles). Needs Reader.",
+    { organization, subscriptionId, category: z.string().optional().describe("Only items of this category") },
     wrap("resourceGraph", async (args) => {
-      const ctx = open(args);
+      const ctx = await open(args);
       const { counts, items, truncated } = await fetchAdvisor(ctx);
       const wanted = args.category?.toLowerCase();
-      const titles = items.filter((item) => !wanted || item.category.toLowerCase() === wanted).slice(0, MAX_TITLES);
-      return { organization: args.organization, subscriptionId: ctx.subscriptionId, counts: Object.fromEntries(counts), truncated, titles };
+      const recommendations = items.filter((item) => !wanted || item.category.toLowerCase() === wanted).slice(0, MAX_TITLES);
+      return { organization: args.organization, subscriptionId: ctx.subscriptionId, counts: Object.fromEntries(counts), truncated, recommendations };
     })
   );
 
@@ -165,7 +171,7 @@ export function registerFeatureTools(server, clientManager, { now, settings }) {
     "Resource Health availability counts by state (Resource Graph healthresources) plus the resources that are not Available. Needs Reader.",
     { organization, subscriptionId },
     wrap("resourceGraph", async (args) => {
-      const ctx = open(args);
+      const ctx = await open(args);
       const { counts, affected, truncated } = await fetchResourceHealth(ctx);
       return {
         organization: args.organization,
@@ -188,7 +194,7 @@ export function registerFeatureTools(server, clientManager, { now, settings }) {
       minPercent: z.number().min(0).max(100).default(0).describe("Only quotas at or above this percent used"),
     },
     wrap("quotas", async (args) => {
-      const ctx = open(args);
+      const ctx = await open(args);
       const { quotas, notes } = await fetchQuotas(ctx, { provider: args.provider, location: args.location });
       const filtered = quotas
         .filter((quota) => quota.percent !== null && quota.percent >= args.minPercent && (quota.used ?? 0) > 0)

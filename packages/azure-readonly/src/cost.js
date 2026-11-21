@@ -91,7 +91,7 @@ function retryAfterMs(headers) {
   const raw = typeof headers?.get === "function" ? headers.get("retry-after") : headers?.["retry-after"];
   const seconds = Number(raw);
   if (raw === undefined || raw === null || raw === "" || !Number.isFinite(seconds) || seconds < 0) return undefined;
-  return Math.min(seconds, 60) * 1000;
+  return seconds * 1000;
 }
 
 async function fetchNextPage(costManagement, nextLink, query, scope, call) {
@@ -145,7 +145,7 @@ export function truncationNote(result) {
   return `Results truncated after ${result.pages} pages; narrow the period or grouping to see the rest.`;
 }
 
-export async function queryWithFallback(costManagement, scope, params, { maxPages = MAX_PAGES, gate = null, richSupport = null } = {}) {
+async function queryOnce(costManagement, scope, params, { maxPages = MAX_PAGES, gate = null, richSupport = null } = {}) {
   const qpu = monthsSpanned(params.fromDate, params.toDate);
   const call = gate ? (fn) => gate.run(qpu, fn) : (fn) => withRetry(fn);
   const attempts = richSupport?.get(scope) === false ? [BASE_COLUMNS] : [RICH_COLUMNS, BASE_COLUMNS];
@@ -177,4 +177,40 @@ export async function queryWithFallback(costManagement, scope, params, { maxPage
       truncationReason: parsed.truncationReason,
     };
   }
+}
+
+export const MAX_QUERY_MONTHS = 12;
+
+export function chunkRange(fromDate, toDate) {
+  const chunks = [];
+  let start = fromDate;
+  while (monthsSpanned(start, toDate) > MAX_QUERY_MONTHS) {
+    const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + MAX_QUERY_MONTHS, 0, 23, 59, 59));
+    chunks.push({ fromDate: start, toDate: end });
+    start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() + 1, 1));
+  }
+  chunks.push({ fromDate: start, toDate });
+  return chunks;
+}
+
+export async function queryWithFallback(costManagement, scope, params, options = {}) {
+  const chunks = chunkRange(params.fromDate, params.toDate);
+  if (chunks.length === 1) return queryOnce(costManagement, scope, params, options);
+  const results = [];
+  for (const chunk of chunks) {
+    results.push(await queryOnce(costManagement, scope, { ...params, ...chunk }, options));
+  }
+  const [first] = results;
+  const reasons = results.map((result) => result.truncationReason).filter(Boolean);
+  return {
+    ...first,
+    query: { ...first.query, timePeriod: { from: params.fromDate, to: params.toDate } },
+    rows: results.flatMap((result) => result.rows),
+    currency: results.map((result) => result.currency).find((currency) => currency !== null) ?? null,
+    fellBack: results.some((result) => result.fellBack),
+    pages: results.reduce((sum, result) => sum + result.pages, 0),
+    truncated: reasons.length > 0,
+    truncationReason: reasons[0] ?? null,
+    chunks: chunks.length,
+  };
 }

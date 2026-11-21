@@ -165,19 +165,23 @@ test("get_ai_usage and get_vm_metrics filter by account and VM name", async () =
   assert.equal(invalid.isError, true);
 });
 
-test("get_advisor_recommendations and get_resource_health return counts and titles", async () => {
+test("get_advisor_recommendations and get_resource_health return counts and allowlisted fields", async () => {
   const graph = fakeGraph(async (request) =>
     request.query.startsWith("advisorresources")
-      ? { data: [{ category: "Cost", impact: "High", title: "Right-size" }, { category: "Security", impact: "Low", title: "MFA" }], resultTruncated: "false" }
+      ? { data: [{ category: "Cost", impact: "High", recommendationTypeId: "5d2a8c10-1b3e-4f6a-9c7d-2e8f0a1b3c4d", resourceType: "microsoft.compute/virtualmachines", resourceName: "k3s-vm", title: "free text" }, { category: "Security", impact: "Low", recommendationTypeId: "bad", resourceType: "a b", resourceName: "x y" }], resultTruncated: "false" }
       : { data: [{ id: `${VM_ID}/providers/Microsoft.ResourceHealth/availabilityStatuses/current`, state: "Unavailable" }] }
   );
   const { server } = toolServer({}, { usage: async () => costResult([], []), clients: () => ({ resourceGraph: graph }) });
   const advisor = parseText(await server.call("get_advisor_recommendations", { organization: "acme" }));
   assert.equal(advisor.counts.Cost, 1);
   assert.equal(advisor.counts.Performance, 0);
-  assert.deepEqual(advisor.titles.map((item) => item.title), ["Right-size", "MFA"]);
+  assert.deepEqual(advisor.recommendations, [
+    { category: "Cost", impact: "High", recommendationTypeId: "5d2a8c10-1b3e-4f6a-9c7d-2e8f0a1b3c4d", resourceType: "microsoft.compute/virtualmachines", resourceName: "k3s-vm" },
+    { category: "Security", impact: "Low", recommendationTypeId: "other", resourceType: "other", resourceName: "(invalid name)" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(advisor), /free text|title/);
   const cost = parseText(await server.call("get_advisor_recommendations", { organization: "acme", category: "cost" }));
-  assert.deepEqual(cost.titles.map((item) => item.title), ["Right-size"]);
+  assert.deepEqual(cost.recommendations.map((item) => item.category), ["Cost"]);
   const health = parseText(await server.call("get_resource_health", { organization: "acme" }));
   assert.equal(health.counts.Unavailable, 1);
   assert.deepEqual(health.affected, [{ resourceType: "Microsoft.Compute/virtualMachines", name: "k3s-vm", state: "Unavailable" }]);

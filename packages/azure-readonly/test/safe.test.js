@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerSourceTools } from "../src/source-tools.js";
 import { collectSourceSnapshot } from "../src/source.js";
-import { INVALID_NAME, OTHER, safeCurrency, safeDateKey, safeEnum, safeEpochSeconds, safeInstant, safeLabel, safeName, safeRegion, safeResourceType, safeTitle } from "../src/safe.js";
+import { INVALID_NAME, OTHER, safeCurrency, safeDateKey, safeEnum, safeEpochSeconds, safeGuid, safeInstant, safeLabel, safeName, safeQuotaId, safeRegion, safeResourceType, safeTypePath } from "../src/safe.js";
 import { AI_ID, cliOrg, costResult, fakeGraph, fakeMonitor, fakeRest, fastSettings, makeFakeServer, makeManager, parseText, SUB_A, timeseries, VM_ID } from "./helpers.js";
 
 const NOW = new Date("2026-11-18T12:00:00Z");
@@ -44,11 +44,13 @@ test("enums, currencies, regions, types and dates fall back instead of being san
   for (const value of ["1795000000", Infinity, 1e20, -1e12, null]) assert.equal(safeEpochSeconds(value), null);
 });
 
-test("titles are stripped of control characters and truncated, nothing else", () => {
-  assert.equal(safeTitle("a\u0000b\u001b[31mc\u007fd\u0085e"), "ab[31mcde");
-  assert.equal(safeTitle("x".repeat(300)).length, 120);
-  assert.equal(safeTitle(undefined), "");
-  assert.equal(safeTitle({}), "");
+test("guids, type paths and quota ids are matched against their shapes", () => {
+  assert.equal(safeGuid("5D2A8C10-1B3E-4F6A-9C7D-2E8F0A1B3C4D"), "5d2a8c10-1b3e-4f6a-9c7d-2e8f0a1b3c4d");
+  for (const value of [HOSTILE, "5d2a8c10", 5, null]) assert.equal(safeGuid(value), OTHER);
+  assert.equal(safeTypePath("microsoft.compute/virtualmachines"), "microsoft.compute/virtualmachines");
+  for (const value of [HOSTILE, "a b", "x".repeat(121), "", 3]) assert.equal(safeTypePath(value), OTHER);
+  assert.equal(safeQuotaId("Sponsored_2016-01-01"), "Sponsored_2016-01-01");
+  for (const value of [HOSTILE, "", "a".repeat(65), 3]) assert.equal(safeQuotaId(value), INVALID_NAME);
 });
 
 function hostileEnvironment() {
@@ -60,8 +62,8 @@ function hostileEnvironment() {
     if (request.query.startsWith("advisorresources")) {
       return {
         data: [
-          { category: HOSTILE, impact: HOSTILE, title: `${HOSTILE}\u0000\u001b[31m${"y".repeat(200)}` },
-          { category: "Cost", impact: "High", title: "ok" },
+          { category: HOSTILE, impact: HOSTILE, title: HOSTILE, recommendationTypeId: HOSTILE, resourceType: HOSTILE, resourceName: HOSTILE },
+          { category: "Cost", impact: "High", title: "ok", recommendationTypeId: "5d2a8c10-1b3e-4f6a-9c7d-2e8f0a1b3c4d", resourceType: "microsoft.compute/virtualmachines", resourceName: "vm1" },
         ],
       };
     }
@@ -144,7 +146,7 @@ test("hostile strings in successful Azure payloads never reach the snapshot", as
   assert.ok(rest.calls.every((call) => !call.url.includes("locations/") || /locations\/[a-z0-9]+\//.test(call.url)));
 });
 
-test("hostile strings never reach the feature tool outputs, and advisor titles are stripped and truncated", async () => {
+test("hostile strings never reach the feature tool outputs and Advisor titles are never returned", async () => {
   const { manager } = hostileEnvironment();
   const server = makeFakeServer();
   registerSourceTools(server, manager, { now: () => NOW, settings: fastSettings({ costTag: "project", costTagExplicit: true, keyVaultExclude: null }) });
@@ -161,11 +163,16 @@ test("hostile strings never reach the feature tool outputs, and advisor titles a
     assert.doesNotMatch(result.content[0].text, BAD, name);
   }
   const advisor = parseText(await server.call("get_advisor_recommendations", { organization: "acme" }));
-  assert.doesNotMatch(JSON.stringify(advisor.counts), BAD);
-  assert.deepEqual(advisor.titles.map((item) => item.category), ["other", "Cost"]);
-  assert.deepEqual(advisor.titles.map((item) => item.impact), ["other", "High"]);
-  assert.ok(advisor.titles[0].title.length <= 120);
-  assert.doesNotMatch(advisor.titles[0].title, /[\u0000-\u001f]/);
+  assert.doesNotMatch(JSON.stringify(advisor), BAD);
+  assert.deepEqual(advisor.recommendations[0], {
+    category: "other",
+    impact: "other",
+    recommendationTypeId: "other",
+    resourceType: "other",
+    resourceName: INVALID_NAME,
+  });
+  assert.equal(advisor.recommendations[1].resourceName, "vm1");
+  assert.equal(JSON.stringify(advisor).includes("title"), false);
   const health = parseText(await server.call("get_resource_health", { organization: "acme" }));
   assert.deepEqual(health.affected[0], { resourceType: "other", name: INVALID_NAME, state: "other" });
 });

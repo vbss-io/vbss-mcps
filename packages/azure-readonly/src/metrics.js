@@ -1,15 +1,17 @@
 import { safeInstant } from "./safe.js";
 import { addDays, makeSeries } from "./series-util.js";
 
-export async function listMetricNames(monitor, resourceUri) {
-  const names = new Set();
-  for await (const definition of monitor.metricDefinitions.list(resourceUri)) {
-    if (definition.name?.value) names.add(definition.name.value);
-  }
-  return names;
+export async function listMetricNames(monitor, resourceUri, gate) {
+  return gate.retry(async () => {
+    const names = new Set();
+    for await (const definition of monitor.metricDefinitions.list(resourceUri)) {
+      if (definition.name?.value) names.add(definition.name.value);
+    }
+    return names;
+  });
 }
 
-export async function queryDailyMetrics(monitor, resourceUri, { metricNames, aggregation, filter, window }) {
+export async function queryDailyMetrics(monitor, resourceUri, { metricNames, aggregation, filter, window, gate }) {
   const options = {
     metricnames: metricNames.join(","),
     timespan: `${window.fromKey}T00:00:00Z/${addDays(window.toKey, 1)}T00:00:00Z`,
@@ -17,7 +19,7 @@ export async function queryDailyMetrics(monitor, resourceUri, { metricNames, agg
     aggregation,
   };
   if (filter) options.filter = filter;
-  const response = await monitor.metrics.list(resourceUri, options);
+  const response = await gate.retry(() => monitor.metrics.list(resourceUri, options));
   return (response.value ?? []).map((metric) => ({
     name: metric.name?.value,
     timeseries: (metric.timeseries ?? []).map((timeseries) => {

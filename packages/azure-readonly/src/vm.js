@@ -25,7 +25,7 @@ export async function collectVmMetrics(ctx) {
   if (window.clipped) notes.push(`${ctx.label}: vm metrics limited to the last 31 days of the period`);
   for (const resource of resolved.resources) {
     try {
-      const available = await ctx.memo(`defs|${resource.id}`, () => listMetricNames(monitor, resource.id));
+      const available = await ctx.memo(`defs|${resource.id}`, () => listMetricNames(monitor, resource.id, ctx.gate));
       const supported = VM_METRICS.filter(([name]) => available.has(name));
       if (supported.length === 0) {
         notes.push(`${ctx.label}: vm ${resource.name} exposes none of the expected metrics`);
@@ -35,6 +35,7 @@ export async function collectVmMetrics(ctx) {
         metricNames: supported.map(([name]) => name),
         aggregation: "Average,Maximum",
         window,
+        gate: ctx.gate,
       });
       for (const [name, seriesName, unit] of supported) {
         const timeseries = metrics.find((entry) => entry.name === name)?.timeseries[0];

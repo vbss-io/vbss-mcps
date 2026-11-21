@@ -4,12 +4,13 @@ import { queryWithFallback, parseRange } from "./cost.js";
 import { createBudget, createGate } from "./cost-gate.js";
 import { recordMainTotals } from "./credit.js";
 import { classifyError, describeFailure } from "./errors.js";
-import { buildContext, pacingOf, probeFeatures, runCollectors, tenantKeyOf } from "./features.js";
-import { safeLabel } from "./safe.js";
+import { buildContext, gateFor, pacingOf, probeFeatures, runCollectors } from "./features.js";
+import { safeEnum, safeLabel, safeName, safeQuotaId } from "./safe.js";
 import { codeOf, createMemo, dayKeyOf, diffDays, monthKeyOf, monthWindows, pointsFor, seriesSortKey, valueOf } from "./series-util.js";
 
 export const CONTRACT_VERSION = 1;
 
+const SUBSCRIPTION_STATES = ["Enabled", "Disabled", "Warned", "PastDue", "Deleted"];
 const EXPIRED_PATTERN = /expired|AADSTS700082|AADSTS70043|AADSTS50173|AADSTS7000222|az login|Please run/i;
 const CLI_MISSING_PATTERN = /Azure CLI could not be found|Azure CLI not found|az(\.cmd|\.exe)?'? is not recognized|az: (command )?not found|spawn az(\.cmd)? ENOENT/i;
 
@@ -19,18 +20,22 @@ function listTargets(clientManager) {
   );
 }
 
-async function checkTarget(clientManager, { org, subscriptionId }, gate) {
+async function checkTarget(clientManager, { org, subscriptionId }, pacing, budget) {
   const facts = {};
   const problems = [];
   const prefix = `${org}.${subscriptionId}`;
   let clients;
+  let gate = null;
   let authError = null;
   try {
     clients = clientManager.getClients(org);
-    const sub = await clients.subscriptions.subscriptions.get(subscriptionId);
-    facts[`${prefix}.displayName`] = sub.displayName ?? null;
-    facts[`${prefix}.state`] = sub.state ?? null;
-    facts[`${prefix}.quotaId`] = sub.subscriptionPolicies?.quotaId ?? null;
+    const boot = createGate(pacing, `boot:${org}`, budget);
+    const sub = await boot.retry(() => clients.subscriptions.subscriptions.get(subscriptionId));
+    gate = await gateFor(clientManager, org, subscriptionId, pacing, budget, sub);
+    facts[`${prefix}.displayName`] = sub.displayName === undefined || sub.displayName === null ? null : safeName(sub.displayName);
+    facts[`${prefix}.state`] = sub.state === undefined || sub.state === null ? null : safeEnum(sub.state, SUBSCRIPTION_STATES);
+    const quotaId = sub.subscriptionPolicies?.quotaId;
+    facts[`${prefix}.quotaId`] = quotaId === undefined || quotaId === null ? null : safeQuotaId(quotaId);
   } catch (error) {
     authError = error;
     const authClass = classifyError(error, { resource: "subscription" });
@@ -61,7 +66,7 @@ async function checkTarget(clientManager, { org, subscriptionId }, gate) {
     facts[`${prefix}.costQueryOk`] = false;
     facts[`${prefix}.costError`] = "skipped: authentication failed";
   }
-  return { authError, facts, problems };
+  return { authError, facts, problems, gate };
 }
 
 function creditFacts(org, config, now) {
@@ -87,8 +92,8 @@ export async function collectSourceHealth(clientManager, now = new Date(), setti
     Object.assign(details, creditFacts(org.key, clientManager.getConfig(org.key), now));
   }
   for (const target of targets) {
-    const gate = createGate(pacing, tenantKeyOf(clientManager.getConfig(target.org)), budget);
-    const result = await checkTarget(clientManager, target, gate);
+    const result = await checkTarget(clientManager, target, pacing, budget);
+    const gate = result.gate;
     Object.assign(details, result.facts);
     problems.push(...result.problems);
     if (result.authError === null) {
@@ -156,9 +161,9 @@ export async function collectSourceSnapshot(clientManager, { from, to }, now = n
   const budget = createBudget(pacing);
   const monthLocal = new Map();
   const gates = new Map();
-  const gateFor = (org, subscriptionId) => {
+  const gateOf = async (org, subscriptionId) => {
     const key = `${org}|${subscriptionId}`;
-    if (!gates.has(key)) gates.set(key, createGate(pacing, tenantKeyOf(clientManager.getConfig(org)), budget));
+    if (!gates.has(key)) gates.set(key, await gateFor(clientManager, org, subscriptionId, pacing, budget));
     return gates.get(key);
   };
   for (const { org, subscriptionId } of listTargets(clientManager)) {
@@ -182,7 +187,7 @@ export async function collectSourceSnapshot(clientManager, { from, to }, now = n
           fromDate,
           toDate,
         },
-        { gate: gateFor(org, subscriptionId), richSupport: pacing.richSupport }
+        { gate: await gateOf(org, subscriptionId), richSupport: pacing.richSupport }
       );
       recordMainTotals({ pacing, monthLocal, fromDate, toDate, todayKey: today }, scope, result.rows, result.truncated);
       if (result.truncated) {
@@ -216,7 +221,7 @@ export async function collectSourceSnapshot(clientManager, { from, to }, now = n
     }
   }
   for (const { org, subscriptionId } of listTargets(clientManager)) {
-    const ctx = buildContext(clientManager, { org, subscriptionId, fromDate, toDate, now, settings, memo, pacing, budget, gate: gateFor(org, subscriptionId), monthLocal });
+    const ctx = buildContext(clientManager, { org, subscriptionId, fromDate, toDate, now, settings, memo, pacing, budget, gate: await gateOf(org, subscriptionId), monthLocal });
     const extra = await runCollectors(ctx);
     series.push(...extra.series);
     notes.push(...extra.notes);

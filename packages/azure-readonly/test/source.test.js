@@ -34,7 +34,7 @@ test("source_health marks a failing cost query as a problem without failing ok",
   assert.equal(health.details[`acme.${SUB_B}.costError`], "permission denied (cost management)");
   assert.equal(health.details[`acme.${SUB_A}.quotaId`], "Sponsored_2016-01-01");
   assert.equal(health.details[`acme.${SUB_A}.state`], "Enabled");
-  assert.equal(health.details[`acme.${SUB_A}.displayName`], "Sub 1111");
+  assert.equal(health.details[`acme.${SUB_A}.displayName`], "(invalid name)");
   assert.equal(health.details["acme.authMode"], "cli");
   assert.equal(health.details.subscriptionCount, 2);
   assert.equal(health.problems.length, 1);

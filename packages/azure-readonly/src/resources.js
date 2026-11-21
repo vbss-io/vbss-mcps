@@ -19,11 +19,13 @@ async function discover(ctx, kind) {
   const { resourceGraph } = ctx.clients;
   if (!resourceGraph) return [];
   const result = await ctx.memo(`discover|${ctx.subscriptionId}|${kind}`, () =>
-    resourceGraph.resources({
-      subscriptions: [ctx.subscriptionId],
-      query: QUERIES[kind],
-      options: { top: 1000 },
-    })
+    ctx.gate.retry(() =>
+      resourceGraph.resources({
+        subscriptions: [ctx.subscriptionId],
+        query: QUERIES[kind],
+        options: { top: 1000 },
+      })
+    )
   );
   return (result?.data ?? []).filter((row) => typeof row.id === "string" && row.id.startsWith("/subscriptions/"));
 }

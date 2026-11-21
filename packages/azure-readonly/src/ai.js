@@ -53,7 +53,7 @@ export async function collectAiUsage(ctx) {
   for (const resource of resolved.resources) {
     const base = { organization: ctx.org, subscriptionId: ctx.subscriptionId, account: resource.name };
     try {
-      const available = await ctx.memo(`defs|${resource.id}`, () => listMetricNames(monitor, resource.id));
+      const available = await ctx.memo(`defs|${resource.id}`, () => listMetricNames(monitor, resource.id, ctx.gate));
       const tokenMetrics = TOKEN_METRICS.filter(([name]) => available.has(name));
       if (tokenMetrics.length > 0) {
         const metrics = await queryDailyMetrics(monitor, resource.id, {
@@ -61,6 +61,7 @@ export async function collectAiUsage(ctx) {
           aggregation: "Total",
           filter: DEPLOYMENT_FILTER,
           window,
+          gate: ctx.gate,
         });
         for (const [name, seriesName] of tokenMetrics) {
           const metric = metrics.find((entry) => entry.name === name);
@@ -78,6 +79,7 @@ export async function collectAiUsage(ctx) {
           aggregation: "Total",
           filter: REQUESTS_FILTER,
           window,
+          gate: ctx.gate,
         });
         const { total, throttled } = collectRequests(metrics);
         for (const [deployment, days] of total) {

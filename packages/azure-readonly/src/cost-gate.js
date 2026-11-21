@@ -23,6 +23,7 @@ export function createPacing({ now = () => Date.now(), sleep = (ms) => new Promi
     richSupport: new Map(),
     forecastEmpty: new Set(),
     finalTotals: new Map(),
+    tenants: new Map(),
   };
 }
 
@@ -47,7 +48,19 @@ function retryAfterOf(error) {
   if (typeof error?.retryAfterMs === "number") return error.retryAfterMs;
   const headers = error?.response?.headers;
   const seconds = Number(typeof headers?.get === "function" ? headers.get("retry-after") : undefined);
-  return Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds, 60) * 1000 : undefined;
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined;
+}
+
+async function attempts(budget, fn, before) {
+  for (let attempt = 0; ; attempt++) {
+    await before();
+    try {
+      return await fn();
+    } catch (error) {
+      if (!isRetryable(error) || attempt + 1 >= MAX_ATTEMPTS) throw error;
+      await budget.sleep(retryAfterOf(error) ?? (attempt + 1) * DEFAULT_BACKOFF_MS);
+    }
+  }
 }
 
 export function createGate(pacing, tenantKey, budget) {
@@ -71,15 +84,10 @@ export function createGate(pacing, tenantKey, budget) {
       }
     },
     async run(qpu, fn) {
-      for (let attempt = 0; ; attempt++) {
-        await gate.acquire(qpu);
-        try {
-          return await fn();
-        } catch (error) {
-          if (!isRetryable(error) || attempt + 1 >= MAX_ATTEMPTS) throw error;
-          await budget.sleep(retryAfterOf(error) ?? (attempt + 1) * DEFAULT_BACKOFF_MS);
-        }
-      }
+      return attempts(budget, fn, () => gate.acquire(qpu));
+    },
+    async retry(fn) {
+      return attempts(budget, fn, async () => {});
     },
   };
   return gate;

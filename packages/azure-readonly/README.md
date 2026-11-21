@@ -186,7 +186,7 @@ node packages/azure-readonly/src/index.js
 | `get_cost_forecast` | Previsão de custo do mês (Cost Management); sem suporte na oferta, run-rate linear marcado `method: run-rate` |
 | `get_ai_usage` | Tokens (prompt, completion, total), requests e 429 por deployment, por dia: `from`, `to`, `account` (opcional) |
 | `get_vm_metrics` | CPU %, memória disponível, disco, rede e créditos de CPU, média e máximo por dia: `from`, `to`, `vm` (opcional) |
-| `get_advisor_recommendations` | Contagem por categoria (Resource Graph `advisorresources`) e títulos dos primeiros itens |
+| `get_advisor_recommendations` | Contagem por categoria (Resource Graph `advisorresources`) e os primeiros itens só com campos de forma fixa: `category`, `impact`, `recommendationTypeId` (GUID), tipo e nome do recurso afetado. Sem títulos |
 | `get_resource_health` | Contagem por estado (Resource Graph `healthresources`) e os recursos que não estão `Available` |
 | `get_quotas` | Percentual usado por quota e região (Compute e Cognitive Services): `provider`, `location`, `minPercent` |
 
@@ -215,7 +215,11 @@ Para cada subscription o `details` traz `<org>.<sub>.feature.<nome>` com `availa
 
 Cota do tenant: 12 QPU por 10 s, 60 por minuto e 600 por hora. Um QPU é um mês de calendário tocado por consulta (contado por página e por tentativa, de forma conservadora).
 
-- Token bucket por tenant (`tenantId` da org; em `AUTH_MODE=cli` sem tenant, por org): janela deslizante de 12 QPU em 10 s, requisições em sequência. O estado vale para o processo inteiro, então `source_health` e `source_snapshot` dividem o mesmo balde
+- Token bucket por tenant: janela deslizante de 12 QPU em 10 s, requisições em sequência. A chave é `AZURE_<ORG>_TENANT_ID`; em `AUTH_MODE=cli` sem tenant, o claim `tid` do token do `az` (lido uma vez por org), senão o tenant que a API de subscription devolve, senão a própria org
+- O balde, o cache e as decisões lembradas valem por processo: `source_health`, `source_snapshot` e as tools passam pelo mesmo gate dentro do processo, mas o coletor do Hub e cada servidor de sessão do Claude são processos separados, cada um com o seu balde. Residual: vários processos contra o mesmo tenant podem juntos passar de 12 QPU por 10 s, e o 429 resultante cai no retry do gate; o mesmo vale para orgs em cli sem tenant que o `az` não consiga informar
+- O retry nativo do SDK do Azure está desligado em todos os clientes que o pacote cria (`retryOptions.maxRetries = 0`); o gate é o único dono das tentativas, 3 por chamada, e o teto de 90 s por snapshot cobre todas. Um `Retry-After` maior que o orçamento restante interrompe na hora: o item vira `null` com `unknown` e a nota `throttled`
+- As tools de passagem de custo (`query_costs`, `get_cost_by_*`, `get_daily_costs`) e as demais chamadas do SDK usam o mesmo gate, cada chamada com seu próprio orçamento de 90 s
+- Consultas de custo de mais de 12 meses (`get_cost_breakdown`, snapshot e crédito; `query_costs` segue passagem pura e a API recusa) são divididas em janelas de até 12 meses, em sequência e paceadas pelo gate; as linhas são unidas
 - Retry de 429 e 5xx até 3 tentativas, respeitando `Retry-After` (teto 60 s); o POST de forecast não faz retry interno no cliente REST, o gate faz
 - Teto de 90 s de espera por snapshot (pacing e retries somados, inclusive os do cliente REST); passou disso, o item vira `null` com `unknown` e a nota `throttled`
 - A decisão de fallback das colunas ricas (`CostUSD`, `Cost`, `CostInBillingCurrency`) é lembrada por subscription no processo: depois da primeira rejeição da oferta Sponsorship, só `PreTaxCost` é pedido
@@ -247,8 +251,9 @@ Strings de respostas bem-sucedidas só entram nas saídas se casarem com uma for
 - nomes de serviço de custo: a mesma forma, com espaços simples entre palavras (os nomes reais do Azure têm espaço), senão `(invalid name)`
 - categoria e impacto do Advisor, estado do Resource Health: enum, senão `other`
 - moeda `^[A-Z]{3}$`, senão `unknown`; região `^[a-z0-9]{2,40}$`, senão descartada (nunca entra em URL); datas ISO estritas, senão `null`
-- títulos do Advisor só aparecem na saída das tools, sem caracteres de controle e com no máximo 120 caracteres; são texto de terceiros, trate como dado
-- as tools genéricas de passagem (`query_resources`, `get_resource`, `query_costs`, `get_cost_breakdown`, `list_*`) devolvem os dados que o Azure respondeu, sem filtro de forma: servem para consulta, não alimentam séries
+- Advisor: nenhum texto livre. Os itens trazem categoria e impacto (enum), `recommendationTypeId` (forma de GUID, senão `other`), tipo do recurso afetado (`^[A-Za-z0-9./]{1,120}$`, senão `other`) e nome do recurso (lista de nomes). O título da recomendação não é lido nem devolvido
+- `source_health`: `displayName` pela lista de nomes (senão `(invalid name)`), `state` enum (`Enabled`, `Disabled`, `Warned`, `PastDue`, `Deleted`, senão `other`) e `quotaId` na forma `^[A-Za-z0-9_-]{1,64}$` (o hífen é necessário para ids reais como `Sponsored_2016-01-01`), senão `(invalid name)`. Nomes de assinatura com espaço aparecem como `(invalid name)`
+- as tools genéricas de passagem (`query_resources`, `get_resource`, `query_costs`, `get_cost_breakdown`, `list_*`) devolvem os dados que o Azure respondeu, sem filtro de forma: servem para consulta, não alimentam séries. As chamadas delas passam pelo mesmo gate de retry e pacing
 
 ### Métricas de Performance
 

@@ -24,7 +24,7 @@ function headerRetryAfterMs(headers) {
   const raw = headers?.get?.("retry-after");
   const seconds = Number(raw);
   if (raw !== null && raw !== undefined && raw !== "" && Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(seconds, MAX_RETRY_AFTER_SECONDS) * 1000;
+    return seconds * 1000;
   }
   return undefined;
 }
@@ -107,11 +107,15 @@ export function createRestClient({
       if (response.status >= 200 && response.status < 300) {
         return { status: response.status, body: await parseBody(response) };
       }
+      const hinted = headerRetryAfterMs(response.headers);
       if (RETRYABLE.has(response.status) && attempt < retries) {
+        if (hinted !== undefined && hinted > MAX_RETRY_AFTER_SECONDS * 1000) {
+          throw new AzureRestError("throttled", response.status, hinted);
+        }
         await pause(retryDelayMs(response.headers, attempt));
         continue;
       }
-      throw new AzureRestError(classifyStatus(response.status, resource), response.status, headerRetryAfterMs(response.headers));
+      throw new AzureRestError(classifyStatus(response.status, resource), response.status, hinted);
     }
   }
 
