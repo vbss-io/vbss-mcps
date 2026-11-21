@@ -4,6 +4,7 @@ import { fetchWithRetry, GoogleApiError, parseJsonSafe, parseRetryAfter, default
 import { createEnv, jsonResponse, TEST_KEYS, TEST_TOKEN } from "./helpers.js";
 
 const URL_API = "https://www.googleapis.com/webmasters/v3/sites/x/searchAnalytics/query";
+const URL_SITE = "https://www.googleapis.com/webmasters/v3/sites/x";
 
 test("parseRetryAfter handles seconds, dates and garbage", () => {
   assert.equal(parseRetryAfter("7", 0), 7000);
@@ -105,7 +106,7 @@ test("the client sends the bearer token and a JSON body", async () => {
 
 test("the client omits the body and content type for GET and tolerates an empty answer", async () => {
   const env = createEnv({ api: async () => new Response("", { status: 200 }) });
-  const result = await env.client.request("GET", URL_API);
+  const result = await env.client.request("GET", URL_SITE);
   assert.deepEqual(result, {});
   assert.equal(env.apiCalls[0].headers["content-type"], undefined);
   assert.equal(env.apiCalls[0].body, undefined);
@@ -140,7 +141,7 @@ test("a persistent 401 fails after one refresh", async () => {
   assert.equal(env.apiCalls.length, 2);
 });
 
-test("API errors carry status, code and a redacted message", async () => {
+test("API errors carry status and code and never the Google free text", async () => {
   const env = createEnv({
     api: async () =>
       jsonResponse(403, {
@@ -153,23 +154,28 @@ test("API errors carry status, code and a redacted message", async () => {
   await assert.rejects(env.client.request("POST", URL_API, {}), (error) => {
     assert.equal(error.status, 403);
     assert.equal(error.code, "PERMISSION_DENIED");
-    assert.match(error.message, /^Google API HTTP 403 PERMISSION_DENIED: User not allowed/);
+    assert.equal(error.message, "Google API HTTP 403 PERMISSION_DENIED");
+    assert.ok(!error.message.includes("User not allowed"));
     assert.ok(!error.message.includes(TEST_TOKEN));
     assert.ok(!error.message.includes("PRIVATE KEY"));
     return true;
   });
 });
 
-test("non JSON error bodies are truncated and an empty body is described", async () => {
+test("non JSON error bodies are never echoed and an invalid status code is dropped", async () => {
   const long = "x".repeat(1000);
   const env = createEnv({ api: async () => new Response(long, { status: 400 }) });
-  await assert.rejects(env.client.request("GET", URL_API), (error) => {
-    assert.ok(error.message.length <= 600);
+  await assert.rejects(env.client.request("GET", URL_SITE), (error) => {
+    assert.equal(error.message, "Google API HTTP 400");
     assert.equal(error.code, null);
     return true;
   });
-  const empty = createEnv({ api: async () => new Response("", { status: 400 }) });
-  await assert.rejects(empty.client.request("GET", URL_API), /no response body/);
+  const odd = createEnv({ api: async () => jsonResponse(400, { error: { status: "jane@example.test says hi", message: "x" } }) });
+  await assert.rejects(odd.client.request("GET", URL_SITE), (error) => error.message === "Google API HTTP 400 other" && error.code === "other");
+  const known = createEnv({ api: async () => jsonResponse(429, { error: { status: "RESOURCE_EXHAUSTED", message: "x" } }) });
+  await assert.rejects(known.client.request("GET", URL_SITE), (error) => error.message === "Google API HTTP 429 RESOURCE_EXHAUSTED" && error.code === "RESOURCE_EXHAUSTED");
+  const absent = createEnv({ api: async () => jsonResponse(400, { error: { status: 7 } }) });
+  await assert.rejects(absent.client.request("GET", URL_SITE), (error) => error.message === "Google API HTTP 400" && error.code === null);
 });
 
 test("a thrown fetch error is wrapped without leaking secrets", async () => {
@@ -182,8 +188,8 @@ test("a thrown fetch error is wrapped without leaking secrets", async () => {
     },
     sleep: async () => {},
   });
-  await assert.rejects(client.request("GET", URL_API), (error) => {
-    assert.match(error.message, /Google API request failed: ECONNRESET/);
+  await assert.rejects(client.request("GET", URL_SITE), (error) => {
+    assert.equal(error.message, "Google API network error");
     assert.ok(!error.message.includes(TEST_TOKEN));
     return true;
   });

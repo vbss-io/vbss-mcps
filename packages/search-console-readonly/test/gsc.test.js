@@ -68,6 +68,7 @@ test("lagNote only fires when the range reaches the lag window", () => {
 
 test("searchAnalytics builds the request and maps rows to named values", async () => {
   const env = createEnv({
+    extraConfig: { allowRawQueries: true },
     api: async () =>
       searchRows([
         [["best widgets", "https://www.acme.test/widgets"], 12, 340, 0.0353, 4.2],
@@ -79,6 +80,7 @@ test("searchAnalytics builds the request and maps rows to named values", async (
     from: "2026-10-01",
     to: "2026-10-31",
     dimensions: ["query", "page"],
+    queryText: "raw",
   });
   const call = env.apiCalls[0];
   assert.equal(call.url, ACME_QUERY_URL);

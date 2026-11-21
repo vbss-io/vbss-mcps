@@ -58,3 +58,47 @@ export function compareStrings(a, b) {
   if (a < b) return -1;
   return a > b ? 1 : 0;
 }
+
+export function numberOf(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function ratioOf(value) {
+  const number = numberOf(value);
+  return number !== null && number >= 0 && number <= 1 ? number : null;
+}
+
+export function countOf(value) {
+  const number = numberOf(value);
+  return number !== null && number >= 0 ? number : null;
+}
+
+export function positionOf(value) {
+  const number = numberOf(value);
+  return number !== null && number >= 1 ? number : null;
+}
+
+export function int64Of(value) {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  return typeof value === "string" && /^\d{1,15}$/.test(value) ? Number(value) : null;
+}
+
+export function errorClass(error, resource) {
+  const status = error?.status ?? null;
+  if (status === null) return `network error (${resource})`;
+  if (status === 404) return `not found (${resource})`;
+  if (status === 401 || status === 403) return `permission denied (${resource})`;
+  if (status === 429) return `rate limited (${resource})`;
+  return `search console error ${status} (${resource})`;
+}
+
+export function median(values) {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+export function sortedDimensions(dimensions) {
+  return JSON.stringify(Object.fromEntries(Object.entries(dimensions).sort(([a], [b]) => compareStrings(a, b))));
+}

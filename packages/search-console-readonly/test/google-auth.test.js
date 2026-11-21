@@ -188,7 +188,7 @@ test("a network failure on the token endpoint is wrapped and redacted", async ()
     readFile: () => serviceAccountText(),
   });
   await assert.rejects(provider.getToken(), (error) => {
-    assert.match(error.message, /Token exchange request failed: socket hang up/);
+    assert.equal(error.message, "Token exchange network error");
     assert.ok(!error.message.includes("PRIVATE KEY"));
     return true;
   });
