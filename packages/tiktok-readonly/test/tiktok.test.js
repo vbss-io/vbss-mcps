@@ -8,7 +8,7 @@ const NOW_MS = NOW.getTime();
 
 test("tokenRecord converts lifetimes with the clock, keeps the previous refresh token and demands an access token", () => {
   const record = tokenRecord(
-    { access_token: ACCESS, expires_in: 3600, refresh_token: ROTATED, refresh_expires_in: 86400, scope: "a,b" },
+    { access_token: ACCESS, expires_in: 3600, refresh_token: ROTATED, refresh_expires_in: 86400, scope: "video.list, user.info.basic, a, b" },
     NOW_MS
   );
   assert.deepEqual(record, {
@@ -16,20 +16,21 @@ test("tokenRecord converts lifetimes with the clock, keeps the previous refresh 
     accessExpiresAt: "2026-11-18T13:00:00.000Z",
     refreshToken: ROTATED,
     refreshExpiresAt: "2026-11-19T12:00:00.000Z",
-    scope: "a,b",
+    scope: "user.info.basic,video.list",
   });
-  const kept = tokenRecord({ access_token: ACCESS, expires_in: 7200 }, NOW_MS, { refreshToken: REFRESH, refreshExpiresAt: "2027-01-01T00:00:00.000Z", scope: "old" });
-  assert.equal(kept.refreshToken, REFRESH);
+  const kept = tokenRecord({ access_token: ACCESS, expires_in: 7200, refresh_token: ROTATED }, NOW_MS, { refreshToken: REFRESH, refreshExpiresAt: "2027-01-01T00:00:00.000Z", scope: "old" });
+  assert.equal(kept.refreshToken, ROTATED);
   assert.equal(kept.refreshExpiresAt, "2027-01-01T00:00:00.000Z");
   assert.equal(kept.scope, "old");
   assert.equal(kept.accessExpiresAt, "2026-11-18T14:00:00.000Z");
-  const bare = tokenRecord({ access_token: ACCESS, expires_in: 60 }, NOW_MS);
-  assert.deepEqual([bare.refreshToken, bare.refreshExpiresAt, bare.scope], [null, null, null]);
+  const bare = tokenRecord({ access_token: ACCESS, expires_in: 60, refresh_token: ROTATED }, NOW_MS);
+  assert.deepEqual([bare.refreshToken, bare.refreshExpiresAt, bare.scope], [ROTATED, null, null]);
   const shape = (error) => error.message === "unrecognized response shape (oauth token)";
   assert.throws(() => tokenRecord({}, NOW_MS), shape);
   assert.throws(() => tokenRecord(null, NOW_MS), shape);
   assert.throws(() => tokenRecord({ access_token: ACCESS }, NOW_MS), shape);
   assert.throws(() => tokenRecord({ access_token: ACCESS, expires_in: 60, refresh_token: "" }, NOW_MS), shape);
+  assert.throws(() => tokenRecord({ access_token: ACCESS, expires_in: 60 }, NOW_MS), shape);
 });
 
 test("user stats send the documented fields with a bearer token and null what is missing", async () => {

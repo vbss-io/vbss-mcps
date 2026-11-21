@@ -145,6 +145,9 @@ export async function runAuth({
     print(`Credentials saved for ${account.key} in the state directory.`);
     print(`Access token expires at ${record.accessExpiresAt}; refresh token expires at ${record.refreshExpiresAt ?? "an unknown time"}.`);
     print(`Granted scopes: ${granted.join(", ") || "none reported"}.`);
+    if (response.scope_unrecognized > 0) {
+      print(`${response.scope_unrecognized} unrecognized scopes were reported and not shown.`);
+    }
     if (missing.length > 0) {
       print(`Warning: missing scopes ${missing.join(", ")}; run the helper again and approve every scope.`);
     }

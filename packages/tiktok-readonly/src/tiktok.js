@@ -1,11 +1,11 @@
-import { RESOURCES, TokenResponse, UserInfoResponse, VideoPageResponse, EpochSeconds, FUTURE_SLACK_SECONDS, VideoId, countOrNull, parseBody } from "./schemas.js";
+import { RESOURCES, SCOPES, TokenResponse, unrecognizedScopeCount, UserInfoResponse, VideoPageResponse, EpochSeconds, FUTURE_SLACK_SECONDS, VideoId, countOrNull, parseBody } from "./schemas.js";
 import { SafeError } from "./util.js";
 
 export const USER_FIELDS = ["follower_count", "following_count", "likes_count", "video_count"];
 export const VIDEO_FIELDS = ["id", "create_time", "duration", "view_count", "like_count", "comment_count", "share_count"];
 export const MAX_PAGE_SIZE = 20;
 export const MAX_PAGES = 10;
-export const SCOPES = ["user.info.basic", "user.info.stats", "video.list"];
+export { SCOPES };
 
 const TOKEN_PATH = "/v2/oauth/token/";
 const COUNT_FIELDS = ["view_count", "like_count", "comment_count", "share_count"];
@@ -19,8 +19,13 @@ export function tokenRecord(response, nowMs, previous = {}) {
   return {
     accessToken: parsed.access_token,
     accessExpiresAt: isoAfter(nowMs, parsed.expires_in),
-    refreshToken: parsed.refresh_token ?? previous.refreshToken ?? null,
-    refreshExpiresAt: parsed.refresh_expires_in === undefined ? (previous.refreshExpiresAt ?? null) : isoAfter(nowMs, parsed.refresh_expires_in),
+    refreshToken: parsed.refresh_token,
+    refreshExpiresAt:
+      parsed.refresh_expires_in === undefined
+        ? (previous.refreshExpiresAt ?? null)
+        : parsed.refresh_expires_in === null
+          ? null
+          : isoAfter(nowMs, parsed.refresh_expires_in),
     scope: parsed.scope ?? previous.scope ?? null,
   };
 }
@@ -34,7 +39,10 @@ export function exchangeAuthorizationCode(client, config, { code, codeVerifier =
     redirect_uri: config.redirectUri,
   };
   if (codeVerifier !== null) form.code_verifier = codeVerifier;
-  return client.request("POST", TOKEN_PATH, { form, retry: false }).then((payload) => parseBody(TokenResponse, payload, RESOURCES.token));
+  return client.request("POST", TOKEN_PATH, { form, retry: false }).then((payload) => ({
+    ...parseBody(TokenResponse, payload, RESOURCES.token),
+    scope_unrecognized: unrecognizedScopeCount(payload.scope),
+  }));
 }
 
 export function refreshAccessToken(client, config, refreshToken) {
@@ -99,6 +107,8 @@ export function createTiktokApi({ config, tokens, client, now = () => new Date()
     let skipped = 0;
     let degraded = 0;
     let boundReached = false;
+    let ordered = true;
+    let previousOldest = Infinity;
     while (pages < pageLimit) {
       const body = { max_count: pageSize };
       if (next !== null) body.cursor = next;
@@ -119,6 +129,11 @@ export function createTiktokApi({ config, tokens, client, now = () => new Date()
       }
       degraded += page.filter((video) => COUNT_FIELDS.some((field) => video[field] === null)).length;
       videos.push(...page);
+      for (const video of page) {
+        const created = Date.parse(video.create_time);
+        if (created > previousOldest) ordered = false;
+        previousOldest = Math.min(previousOldest, created);
+      }
       hasMore = data.has_more;
       if (!hasMore) {
         nextCursor = null;
@@ -131,13 +146,13 @@ export function createTiktokApi({ config, tokens, client, now = () => new Date()
       }
       next = returned;
       nextCursor = returned;
-      const oldest = page.reduce((min, video) => Math.min(min, Date.parse(video.create_time)), Infinity);
-      if (stopBeforeMs !== null && oldest < stopBeforeMs) {
+      const newest = page.reduce((max, video) => Math.max(max, Date.parse(video.create_time)), -Infinity);
+      if (stopBeforeMs !== null && ordered && page.length > 0 && newest < stopBeforeMs) {
         boundReached = true;
         break;
       }
     }
-    return { videos, nextCursor, hasMore, pages, skipped, degraded, boundReached };
+    return { videos, nextCursor, hasMore, pages, skipped, degraded, boundReached, ordered };
   }
 
   return { fetchUserStats, fetchVideos, accountOf };

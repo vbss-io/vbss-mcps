@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { TiktokApiError } from "./client.js";
-import { MAX_YEAR, MIN_YEAR, parseInstant } from "./util.js";
+import { MAX_YEAR, MIN_YEAR, parseInstant, sha256 } from "./util.js";
 
+export const SCOPES = ["user.info.basic", "user.info.stats", "video.list"];
 export const RESOURCES = { user: "user info", videos: "video list", token: "oauth token" };
 export const MAX_LIFETIME_SECONDS = 10 * 365 * 86400;
 export const MAX_VIDEOS_PER_PAGE = 100;
@@ -27,12 +28,29 @@ export const VideoId = z.string().regex(/^\d{5,25}$/);
 export const EpochSeconds = z.number().int().min(MIN_EPOCH_SECONDS).max(MAX_EPOCH_SECONDS);
 export const Instant = z.string().refine((value) => parseInstant(value) !== null);
 
+export function knownScopesOf(value) {
+  if (typeof value !== "string") return [];
+  const entries = value.split(/[,\s]+/).filter(Boolean);
+  return SCOPES.filter((scope) => entries.includes(scope));
+}
+
+export function unrecognizedScopeCount(value) {
+  if (value === undefined || value === null) return 0;
+  if (typeof value !== "string") return 1;
+  return value.split(/[,\s]+/).filter((entry) => entry !== "" && !SCOPES.includes(entry)).length;
+}
+
+export function scopeOf(value) {
+  const known = knownScopesOf(value);
+  return known.length > 0 ? known.join(",") : null;
+}
+
 export const TokenResponse = z.object({
   access_token: TokenString,
+  refresh_token: TokenString,
   expires_in: Lifetime,
-  refresh_token: TokenString.optional(),
-  refresh_expires_in: Lifetime.optional(),
-  scope: ScopeString.optional(),
+  scope: z.unknown().transform((value) => scopeOf(value) ?? undefined),
+  refresh_expires_in: z.unknown().transform((value) => (value === undefined ? undefined : Lifetime.safeParse(value).success ? value : null)),
 });
 
 export const UserInfoResponse = z.object({
@@ -54,17 +72,21 @@ export const VideoPageResponse = z.object({
   }),
 });
 
-export const TokenRow = z.object({
-  accessToken: TokenString.nullish(),
-  accessExpiresAt: Instant.nullish(),
-  refreshToken: TokenString,
-  refreshExpiresAt: Instant.nullish(),
-  refreshHash: z.string().regex(/^[0-9a-f]{64}$/).nullish(),
-  scope: ScopeString.nullish(),
-  obtainedAt: Instant.nullish(),
-  source: z.enum(["seed", "refresh", "auth"]).nullish(),
-  fromSeq: z.number().int().nonnegative().nullish(),
-});
+export function tokenRowOf(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const refreshToken = TokenString.safeParse(value.refreshToken);
+  if (!refreshToken.success) return null;
+  const accessToken = TokenString.safeParse(value.accessToken);
+  const hash = typeof value.refreshHash === "string" && /^[0-9a-f]{64}$/.test(value.refreshHash);
+  return {
+    accessToken: accessToken.success ? accessToken.data : null,
+    accessExpiresAt: parseInstant(value.accessExpiresAt),
+    refreshToken: refreshToken.data,
+    refreshExpiresAt: parseInstant(value.refreshExpiresAt),
+    refreshHash: hash ? value.refreshHash : sha256(refreshToken.data),
+    scope: scopeOf(value.scope),
+  };
+}
 
 export function countOrNull(value) {
   const result = Count.safeParse(value);

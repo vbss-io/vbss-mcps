@@ -41,10 +41,8 @@ export function parseAccounts(value, env = {}) {
     seenKeys.add(key);
     seenEnvNames.add(envName);
     const seed = (env[envName] ?? "").trim();
-    if (seed !== "" && !TokenString.safeParse(seed).success) {
-      throw new SafeError(`${envName} does not look like a TikTok refresh token`);
-    }
-    accounts.push({ key, project, seedRefreshToken: seed === "" ? null : seed });
+    const usable = seed !== "" && TokenString.safeParse(seed).success;
+    accounts.push({ key, project, seedRefreshToken: usable ? seed : null, ...(seed !== "" && !usable ? { seedInvalid: true } : {}) });
   }
   return accounts;
 }
@@ -84,7 +82,8 @@ export function loadConfig(env = process.env) {
     throw new SafeError("TIKTOK_STATE_DIR must be an absolute path");
   }
   const timezone = validateTimeZone((env.TIKTOK_TIMEZONE ?? "").trim() || "UTC");
-  const secrets = [clientSecret, ...accounts.map((account) => account.seedRefreshToken).filter(Boolean)];
+  const seeds = accounts.map((account) => (env[seedEnvName(account.key)] ?? "").trim()).filter(Boolean);
+  const secrets = [clientSecret, ...seeds];
   return {
     clientKey,
     clientSecret,

@@ -179,7 +179,12 @@ test("token chain: sequential files created only once, highest first, partial fi
   assert.equal((await store.readToken("acc", 2)).refreshToken, "rft.two-two-two-two");
   fs.files.set(at("tokens", "acc", "000003.json"), '{"refreshToken":');
   assert.equal(await store.readToken("acc", 3), null);
-  assert.deepEqual(sleeps, [10, 20, 40, 80]);
+  assert.deepEqual(sleeps, [10, 20, 40, 80, 100, 100, 100, 100, 100]);
+  sleeps.length = 0;
+  fs.mtimes.set(at("tokens", "acc", "000003.json"), make().clock.ms - 60000);
+  assert.equal(await store.readToken("acc", 3), null);
+  assert.deepEqual(sleeps, [10, 20, 40]);
+  sleeps.length = 0;
   assert.equal(await store.readToken("acc", 9), null);
   fs.files.set(at("tokens", "acc", "notatoken.json"), "{}");
   assert.deepEqual(await store.listSeqs("acc"), [3, 2, 1]);
@@ -207,7 +212,7 @@ test("createTokenAt refuses a taken seq, replaces an old unreadable file, and ke
   assert.equal(await store.createTokenAt("acc", 5, row()), false);
   clock.ms += ORPHAN_MS + 1;
   assert.equal(await store.createTokenAt("acc", 5, row()), true);
-  assert.equal((await store.readToken("acc", 5)).source, "auth");
-  assert.equal(await store.createTokenAt("acc", 5, row({ source: "refresh" })), false);
-  assert.equal((await store.readToken("acc", 5)).source, "auth");
+  assert.equal((await store.readToken("acc", 5)).refreshToken, row().refreshToken);
+  assert.equal(await store.createTokenAt("acc", 5, row({ refreshToken: "rft.other-other-other" })), false);
+  assert.equal((await store.readToken("acc", 5)).refreshToken, row().refreshToken);
 });

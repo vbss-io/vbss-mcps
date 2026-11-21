@@ -1,6 +1,7 @@
 import { test } from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { parseAccounts } from "../src/config.js";
+import { loadConfig, parseAccounts } from "../src/config.js";
 import { collectSourceHealth, collectSourceSnapshot, finalizeSeries } from "../src/source.js";
 import { registerTools } from "../src/tools.js";
 import { dayEndMs, dayStartMs, errorClassOf, isValidDay, parseInstant } from "../src/util.js";
@@ -234,10 +235,7 @@ const HOSTILE_TOKEN_BODIES = [
   ["fractional expires_in", { access_token: ACCESS, expires_in: 3600.5, refresh_token: ROTATED }],
   ["null expires_in", { access_token: ACCESS, expires_in: null, refresh_token: ROTATED }],
   ["missing expires_in", { access_token: ACCESS, refresh_token: ROTATED }],
-  ["huge refresh_expires_in", { access_token: ACCESS, expires_in: 3600, refresh_token: ROTATED, refresh_expires_in: 1e308 }],
-  ["negative refresh_expires_in", { access_token: ACCESS, expires_in: 3600, refresh_token: ROTATED, refresh_expires_in: -5 }],
-  ["scope with free text", { access_token: ACCESS, expires_in: 3600, refresh_token: ROTATED, scope: EVIL }],
-  ["scope as number", { access_token: ACCESS, expires_in: 3600, refresh_token: ROTATED, scope: 5 }],
+  ["missing refresh_token", { access_token: ACCESS, expires_in: 3600 }],
   ["array body", [EVIL]],
 ];
 
@@ -287,14 +285,21 @@ test("token endpoint errors with free text or odd codes are reported as classes 
   assertNothingEchoed(health);
 });
 
-const HOSTILE_TOKEN_ROWS = [
+const OLDER = "rft.older-older-older-1";
+
+const CRITICAL_TOKEN_ROWS = [
   ["refresh token with spaces", { refreshToken: EVIL }],
   ["refresh token with a newline", { refreshToken: "rft.EVIL-LINE\nabcdefgh" }],
   ["refresh token as number", { refreshToken: 12345678 }],
   ["refresh token missing", { refreshToken: undefined }],
+];
+
+const TOLERANT_TOKEN_ROWS = [
   ["access token with spaces", { accessToken: EVIL }],
   ["access token as object", { accessToken: { a: EVIL } }],
   ["access expiry as text", { accessExpiresAt: EVIL }],
+  ["access expiry not ISO", { accessExpiresAt: "yesterday" }],
+  ["access expiry missing", { accessExpiresAt: undefined }],
   ["access expiry in year 9999", { accessExpiresAt: "9999-12-31T23:59:59.000Z" }],
   ["refresh expiry as text", { refreshExpiresAt: EVIL }],
   ["refresh expiry in year 9999 with offset", { refreshExpiresAt: "9999-12-31T23:59:59+14:00" }],
@@ -302,34 +307,94 @@ const HOSTILE_TOKEN_ROWS = [
   ["refresh expiry as number", { refreshExpiresAt: 1e308 }],
   ["hash as text", { refreshHash: EVIL }],
   ["scope with free text", { scope: EVIL }],
+  ["scope with a space after the comma", { scope: "a, b" }],
+  ["scope empty", { scope: "" }],
+  ["scope as number", { scope: 5 }],
   ["source with free text", { source: EVIL }],
   ["fromSeq negative", { fromSeq: -1 }],
   ["obtainedAt as text", { obtainedAt: EVIL }],
 ];
 
-for (const [name, patch] of HOSTILE_TOKEN_ROWS) {
-  test(`a hostile token file (${name}) never becomes current: the previous valid token stays`, async () => {
-    const files = defaultFiles(chain("retro", row({ refreshToken: REFRESH }), row({ ...patch })));
-    const ctx = makeContext(healthyRoute, { accounts: ONE, files });
+function sha256Of(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function twoSeqs(patch) {
+  return defaultFiles(chain("retro", row({ refreshToken: OLDER, refreshHash: sha256Of(OLDER) }), row({ ...patch })));
+}
+
+function tokenSends(ctx) {
+  return ctx.calls.filter((call) => call.path === "/v2/oauth/token/").map((call) => call.form.refresh_token);
+}
+
+for (const [name, patch] of CRITICAL_TOKEN_ROWS) {
+  test(`a top token file with a critical defect (${name}) makes the chain damaged: the older seq never becomes current and is never sent`, async () => {
+    const ctx = makeContext(routeWith({}), { accounts: ONE, files: twoSeqs(patch) });
     const current = await ctx.tokens.readCurrent("retro");
-    assert.equal(current.seq, 1);
-    assert.equal(current.refreshToken, REFRESH);
+    assert.equal(current.damaged, true);
+    assert.equal(current.seq, 2);
     const health = await collectSourceHealth(ctx, NOW);
     assertHealthRules(health);
     assertNothingEchoed(health);
-    assert.equal(health.details["account.retro.refreshExpiresAt"], parseInstant(row().refreshExpiresAt));
+    assert.equal(health.credential.state, "expired");
+    assert.equal(health.ok, false);
+    assert.ok(health.problems.some((problem) => problem.includes("token chain damaged at seq 2: run the auth helper")));
+    assert.equal(ctx.calls.length, 0);
+    assert.deepEqual(viewOf(ctx).refresh, []);
+    const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
+    assertSnapshotRules(snapshot);
+    assert.equal(ctx.calls.length, 0);
+    assert.ok(snapshot.notes.some((note) => note.includes("token chain damaged at seq 2")));
+    const server = makeFakeServer();
+    registerTools(server, { api: ctx.api, store: ctx.store, tokens: ctx.tokens, config: ctx.config, now: () => NOW });
+    assert.match(parseText(await server.call("list_accounts")).accounts[0].error, /token chain damaged at seq 2: run the auth helper/);
+    assert.equal(ctx.calls.length, 0);
   });
 }
 
-test("token files that are not objects or not JSON are ignored and a chain with only such files is missing", async () => {
-  for (const content of ["not json", "[]", '"text"', "123", "null", JSON.stringify({ refreshToken: [EVIL] })]) {
-    const files = defaultFiles({ [at("tokens", "retro", "000001.json")]: content });
-    const ctx = makeContext(healthyRoute, { accounts: ONE, files });
+for (const [name, patch] of TOLERANT_TOKEN_ROWS) {
+  test(`a top token file with a non-critical defect (${name}) stays current and the older refresh token is never sent`, async () => {
+    const ctx = makeContext(routeWith({}), { accounts: ONE, files: twoSeqs(patch) });
+    const current = await ctx.tokens.readCurrent("retro");
+    assert.equal(current.seq, 2);
+    assert.equal(current.damaged, undefined);
+    assert.equal(current.refreshToken, REFRESH);
+    assert.ok(current.scope === null || /^(user\.info\.basic|user\.info\.stats|video\.list)(,|$)/.test(current.scope));
     const health = await collectSourceHealth(ctx, NOW);
     assertHealthRules(health);
-    assert.equal(health.credential.state, "unknown");
-    assert.equal(ctx.calls.length, 0);
+    assertNothingEchoed(health);
+    assert.ok(!tokenSends(ctx).includes(OLDER));
+    assert.ok((await ctx.tokens.readCurrent("retro")).seq >= 2);
+    assert.equal(health.details["account.retro.reachable"], true);
+  });
+}
+
+test("token files that are not objects or not JSON on top of the chain make it damaged, with or without an older valid seq", async () => {
+  for (const content of ["not json", "[]", '"text"', "123", "null", "", JSON.stringify({ refreshToken: [EVIL] })]) {
+    for (const withOlder of [false, true]) {
+      const files = withOlder ? twoSeqs({}) : defaultFiles({});
+      const top = withOlder ? 2 : 1;
+      files[at("tokens", "retro", `00000${top}.json`)] = content;
+      if (!withOlder) delete files[at("tokens", "retro", "000002.json")];
+      const ctx = makeContext(routeWith({}), { accounts: ONE, files });
+      const health = await collectSourceHealth(ctx, NOW);
+      assertHealthRules(health);
+      assertNothingEchoed(health);
+      assert.equal(health.credential.state, "expired");
+      assert.ok(health.problems.some((problem) => problem.includes(`token chain damaged at seq ${top}`)));
+      assert.equal(ctx.calls.length, 0);
+    }
   }
+});
+
+test("a newer seq written by the auth helper ends the damaged state", async () => {
+  const ctx = makeContext(routeWith({}), { accounts: ONE, files: twoSeqs({ refreshToken: EVIL }) });
+  assert.equal((await collectSourceHealth(ctx, NOW)).credential.state, "expired");
+  const seq = await ctx.tokens.saveAuthorization(ctx.config.accounts[0], { access_token: ACCESS, expires_in: 3600, refresh_token: ROTATED, refresh_expires_in: 31536000, scope: "video.list" });
+  assert.equal(seq, 3);
+  const health = await collectSourceHealth(ctx, NOW);
+  assert.equal(health.credential.state, "valid");
+  assert.equal(health.ok, true);
 });
 
 test("hostile history files give unknown points, never zero, and their names cannot corrupt the coverage", async () => {
@@ -348,13 +413,16 @@ test("hostile history files give unknown points, never zero, and their names can
     [at("history", "retro", "9999-12-31.json")]: JSON.stringify({ followers: 1, likes: 1, videos: 1 }),
     [at("history", "retro", "1999-12-31.json")]: JSON.stringify({ followers: 1, likes: 1, videos: 1 }),
     [at("history", "retro", "2026-02-30.json")]: JSON.stringify({ followers: 1, likes: 1, videos: 1 }),
+    [at("history", "retro", "2026-11-30.json")]: JSON.stringify({ followers: 1, likes: 1, videos: 1 }),
+    [at("history", "retro", "2100-01-01.json")]: JSON.stringify({ followers: 1, likes: 1, videos: 1 }),
   });
   const ctx = makeContext(() => apiFail(500, "x", EVIL), { accounts: ONE, files });
   const health = await collectSourceHealth(ctx, NOW);
   assertHealthRules(health);
   assertNothingEchoed(health);
-  assert.equal(health.coverage.from, "2026-11-10T00:00:00.000Z");
-  assert.equal(health.coverage.to, "2026-11-16T00:00:00.000Z");
+  assert.equal(health.coverage.from, "2026-11-15T00:00:00.000Z");
+  assert.equal(health.coverage.to, "2026-11-15T00:00:00.000Z");
+  assert.equal(health.latestDataAt, "2026-11-15T00:00:00.000Z");
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-09", to: "2026-11-17" }, NOW);
   assertSnapshotRules(snapshot);
   const followers = findSeries(snapshot, "retro", "followers").points.map((point) => point.value);
@@ -443,14 +511,32 @@ test("every tool answers the hostile payloads with contract-valid, echo-free out
   assert.match((await second.call("list_videos", { account: ACCOUNTS[0].project, limit: 20, max_pages: 1 })).content[0].text, /matches several accounts/);
 });
 
-test("a seed refresh token with an unexpected shape is refused without echoing it", () => {
+test("a seed refresh token with an unexpected shape is ignored, flagged and never echoed", async () => {
   for (const seed of [EVIL, "rft.\nnewline-aaaa", "short", "a".repeat(3000)]) {
-    assert.throws(
-      () => parseAccounts("retro:proj", { TIKTOK_RETRO_REFRESH_TOKEN: seed }),
-      (error) => error.safe === true && /TIKTOK_RETRO_REFRESH_TOKEN does not look like/.test(error.message) && !error.message.includes(seed)
-    );
+    const accounts = parseAccounts("retro:proj", { TIKTOK_RETRO_REFRESH_TOKEN: seed });
+    assert.deepEqual(accounts, [{ key: "retro", project: "proj", seedRefreshToken: null, seedInvalid: true }]);
+    const config = loadConfig({
+      TIKTOK_CLIENT_KEY: "k",
+      TIKTOK_CLIENT_SECRET: "client-secret-value",
+      TIKTOK_REDIRECT_URI: "https://example.test/",
+      TIKTOK_ACCOUNTS: "retro:proj",
+      TIKTOK_STATE_DIR: process.cwd(),
+      TIKTOK_RETRO_REFRESH_TOKEN: seed,
+    });
+    assert.ok(config.secrets.includes(seed));
+    const ctx = makeContext(routeWith({}), { accounts, files: {} });
+    const health = await collectSourceHealth(ctx, NOW);
+    assertHealthRules(health);
+    assertNothingEchoed(health);
+    assert.ok(!JSON.stringify(health).includes(seed));
+    assert.ok(health.problems.includes("seed for retro has an invalid shape"));
+    assert.equal(ctx.calls.length, 0);
   }
-  assert.equal(parseAccounts("retro:proj", { TIKTOK_RETRO_REFRESH_TOKEN: "rft.seedseedseed" })[0].seedRefreshToken, "rft.seedseedseed");
+  assert.deepEqual(parseAccounts("retro:proj", { TIKTOK_RETRO_REFRESH_TOKEN: "rft.seedseedseed" }), [{ key: "retro", project: "proj", seedRefreshToken: "rft.seedseedseed" }]);
+  const withChain = makeContext(routeWith({}), { accounts: parseAccounts("retro:proj", { TIKTOK_RETRO_REFRESH_TOKEN: EVIL }) });
+  const fine = await collectSourceHealth(withChain, NOW);
+  assert.ok(fine.problems.includes("seed for retro has an invalid shape"));
+  assert.equal(fine.details["account.retro.reachable"], true);
 });
 
 test("finalizeSeries forces every null point to unknown and every unknown point to null", () => {

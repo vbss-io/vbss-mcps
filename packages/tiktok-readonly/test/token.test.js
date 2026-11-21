@@ -514,7 +514,7 @@ test("saveAuthorization creates the next free seq and beats an in-flight refresh
   assert.equal(view.current.source, "auth");
   assert.equal(view.current.refreshHash, sha("rft.helper-refresh-aaaa"));
   assert.equal(await ctx.tokens.saveAuthorization(account, helperResponse), 3);
-  await assert.rejects(ctx.tokens.saveAuthorization(account, { access_token: "act.no-refresh-aaaa", expires_in: 3600 }), /did not return a refresh token/);
+  await assert.rejects(ctx.tokens.saveAuthorization(account, { access_token: "act.no-refresh-aaaa", expires_in: 3600 }), (error) => error.message === "unrecognized response shape (oauth token)");
 });
 
 test("a dead claim is rescued through a numbered retry; if the winner had consumed the token the retry gets invalid_grant and marks the seq", async () => {
@@ -595,10 +595,14 @@ test("the CredentialError and RefreshPendingError messages never expose tokens",
   void ROTATED;
 });
 
-test("a chain whose every file is unreadable counts as missing", async () => {
+test("a chain whose top file is unreadable is damaged and terminal, never missing", async () => {
   const ctx = makeContext(() => tokenOk(), { files: { [at("tokens", "retro", "000001.json")]: '{"refreshToken":' } });
-  assert.equal(await ctx.tokens.readCurrent("retro"), null);
-  assert.deepEqual(await ctx.tokens.inspect(account), { state: "unknown", expiresAt: null });
+  const current = await ctx.tokens.readCurrent("retro");
+  assert.equal(current.damaged, true);
+  assert.equal(current.seq, 1);
+  assert.deepEqual(await ctx.tokens.inspect(account), { state: "expired", expiresAt: NOW.toISOString(), damagedSeq: 1 });
+  await assert.rejects(ctx.tokens.withToken(account, async () => "never"), (error) => error instanceof CredentialError && /token chain damaged at seq 1: run the auth helper/.test(error.message));
+  assert.equal(ctx.calls.length, 0);
 });
 
 test("seed adoption creates exactly the observed highest seq plus one with wx: on EEXIST it abandons, frees its marker and re-evaluates on the next call", async () => {

@@ -1,13 +1,16 @@
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import fsPromises from "node:fs/promises";
-import { TokenRow, countOrNull } from "./schemas.js";
+import { countOrNull, tokenRowOf } from "./schemas.js";
 import { SafeError, defaultSleep, isValidDay } from "./util.js";
 
 export const HISTORY_CAP_DAYS = 1000;
 export const WAIT_MS = 10000;
 export const ORPHAN_MS = 2 * 60000;
 export const TRANSIENT_ATTEMPTS = 6;
+export const YOUNG_FILE_MS = 2000;
+const READ_ATTEMPTS = 4;
+const YOUNG_EXTRA_ATTEMPTS = 6;
 
 const TRANSIENT_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const DAY_FILE = /^(\d{4}-\d{2}-\d{2})\.json$/;
@@ -224,13 +227,16 @@ export function createStore({
   });
 
   const readToken = guarded(async (key, seq) => {
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const row = await readJsonRaw(`tokens/${key}/${seqName(seq)}.json`);
-      const parsed = TokenRow.safeParse(row);
-      if (parsed.success) return parsed.data;
-      await sleep(10 * 2 ** attempt);
+    const rel = `tokens/${key}/${seqName(seq)}.json`;
+    for (let attempt = 0; ; attempt++) {
+      const row = tokenRowOf(await readJsonRaw(rel));
+      if (row !== null) return row;
+      if (attempt + 1 >= READ_ATTEMPTS) {
+        const age = await ageRaw(rel);
+        if (age === null || age >= YOUNG_FILE_MS || attempt + 1 >= READ_ATTEMPTS + YOUNG_EXTRA_ATTEMPTS) return null;
+      }
+      await sleep(Math.min(10 * 2 ** attempt, 100));
     }
-    return null;
   });
 
   return {

@@ -56,6 +56,30 @@ function authHint(account) {
   return `run the auth helper (node src/auth.js ${account.key})`;
 }
 
+function hasTotals(row) {
+  return row !== undefined && isCount(row.followers) && isCount(row.likes) && isCount(row.videos);
+}
+
+async function historyEdges(store, key, today) {
+  const days = (await store.historyDays(key)).filter((day) => day <= today);
+  const valid = async (day) => hasTotals((await store.readHistory(key, [day]))[day]);
+  let first = null;
+  for (const day of days) {
+    if (await valid(day)) {
+      first = day;
+      break;
+    }
+  }
+  let last = null;
+  for (const day of [...days].reverse()) {
+    if (await valid(day)) {
+      last = day;
+      break;
+    }
+  }
+  return { first, last };
+}
+
 async function checkAccount(ctx, account, now, today) {
   const secrets = ctx.config.secrets;
   const prefix = `account.${account.key}`;
@@ -75,6 +99,12 @@ async function checkAccount(ctx, account, now, today) {
     return { facts, problems, assessment: { state: "unknown", expiresAt: null }, reachable: false };
   }
   facts[`${prefix}.credential`] = assessment.state;
+  if (assessment.damagedSeq !== undefined) {
+    facts[`${prefix}.reachable`] = false;
+    facts[`${prefix}.error`] = `skipped: token chain damaged at seq ${assessment.damagedSeq}`;
+    problems.push(`${label}: token chain damaged at seq ${assessment.damagedSeq}: ${authHint(account)}`);
+    return { facts, problems, assessment, reachable: false };
+  }
   if (assessment.state === "unknown" || assessment.state === "expired") {
     const wording = assessment.state === "unknown" ? "missing" : "expired";
     facts[`${prefix}.reachable`] = false;
@@ -136,28 +166,32 @@ export async function collectSourceHealth(ctx, now = new Date()) {
     const result = await checkAccount(ctx, account, now, today);
     Object.assign(details, result.facts);
     problems.push(...result.problems);
+    if (account.seedInvalid === true) problems.push(`seed for ${account.key} has an invalid shape`);
     assessments.push(result.assessment);
     anyReachable = anyReachable || result.reachable;
     if (!result.reachable || !["valid", "expiring"].includes(result.assessment.state)) allOk = false;
   }
-  const days = [];
+  const edges = [];
   for (const account of ctx.config.accounts) {
     try {
-      days.push(...(await ctx.store.historyDays(account.key)));
+      edges.push(await historyEdges(ctx.store, account.key, today));
     } catch {
       allOk = false;
     }
   }
-  days.sort();
+  const firsts = edges.map((edge) => edge.first).filter(Boolean).sort();
+  const lasts = edges.map((edge) => edge.last).filter(Boolean).sort();
   const asIso = (day) => (day === undefined ? null : `${day}T00:00:00.000Z`);
-  let latestDataAt = asIso(days[days.length - 1]);
+  const firstDay = firsts[0];
+  const lastDay = lasts[lasts.length - 1];
+  let latestDataAt = asIso(lastDay);
   if (anyReachable) latestDataAt = now.toISOString();
   return {
     contractVersion: CONTRACT_VERSION,
     ok: allOk,
     checkedAt: now.toISOString(),
     credential: worstCredential(assessments),
-    coverage: { from: asIso(days[0]), to: asIso(days[days.length - 1]) },
+    coverage: { from: asIso(firstDay), to: asIso(lastDay) },
     latestDataAt,
     details,
     problems,
@@ -266,6 +300,10 @@ async function accountSeries(ctx, account, range, windows, days, now, today, not
       return [...series, ...unknownContentSeries(account, windows)];
     }
     const truncated = result.hasMore && !result.boundReached;
+    if (truncated && !result.ordered) {
+      notes.push(`${label}: video list truncated after ${result.pages} pages and not in newest-first order, the content series are unknown`);
+      return [...series, ...unknownContentSeries(account, windows)];
+    }
     const oldest = result.videos.reduce((min, video) => Math.min(min, Date.parse(video.create_time)), Infinity);
     const oldestDay = result.videos.length > 0 ? localDay(new Date(oldest), timeZone) : null;
     if (truncated) {

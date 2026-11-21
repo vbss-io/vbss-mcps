@@ -1,5 +1,5 @@
 import { TiktokApiError, isExpiredCredential } from "./client.js";
-import { ORPHAN_MS } from "./store.js";
+import { ORPHAN_MS, seqName } from "./store.js";
 import { refreshAccessToken, tokenRecord } from "./tiktok.js";
 import { INVALID_MARKER, SafeError, errorClassOf, messageOf, parseInstant, sha256 } from "./util.js";
 
@@ -19,11 +19,13 @@ export function backoffFor(attempt) {
 }
 
 export class CredentialError extends TiktokApiError {
-  constructor(account, state) {
-    const wording = state === "unknown" ? "missing" : "expired or invalid";
-    super(`TikTok credential of account "${account.key}" is ${wording}: run the auth helper (node src/auth.js ${account.key})`, {
-      code: state === "unknown" ? "credential_missing" : "credential_expired",
-    });
+  constructor(account, state, damagedSeq = null) {
+    const hint = `run the auth helper (node src/auth.js ${account.key})`;
+    const message =
+      damagedSeq !== null
+        ? `TikTok credential of account "${account.key}": token chain damaged at seq ${damagedSeq}: ${hint}`
+        : `TikTok credential of account "${account.key}" is ${state === "unknown" ? "missing" : "expired or invalid"}: ${hint}`;
+    super(message, { code: state === "unknown" ? "credential_missing" : "credential_expired" });
     this.name = "CredentialError";
   }
 }
@@ -40,6 +42,7 @@ export class RefreshPendingError extends TiktokApiError {
 
 export function credentialOf(row, nowMs) {
   if (row === null) return { state: "unknown", expiresAt: null };
+  if (row.damaged === true) return { state: "expired", expiresAt: new Date(nowMs).toISOString(), damagedSeq: row.seq };
   const expiresAt = parseInstant(row.refreshExpiresAt);
   const parsed = expiresAt === null ? Number.NaN : Date.parse(expiresAt);
   if (row.invalid === true) return { state: "expired", expiresAt: expiresAt ?? new Date(nowMs).toISOString() };
@@ -138,13 +141,18 @@ export function createTokenManager({ store, client, config, now = () => new Date
   }
 
   async function readCurrent(key, observed = null) {
-    const seqs = observed ?? (await store.listSeqs(key));
-    if (seqs.length === 0) return null;
-    const invalid = await markers(`invalid/${key}`);
-    const rejected = await markers(`rejected/${key}`);
-    for (const seq of seqs) {
+    let seqs = observed ?? (await store.listSeqs(key));
+    for (let round = 0; seqs.length > 0; round++) {
+      const seq = seqs[0];
       const row = await store.readToken(key, seq);
-      if (row) return { ...row, seq, invalid: invalid.has(seq), rejected: rejected.has(seq) };
+      if (row) {
+        const invalid = await markers(`invalid/${key}`);
+        const rejected = await markers(`rejected/${key}`);
+        return { ...row, seq, invalid: invalid.has(seq), rejected: rejected.has(seq) };
+      }
+      const present = (await store.ageMs(`tokens/${key}/${seqName(seq)}.json`)) !== null;
+      if (present || round >= 3) return { damaged: true, seq, refreshToken: null, accessToken: null, invalid: true, rejected: false };
+      seqs = await store.listSeqs(key);
     }
     return null;
   }
@@ -307,7 +315,7 @@ export function createTokenManager({ store, client, config, now = () => new Date
     for (let attempt = 0; ; attempt++) {
       if (session.pending !== null) throw new RefreshPendingError(account, session.pending.detail, { called: session.pending.called });
       if (session.credential.state === "unknown" || session.credential.state === "expired") {
-        throw new CredentialError(account, session.credential.state);
+        throw new CredentialError(account, session.credential.state, session.credential.damagedSeq ?? null);
       }
       try {
         return await call(session.accessToken, session);
