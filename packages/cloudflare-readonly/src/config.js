@@ -28,7 +28,9 @@ export function parseZones(value) {
 }
 
 const HOST_PATTERN = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
-const BUCKET_PATTERN = /^[a-z0-9][a-z0-9._-]{1,62}$/;
+const BUCKET_PATTERN = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
+const OPT_IN_FEATURES = ["security", "certificates", "subscriptions"];
+const FEATURE_NAMES = ["hosts", "r2", ...OPT_IN_FEATURES];
 
 function splitPairs(value) {
   return String(value ?? "")
@@ -78,6 +80,29 @@ export function parseR2Buckets(value) {
   return buckets;
 }
 
+export function parseFeatures(value, { hosts, accountId }) {
+  const listed = new Set(
+    String(value ?? "")
+      .split(",")
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  for (const name of listed) {
+    if (!FEATURE_NAMES.includes(name)) {
+      throw new Error(`Invalid CLOUDFLARE_FEATURES entry "${name}", expected one of ${FEATURE_NAMES.join(", ")}`);
+    }
+  }
+  if (listed.has("hosts") && hosts.length === 0) throw new Error("CLOUDFLARE_FEATURES lists hosts but CLOUDFLARE_HOSTS is not set");
+  if (listed.has("r2") && accountId === null) throw new Error("CLOUDFLARE_FEATURES lists r2 but CLOUDFLARE_ACCOUNT_ID is not set");
+  return {
+    hosts: hosts.length > 0,
+    r2: accountId !== null,
+    security: listed.has("security"),
+    certificates: listed.has("certificates"),
+    subscriptions: listed.has("subscriptions"),
+  };
+}
+
 export function projectForHost(hosts, host) {
   const name = String(host ?? "").toLowerCase();
   const exact = hosts.find((item) => !item.wildcard && item.host === name);
@@ -109,12 +134,14 @@ export function loadConfig(env = process.env) {
     throw new Error("CLOUDFLARE_ACCOUNT_ID contains invalid characters");
   }
   const restToken = (env.CLOUDFLARE_REST_API_TOKEN ?? "").trim() || token;
+  const hosts = parseHosts(env.CLOUDFLARE_HOSTS);
   return {
     token,
     restToken,
     accountId,
     zones: parseZones(env.CLOUDFLARE_ZONES),
-    hosts: parseHosts(env.CLOUDFLARE_HOSTS),
+    hosts,
     r2Buckets: parseR2Buckets(env.CLOUDFLARE_R2_BUCKETS),
+    features: parseFeatures(env.CLOUDFLARE_FEATURES, { hosts, accountId }),
   };
 }

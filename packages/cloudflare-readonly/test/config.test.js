@@ -33,6 +33,7 @@ test("loadConfig requires the token and zones and reads the optional account id"
     zones: [{ zoneTag: "aaa", project: "alpha" }],
     hosts: [],
     r2Buckets: [],
+    features: { hosts: false, r2: false, security: false, certificates: false, subscriptions: false },
   });
   assert.equal(
     loadConfig({ CLOUDFLARE_API_TOKEN: "tok", CLOUDFLARE_ZONES: "aaa:alpha", CLOUDFLARE_ACCOUNT_ID: "acc1" }).accountId,

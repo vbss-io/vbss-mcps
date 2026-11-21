@@ -11,7 +11,8 @@ import {
   featureRoute,
   hostRow,
   json,
-  makeContext,
+  makeContext as baseMakeContext,
+  ALL_FEATURES,
   NOW,
   opsRow,
   restFail,
@@ -21,6 +22,10 @@ import {
   TOKEN,
   ZONE_A,
 } from "./helpers.js";
+
+function makeContext(route, options = {}) {
+  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, ...options.features } });
+}
 
 const ONE_ZONE = [{ zoneTag: ZONE_A, project: "alpha" }];
 
@@ -39,7 +44,7 @@ const HOST_ROWS = [
   hostRow("2026-11-16", "app.example.net", 404, 5),
   hostRow("2026-11-16", "app.example.net", 502, 3),
   hostRow("2026-11-16", "app.example.net", 521, 2),
-  hostRow("2026-11-16", "other.example.com", 200, 10),
+  hostRow("2026-11-16", "other.example.net", 200, 10),
   hostRow("2026-11-17", "app.example.net", 200, 100),
 ];
 
@@ -83,7 +88,7 @@ test("host traffic series carry requests, bytes, visits, status classes and rati
 
 test("hosts without a mapping stay in the snapshot under the unmapped project with a note", async () => {
   const snapshot = await collectSourceSnapshot(hostContext(), { from: "2026-11-16", to: "2026-11-17" }, NOW);
-  const other = find(snapshot, "host_requests", { host: "other.example.com" });
+  const other = find(snapshot, "host_requests", { host: "other.example.net" });
   assert.equal(other.dimensions.project, "unmapped");
   assert.equal(pointsByFrom(other).get("2026-11-16").value, 10);
   assert.equal(pointsByFrom(other).get("2026-11-17").value, 0);
@@ -150,7 +155,7 @@ test("host rows with missing fields give unknown values and rows at the limit ma
   const sparse = [
     { count: 10, dimensions: { date: "2026-11-16", clientRequestHTTPHost: "app.example.net" }, sum: {} },
     { count: 5, dimensions: { date: "2026-11-16", clientRequestHTTPHost: "app.example.net", edgeResponseStatus: 200 } },
-    { dimensions: { date: "2026-11-16", clientRequestHTTPHost: "other.example.com", edgeResponseStatus: 200 } },
+    { dimensions: { date: "2026-11-16", clientRequestHTTPHost: "other.example.net", edgeResponseStatus: 200 } },
     { count: 3, dimensions: { clientRequestHTTPHost: "app.example.net", edgeResponseStatus: 200 } },
     { count: 1, dimensions: { date: "2026-11-16", edgeResponseStatus: 200 } },
   ];
@@ -161,8 +166,10 @@ test("host rows with missing fields give unknown values and rows at the limit ma
   assert.equal(day("app.example.net", "host_bytes").value, null);
   assert.equal(day("app.example.net", "host_requests_4xx").value, null);
   assert.equal(day("app.example.net", "host_ratio_5xx").value, null);
-  assert.equal(day("other.example.com", "host_requests").value, null);
-  assert.equal(day("unknown", "host_requests").value, 1);
+  assert.equal(day("other.example.net", "host_requests").value, null);
+  assert.equal(day("(invalid host)", "host_requests").value, 1);
+  assert.ok(snapshot.notes.some((note) => /1 host names failed validation and are grouped under \(invalid host\)/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /1 host rows with an invalid date were dropped/.test(note)));
   const many = Array.from({ length: 10000 }, () => hostRow("2026-11-16", "app.example.net", 200, 1));
   const full = await collectSourceSnapshot(hostContext({ hostRows: many }), { from: "2026-11-16", to: "2026-11-16" }, NOW);
   assert.equal(find(full, "host_requests", { host: "app.example.net" }).points[0].completeness, "partial");
@@ -209,7 +216,7 @@ test("security events are aggregated by action and source only", async () => {
   ]);
   const challenge = find(snapshot, "security_events", { action: "challenge" });
   assert.equal(pointsByFrom(challenge).get("2026-11-17").value, 0);
-  assert.ok(find(snapshot, "security_events", { action: "bl_ock_x_1", source: "1.2.3.4_32" }));
+  assert.ok(find(snapshot, "security_events", { action: "other", source: "other" }));
   const query = ctx.calls.find((call) => call.body?.query?.includes("firewallEventsAdaptiveGroups"));
   assert.ok(!/clientIP|userAgent|clientRequestQuery|firewallEventsAdaptive\s*\(/.test(query.body.query));
   const serialized = JSON.stringify(snapshot);
@@ -260,7 +267,7 @@ test("edge certificate expiry yields one point-in-time series per certificate ty
   assert.deepEqual(universal.points, [{ from: "2026-11-18", to: "2026-11-18", value: 47, completeness: "complete" }]);
   assert.equal(find(snapshot, "ssl_cert_days_to_expiry", { cert_type: "custom" }).points[0].value, 102);
   assert.equal(find(snapshot, "ssl_cert_days_to_expiry", { cert_type: "advanced" }), undefined);
-  assert.ok(snapshot.notes.some((note) => /universal edge certificate expires 2027-01-05T00:00:00.000Z \(hosts: example.test, \*.example.test\)/.test(note)));
+assert.ok(!JSON.stringify(snapshot.notes).includes("example.test"));
 });
 
 test("point in time series are skipped when the range does not include today", async () => {
@@ -298,7 +305,8 @@ test("zone subscriptions yield the monthly USD price and days to renewal", async
   assert.equal(price.unit, "usd");
   assert.equal(price.points[0].value, 20);
   assert.equal(find(snapshot, "cf_subscription_days_to_renewal", { zone: ZONE_A }).points[0].value, 30);
-  assert.ok(snapshot.notes.some((note) => /plan Pro Website/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /: plan Pro$/.test(note)));
+  assert.ok(!snapshot.notes.some((note) => /Pro Website/.test(note)));
 });
 
 test("free, foreign currency and unrecognized frequency subscriptions are handled without inventing prices", async () => {
@@ -460,7 +468,7 @@ test("today without a storage row is left out of the accrued month storage", asy
 test("R2 operations outside Class A, Class B and the free list make the estimate partial with a note", async () => {
   const data = { r2Operations: [opsRow("2026-11-10T03:00:00Z", "media", "WeirdOp", 5), opsRow("2026-11-10T03:00:00Z", "media", "DeleteObject", 9), opsRow("2026-11-10T03:00:00Z", "media", "Idle", 0)] };
   const snapshot = await collectSourceSnapshot(r2Context(data), { from: "2026-11-01", to: "2026-11-18" }, NOW);
-  assert.ok(snapshot.notes.some((note) => /not classified as Class A or B.*WeirdOp/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /1 operation types are not classified as Class A or B/.test(note)));
   assert.equal(pointsByFrom(find(snapshot, "r2_class_a_ops", { bucket: "media" })).get("2026-11-10").completeness, "partial");
   const closed = await collectSourceSnapshot(
     r2Context({ r2Storage: octoberDays().map((day) => storageRow(day, "media", 1e9)), r2Operations: [opsRow("2026-10-10T03:00:00Z", "media", "WeirdOp", 5)] }),
@@ -543,7 +551,7 @@ test("R2 rows without a day, bucket or numbers are tolerated and never become ze
   assert.equal(media("r2_storage_bytes", "2026-11-07").value, null);
   assert.equal(media("r2_class_b_ops", "2026-11-06").value, null);
   assert.equal(media("r2_bytes_downloaded", "2026-11-06").value, null);
-  assert.ok(find(snapshot, "r2_storage_bytes", { bucket: "unknown" }));
+  assert.ok(find(snapshot, "r2_storage_bytes", { bucket: "(invalid bucket)" }));
   assertSnapshotShape(snapshot);
 });
 

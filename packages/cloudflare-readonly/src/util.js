@@ -173,14 +173,6 @@ export function classifyError(error, resource) {
   return `cloudflare error ${status} (${resource})`;
 }
 
-const SAFE_VALUE_PATTERN = /[^A-Za-z0-9_.-]/g;
-
-export function safeDimension(value, fallback = "unknown") {
-  if (typeof value !== "string" || value === "") return fallback;
-  const cleaned = value.replace(SAFE_VALUE_PATTERN, "_").slice(0, 253);
-  return cleaned === "" ? fallback : cleaned;
-}
-
 export function floorDays(fromMs, toMs) {
   return Math.floor((toMs - fromMs) / 86400000);
 }
@@ -217,4 +209,18 @@ export function adaptiveWindow(range, today, windowDays = 30) {
   const from = range.from > earliest ? range.from : earliest;
   const to = range.to < today ? range.to : today;
   return { earliest, query: from <= to ? { from, to } : null };
+}
+
+export async function fetchCapped(fetchRows, from, to, limit) {
+  const whole = await fetchRows(from, to);
+  if (whole.length < limit) return { rows: whole, cappedDays: new Set() };
+  if (from === to) return { rows: whole, cappedDays: new Set([from]) };
+  const rows = [];
+  const cappedDays = new Set();
+  for (const day of eachDay(from, to)) {
+    const part = await fetchRows(day, day);
+    rows.push(...part);
+    if (part.length >= limit) cappedDays.add(day);
+  }
+  return { rows, cappedDays };
 }

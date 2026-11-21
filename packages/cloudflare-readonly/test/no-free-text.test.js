@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import { parseHosts, parseR2Buckets } from "../src/config.js";
 import { collectSourceHealth, collectSourceSnapshot } from "../src/source.js";
 import { registerTools } from "../src/tools.js";
-import { featureRoute, json, makeContext, makeFakeServer, NOW, restFail, restOk, TOKEN, ZONE_A } from "./helpers.js";
+import { ALL_FEATURES, featureRoute, json, makeContext as baseMakeContext, makeFakeServer, NOW, restFail, restOk, TOKEN, ZONE_A } from "./helpers.js";
+
+function makeContext(route, options = {}) {
+  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, ...options.features } });
+}
+
 
 const HOSTILE = "bob@example.com leaked id 0123456789abcdef0123456789abcdef at secret-host.internal";
 const FORBIDDEN = ["bob@example.com", "0123456789abcdef0123456789abcdef", "secret-host.internal", "leaked", TOKEN];

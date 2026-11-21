@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { describeSubscription, fetchAccountSubscriptions, fetchZoneSubscription, summarizeAccountSubscriptions } from "./billing.js";
 import { fetchCertificatePacks, soonestDays, summarizeCertificates } from "./certs.js";
+import { fetchZone } from "./cloudflare.js";
 import { fetchHostTraffic, hostDailyRows } from "./hosts.js";
 import { buildR2Series, fetchR2, R2_PRICING } from "./r2.js";
 import { aggregateSecurity, fetchSecurityEvents } from "./security.js";
@@ -19,6 +20,10 @@ export function registerExtraTools(server, { client, config, now, failure }) {
     return target;
   }
 
+  function requireFeature(name) {
+    if (!config.features[name]) throw new Error(`${name} is disabled: add ${name} to CLOUDFLARE_FEATURES`);
+  }
+
   function adaptiveQuery(range) {
     const window = adaptiveWindow(range, today());
     if (window.query === null) throw new Error(`Range is outside the adaptive retention (since ${window.earliest})`);
@@ -35,7 +40,7 @@ export function registerExtraTools(server, { client, config, now, failure }) {
     },
     async ({ zone, from, to }) => {
       try {
-        if (config.hosts.length === 0) throw new Error("CLOUDFLARE_HOSTS is not set: per-host traffic is disabled");
+        if (!config.features.hosts) throw new Error("CLOUDFLARE_HOSTS is not set: per-host traffic is disabled");
         const target = configuredZone(zone);
         const range = parseRange(from, to);
         const window = adaptiveQuery(range);
@@ -43,11 +48,19 @@ export function registerExtraTools(server, { client, config, now, failure }) {
         if (range.from < window.earliest) notes.push(`days before ${window.earliest} are outside the adaptive retention and unknown`);
         const traffic = await fetchHostTraffic(client, target.zoneTag, window.query.from, window.query.to);
         if (traffic.cacheProblem !== null) notes.push(`cache ratio unavailable: ${traffic.cacheProblem}`);
+        const zoneName = await fetchZone(client, target.zoneTag).then(
+          (info) => info.name,
+          () => null
+        );
+        const result = hostDailyRows(traffic, config.hosts, zoneName);
+        if (result.invalidHostNames > 0) notes.push(`${result.invalidHostNames} host names failed validation and are grouped under (invalid host)`);
+        if (result.droppedRows > 0) notes.push(`${result.droppedRows} rows with an invalid date were dropped`);
+        if (result.cappedDays > 0) notes.push(`row limit reached on ${result.cappedDays} days: groups missing on those days are unknown, the rest are partial`);
         return truncatedResult({
           zone: target.zoneTag,
           from: window.query.from,
           to: window.query.to,
-          hosts: hostDailyRows(traffic, config.hosts),
+          hosts: result.hosts,
           notes,
         });
       } catch (error) {
@@ -62,6 +75,7 @@ export function registerExtraTools(server, { client, config, now, failure }) {
     { zone: ZONE_ARG },
     async ({ zone }) => {
       try {
+        requireFeature("certificates");
         const target = configuredZone(zone);
         const certificates = summarizeCertificates(await fetchCertificatePacks(client, target.zoneTag), now().getTime());
         return textResult({
@@ -116,7 +130,8 @@ export function registerExtraTools(server, { client, config, now, failure }) {
                 }
           ),
           series: built.series,
-          unclassifiedOperations: built.unclassified,
+          unclassifiedOperationTypes: built.unclassifiedCount,
+          droppedRows: built.droppedRows,
           problems,
         });
       } catch (error) {
@@ -130,6 +145,11 @@ export function registerExtraTools(server, { client, config, now, failure }) {
     "Plan, monthly price in USD and renewal of each configured zone subscription, plus the account subscriptions when CLOUDFLARE_ACCOUNT_ID is set. Needs Billing Read; an unreadable item is reported with the error class only.",
     {},
     async () => {
+      try {
+        requireFeature("subscriptions");
+      } catch (error) {
+        return failure(error);
+      }
       const nowMs = now().getTime();
       const zones = [];
       for (const zone of config.zones) {
@@ -162,15 +182,18 @@ export function registerExtraTools(server, { client, config, now, failure }) {
     },
     async ({ zone, from, to }) => {
       try {
+        requireFeature("security");
         const target = configuredZone(zone);
         const window = adaptiveQuery(parseRange(from, to));
-        const rows = await fetchSecurityEvents(client, target.zoneTag, window.query.from, window.query.to);
-        const { groups } = aggregateSecurity(rows);
+        const fetched = await fetchSecurityEvents(client, target.zoneTag, window.query.from, window.query.to);
+        const { groups, dropped } = aggregateSecurity(fetched.rows);
         return truncatedResult({
           zone: target.zoneTag,
           project: target.project,
           from: window.query.from,
           to: window.query.to,
+          droppedRows: dropped,
+          cappedDays: fetched.cappedDays.size,
           groups: [...groups.values()].map((group) => ({
             action: group.action,
             source: group.source,

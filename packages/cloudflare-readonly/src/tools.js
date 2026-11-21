@@ -55,7 +55,10 @@ export function registerTools(server, { client, config, now = () => new Date() }
           totals: sumDays(traffic.days),
           dayCount: traffic.days.length,
           days: traffic.days,
-          notes: traffic.failed.map((window) => `analytics query failed for ${window.key}: ${window.message}`),
+          notes: [
+            ...traffic.failed.map((window) => `analytics query failed for ${window.key}: ${window.message}`),
+            ...(traffic.invalidRows > 0 ? [`${traffic.invalidRows} rows with an invalid date were dropped`] : []),
+          ],
         });
       } catch (error) {
         return failure(error);

@@ -1,8 +1,8 @@
 import { floorDays } from "./util.js";
+import { CERT_TYPES, enumValue } from "./validate.js";
 
 export const CERT_EXPIRING_DAYS = 14;
 
-const TYPE_PATTERN = /^[a-z_]{1,32}$/;
 
 export async function fetchCertificatePacks(client, zoneTag) {
   const result = await client.get(`/zones/${encodeURIComponent(zoneTag)}/ssl/certificate_packs`);
@@ -23,18 +23,16 @@ export function summarizeCertificates(packs, nowMs) {
     if (pack?.status !== undefined && String(pack.status).toLowerCase() !== "active") continue;
     const expiry = packExpiry(pack);
     if (expiry === null) continue;
-    const type = TYPE_PATTERN.test(pack.type) ? pack.type : "other";
-    const hosts = (Array.isArray(pack.hosts) ? pack.hosts : []).filter((host) => typeof host === "string");
+    const type = enumValue(pack.type, CERT_TYPES);
     const current = byType.get(type);
-    if (current === undefined || expiry < current.expiry) byType.set(type, { expiry, hosts });
+    if (current === undefined || expiry < current) byType.set(type, expiry);
   }
   return [...byType.entries()]
     .sort((a, b) => (a[0] < b[0] ? -1 : 1))
-    .map(([type, entry]) => ({
+    .map(([type, expiry]) => ({
       type,
-      expiresAt: new Date(entry.expiry).toISOString(),
-      daysToExpiry: floorDays(nowMs, entry.expiry),
-      hosts: entry.hosts.slice(0, 5),
+      expiresAt: new Date(expiry).toISOString(),
+      daysToExpiry: floorDays(nowMs, expiry),
     }));
 }
 

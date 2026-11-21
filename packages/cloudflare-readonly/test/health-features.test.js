@@ -9,13 +9,18 @@ import {
   featureRoute,
   hostRow,
   json,
-  makeContext,
+  makeContext as baseMakeContext,
+  ALL_FEATURES,
   NOW,
   restFail,
   restOk,
   TOKEN,
   ZONE_A,
 } from "./helpers.js";
+
+function makeContext(route, options = {}) {
+  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, ...options.features } });
+}
 
 const ONE_ZONE = [{ zoneTag: ZONE_A, project: "alpha" }];
 const REST_TOKEN = "cf-rest-token-1234567890abcdef";

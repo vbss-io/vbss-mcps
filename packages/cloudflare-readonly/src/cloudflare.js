@@ -1,5 +1,6 @@
 import { CloudflareApiError, isAuthError } from "./client.js";
 import { messageOf, monthWindows, sumNullable } from "./util.js";
+import { enumValue, planClass, validDay, normalizeHostname, ZONE_STATUSES } from "./validate.js";
 
 export const TRAFFIC_QUERY = `query ZoneTraffic($zoneTag: string, $from: string, $to: string) {
   viewer {
@@ -42,9 +43,9 @@ export async function fetchZone(client, zoneTag) {
   const zone = await client.get(`/zones/${encodeURIComponent(zoneTag)}`);
   return {
     zoneTag,
-    name: zone?.name ?? null,
-    status: zone?.status ?? null,
-    plan: zone?.plan?.name ?? null,
+    name: normalizeHostname(zone?.name),
+    status: zone?.status === undefined || zone?.status === null ? null : enumValue(zone.status, ZONE_STATUSES),
+    plan: zone?.plan?.name === undefined || zone?.plan?.name === null ? null : planClass(zone.plan.name),
   };
 }
 
@@ -53,6 +54,7 @@ export async function fetchTraffic(client, zoneTag, from, to) {
   const days = [];
   const failed = [];
   const loaded = [];
+  let invalidRows = 0;
   for (let index = 0; index < windows.length; index++) {
     const window = windows[index];
     try {
@@ -61,7 +63,9 @@ export async function fetchTraffic(client, zoneTag, from, to) {
       if (!zone) {
         throw new CloudflareApiError("zone not returned by the analytics API: unknown zone or token without access");
       }
-      const rows = (zone.httpRequests1dGroups ?? []).filter((row) => typeof row.dimensions?.date === "string");
+      const all = zone.httpRequests1dGroups ?? [];
+      const rows = all.filter((row) => validDay(row.dimensions?.date));
+      invalidRows += all.length - rows.length;
       days.push(...rows.map(toDay));
       loaded.push({ ...window, rowCount: rows.length });
     } catch (error) {
@@ -74,7 +78,7 @@ export async function fetchTraffic(client, zoneTag, from, to) {
     }
   }
   days.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-  return { windows, days, loaded, failed };
+  return { windows, days, loaded, failed, invalidRows };
 }
 
 export const TRAFFIC_FIELDS = ["requests", "cachedRequests", "pageViews", "uniques", "threats", "bytes"];

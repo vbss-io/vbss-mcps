@@ -1,6 +1,6 @@
 import { floorDays, sumNullable } from "./util.js";
+import { enumValue, planClass, SUBSCRIPTION_STATES } from "./validate.js";
 
-const PLAN_PATTERN = /^[A-Za-z][A-Za-z ]{0,39}$/;
 const MONTHS_PER_FREQUENCY = { monthly: 1, quarterly: 3, yearly: 12, annually: 12, annual: 12 };
 const INACTIVE_STATES = new Set(["cancelled", "canceled", "expired", "failed"]);
 
@@ -34,10 +34,10 @@ export function describeSubscription(subscription, nowMs) {
   const renewal = Date.parse(subscription.current_period_end);
   const planName = subscription.rate_plan?.public_name ?? subscription.rate_plan?.id ?? null;
   return {
-    planName: typeof planName === "string" && PLAN_PATTERN.test(planName) ? planName : null,
+    planName: planName === null ? null : planClass(planName),
     monthlyUsd,
     daysToRenewal: Number.isFinite(renewal) ? floorDays(nowMs, renewal) : null,
-    state: typeof subscription.state === "string" ? subscription.state : null,
+    state: typeof subscription.state === "string" ? enumValue(subscription.state, SUBSCRIPTION_STATES) : null,
     issue,
   };
 }
@@ -45,7 +45,7 @@ export function describeSubscription(subscription, nowMs) {
 export function summarizeAccountSubscriptions(subscriptions, nowMs) {
   const active = subscriptions
     .map((subscription) => describeSubscription(subscription, nowMs))
-    .filter((item) => item.state === null || !INACTIVE_STATES.has(item.state.toLowerCase()));
+    .filter((item) => item.state === null || !INACTIVE_STATES.has(item.state));
   const renewals = active.map((item) => item.daysToRenewal).filter((days) => days !== null);
   return {
     count: active.length,

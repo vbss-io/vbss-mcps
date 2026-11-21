@@ -8,7 +8,8 @@ import {
   featureRoute,
   hostRow,
   json,
-  makeContext,
+  makeContext as baseMakeContext,
+  ALL_FEATURES,
   makeFakeServer,
   NOW,
   opsRow,
@@ -19,6 +20,10 @@ import {
   TOKEN,
   ZONE_A,
 } from "./helpers.js";
+
+function makeContext(route, options = {}) {
+  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, ...options.features } });
+}
 
 const ONE_ZONE = [{ zoneTag: ZONE_A, project: "alpha" }];
 
@@ -32,7 +37,7 @@ function register(data, options = {}) {
 test("host_traffic returns per host daily rows with the mapped project and notes", async () => {
   const { server } = register(
     {
-      hostRows: [hostRow("2026-11-16", "app.example.net", 200, 90), hostRow("2026-11-16", "app.example.net", 521, 10), hostRow("2026-11-16", "x.other.com", 200, 4)],
+      hostRows: [hostRow("2026-11-16", "app.example.net", 200, 90), hostRow("2026-11-16", "app.example.net", 521, 10), hostRow("2026-11-16", "x.example.net", 200, 4)],
       cacheRows: [cacheRow("2026-11-16", "app.example.net", "hit", 50), cacheRow("2026-11-16", "app.example.net", "miss", 50)],
     },
     { hosts: parseHosts("app.example.net:alpha") }
@@ -41,7 +46,7 @@ test("host_traffic returns per host daily rows with the mapped project and notes
   assert.equal(output.from, "2026-10-20");
   assert.deepEqual(output.hosts.map((host) => [host.host, host.project]), [
     ["app.example.net", "alpha"],
-    ["x.other.com", "unmapped"],
+    ["x.example.net", "unmapped"],
   ]);
   const day = output.hosts[0].days[0];
   assert.deepEqual([day.date, day.requests, day.r52x, day.ratio52x, day.cacheRatio], ["2026-11-16", 100, 10, 0.1, 0.5]);
@@ -74,7 +79,7 @@ test("ssl_certificates lists the soonest certificate per type", async () => {
   });
   const output = parseText(await server.call("ssl_certificates", { zone: ZONE_A }));
   assert.equal(output.soonestDaysToExpiry, 47);
-  assert.deepEqual(output.certificates[0], { type: "universal", expiresAt: "2027-01-05T00:00:00.000Z", daysToExpiry: 47, hosts: ["a.test"] });
+  assert.deepEqual(output.certificates[0], { type: "universal", expiresAt: "2027-01-05T00:00:00.000Z", daysToExpiry: 47 });
   const denied = register({ packs: () => restFail(403, "no", 10000) });
   assert.equal((await denied.server.call("ssl_certificates", { zone: ZONE_A })).isError, true);
   const unknown = await server.call("ssl_certificates", { zone: "zzz" });

@@ -1,6 +1,7 @@
 import { CloudflareApiError } from "./client.js";
 import { projectForHost, UNMAPPED_PROJECT } from "./config.js";
-import { classifyError, dailyPoints, ratioOf, safeDimension, sumNullable } from "./util.js";
+import { classifyError, dailyPoints, fetchCapped, ratioOf, sumNullable } from "./util.js";
+import { INVALID_HOST, normalizeHostname, validDay, withinZone } from "./validate.js";
 
 export const HOST_ROW_LIMIT = 10000;
 export const UNMAPPED_HOST_LIMIT = 10;
@@ -43,44 +44,62 @@ export const HOST_METRICS = [
   { metric: "host_cache_hit_ratio", unit: "ratio", field: "cacheRatio" },
 ];
 
-async function queryRows(client, queryText, zoneTag, from, to) {
-  const data = await client.graphql(queryText, { zoneTag, from, to });
-  const zone = data?.viewer?.zones?.[0];
-  if (!zone) {
-    throw new CloudflareApiError("zone not returned by the analytics API", { status: 200, code: "not_returned" });
-  }
-  return zone.httpRequestsAdaptiveGroups ?? [];
+function queryRows(client, queryText, zoneTag) {
+  return async (from, to) => {
+    const data = await client.graphql(queryText, { zoneTag, from, to });
+    const zone = data?.viewer?.zones?.[0];
+    if (!zone) {
+      throw new CloudflareApiError("zone not returned by the analytics API", { status: 200, code: "not_returned" });
+    }
+    return zone.httpRequestsAdaptiveGroups ?? [];
+  };
 }
 
 export async function fetchHostTraffic(client, zoneTag, from, to) {
-  const rows = await queryRows(client, HOST_STATUS_QUERY, zoneTag, from, to);
-  let cacheRows = null;
+  const status = await fetchCapped(queryRows(client, HOST_STATUS_QUERY, zoneTag), from, to, HOST_ROW_LIMIT);
+  let cache = { rows: null, cappedDays: new Set() };
   let cacheProblem = null;
   try {
-    cacheRows = await queryRows(client, HOST_CACHE_QUERY, zoneTag, from, to);
+    cache = await fetchCapped(queryRows(client, HOST_CACHE_QUERY, zoneTag), from, to, HOST_ROW_LIMIT);
   } catch (error) {
     cacheProblem = classifyError(error, "httpRequestsAdaptiveGroups cacheStatus");
   }
-  return { rows, cacheRows, cacheProblem };
+  return {
+    rows: status.rows,
+    cappedDays: status.cappedDays,
+    cacheRows: cache.rows,
+    cacheCappedDays: cache.cappedDays,
+    cacheProblem,
+  };
 }
 
-function hostOf(row) {
-  return safeDimension(String(row.dimensions?.clientRequestHTTPHost ?? "").toLowerCase());
-}
-
-export function unmappedHostMapper(rows, hostConfig) {
+export function createHostResolver(rows, hostConfig, zoneName) {
+  const invalid = new Set();
+  const validated = (row) => {
+    const raw = row.dimensions?.clientRequestHTTPHost;
+    const host = normalizeHostname(raw);
+    const accepted =
+      host !== null && (zoneName === null ? projectForHost(hostConfig, host) !== UNMAPPED_PROJECT : withinZone(host, zoneName));
+    if (accepted) return host;
+    invalid.add(String(raw));
+    return INVALID_HOST;
+  };
   const totals = new Map();
   for (const row of rows) {
-    if (typeof row.dimensions?.date !== "string") continue;
-    const host = hostOf(row);
-    if (projectForHost(hostConfig, host) !== UNMAPPED_PROJECT) continue;
+    if (!validDay(row.dimensions?.date)) continue;
+    const host = validated(row);
+    if (host === INVALID_HOST || projectForHost(hostConfig, host) !== UNMAPPED_PROJECT) continue;
     totals.set(host, (totals.get(host) ?? 0) + (Number.isFinite(row.count) ? row.count : 0));
   }
   const ranked = [...totals.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
   const kept = new Set(ranked.slice(0, UNMAPPED_HOST_LIMIT).map(([host]) => host));
   return {
+    resolve(row) {
+      const host = validated(row);
+      return totals.has(host) && !kept.has(host) ? OTHER_UNMAPPED_HOST : host;
+    },
     unmappedCount: totals.size,
-    map: (host) => (projectForHost(hostConfig, host) === UNMAPPED_PROJECT && !kept.has(host) ? OTHER_UNMAPPED_HOST : host),
+    invalidCount: () => invalid.size,
   };
 }
 
@@ -98,14 +117,18 @@ function entryFor(map, host, day) {
   return days.get(day);
 }
 
-export function aggregateHostRows(rows, mapHost) {
+export function aggregateHostRows(rows, resolve) {
   const hosts = new Map();
   const zoneDays = new Set();
+  let dropped = 0;
   for (const row of rows) {
     const day = row.dimensions?.date;
-    if (typeof day !== "string") continue;
+    if (!validDay(day)) {
+      dropped += 1;
+      continue;
+    }
     zoneDays.add(day);
-    const entry = entryFor(hosts, mapHost(hostOf(row)), day);
+    const entry = entryFor(hosts, resolve(row), day);
     const count = Number.isFinite(row.count) ? row.count : null;
     const klass = statusClass(row.dimensions?.edgeResponseStatus);
     entry.counts.push(count);
@@ -116,17 +139,17 @@ export function aggregateHostRows(rows, mapHost) {
     entry.five.push(klass?.five ? count : 0);
     entry.fiftyTwo.push(klass?.fiftyTwo ? count : 0);
   }
-  return { hosts, zoneDays };
+  return { hosts, zoneDays, dropped };
 }
 
-export function aggregateCacheRows(rows, mapHost) {
+export function aggregateCacheRows(rows, resolve) {
   const hosts = new Map();
   const zoneDays = new Set();
   for (const row of rows) {
     const day = row.dimensions?.date;
-    if (typeof day !== "string") continue;
+    if (!validDay(day)) continue;
     zoneDays.add(day);
-    const host = mapHost(hostOf(row));
+    const host = resolve(row);
     if (!hosts.has(host)) hosts.set(host, new Map());
     const days = hosts.get(host);
     if (!days.has(day)) days.set(day, { total: [], cached: [] });
@@ -159,11 +182,15 @@ function summarize(entry, cacheEntry) {
 
 const ZERO_DAY = { counts: [0], bytes: [0], visits: [0], four: [0], five: [0], fiftyTwo: [0], classKnown: true };
 
-export function buildHostSeries({ zone, range, today, earliest, hostConfig, traffic }) {
-  const mapper = unmappedHostMapper(traffic.rows, hostConfig);
-  const status = aggregateHostRows(traffic.rows, mapper.map);
-  const cache = traffic.cacheRows === null ? null : aggregateCacheRows(traffic.cacheRows, mapper.map);
-  const truncated = traffic.rows.length >= HOST_ROW_LIMIT || (traffic.cacheRows?.length ?? 0) >= HOST_ROW_LIMIT;
+function aggregateTraffic(traffic, hostConfig, zoneName) {
+  const resolver = createHostResolver(traffic.rows, hostConfig, zoneName);
+  const status = aggregateHostRows(traffic.rows, resolver.resolve);
+  const cache = traffic.cacheRows === null ? null : aggregateCacheRows(traffic.cacheRows, resolver.resolve);
+  return { resolver, status, cache };
+}
+
+export function buildHostSeries({ zone, range, today, earliest, hostConfig, zoneName, traffic }) {
+  const { resolver, status, cache } = aggregateTraffic(traffic, hostConfig, zoneName);
   const series = [];
   for (const host of [...status.hosts.keys()].sort()) {
     const project = projectForHost(hostConfig, host);
@@ -176,26 +203,29 @@ export function buildHostSeries({ zone, range, today, earliest, hostConfig, traf
         dimensions: { project, zone: zone.zoneTag, host },
         points: dailyPoints(range, { earliest, today }, (day) => {
           if (!status.zoneDays.has(day)) return null;
+          const isCache = metric.field === "cacheRatio";
+          if (isCache && cache === null) return null;
+          const capped = isCache ? traffic.cacheCappedDays.has(day) : traffic.cappedDays.has(day);
+          const present = isCache ? cacheDays?.has(day) === true : hostDays.has(day);
+          if (capped && !present) return null;
           const values = summarize(hostDays.get(day) ?? ZERO_DAY, cacheDays?.get(day) ?? null);
-          const cacheMissing = metric.field === "cacheRatio" && cache === null;
-          if (cacheMissing) return null;
-          return { value: values[metric.field], partial: truncated };
+          return { value: values[metric.field], partial: capped };
         }),
       });
     }
   }
   return {
     series,
-    unmappedCount: mapper.unmappedCount,
-    truncated,
+    unmappedCount: resolver.unmappedCount,
+    invalidCount: resolver.invalidCount(),
+    droppedRows: status.dropped,
+    cappedDays: new Set([...traffic.cappedDays, ...traffic.cacheCappedDays]).size,
   };
 }
 
-export function hostDailyRows(traffic, hostConfig) {
-  const mapper = unmappedHostMapper(traffic.rows, hostConfig);
-  const status = aggregateHostRows(traffic.rows, mapper.map);
-  const cache = traffic.cacheRows === null ? null : aggregateCacheRows(traffic.cacheRows, mapper.map);
-  return [...status.hosts.keys()].sort().map((host) => ({
+export function hostDailyRows(traffic, hostConfig, zoneName) {
+  const { resolver, status, cache } = aggregateTraffic(traffic, hostConfig, zoneName);
+  const hosts = [...status.hosts.keys()].sort().map((host) => ({
     host,
     project: projectForHost(hostConfig, host),
     days: [...status.hosts.get(host).keys()].sort().map((date) => ({
@@ -203,6 +233,12 @@ export function hostDailyRows(traffic, hostConfig) {
       ...summarize(status.hosts.get(host).get(date), cache?.hosts.get(host)?.get(date) ?? null),
     })),
   }));
+  return {
+    hosts,
+    invalidHostNames: resolver.invalidCount(),
+    droppedRows: status.dropped,
+    cappedDays: new Set([...traffic.cappedDays, ...traffic.cacheCappedDays]).size,
+  };
 }
 
 export function hostPlaceholderSeries({ zone, range, today, earliest }) {

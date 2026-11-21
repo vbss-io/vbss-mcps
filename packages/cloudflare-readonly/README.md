@@ -37,6 +37,7 @@ No Windows, use `"command": "cmd"` e `"args": ["/c", "npx", "-y", "@vbss-ai/mcp-
 - `CLOUDFLARE_REST_API_TOKEN` (opcional): token separado para as chamadas REST (zona, certificados, assinaturas, R2 metrics). Sem ele vale `CLOUDFLARE_API_TOKEN`. Separar permite que uma permissão faltando derrube só uma tool: o `source_health` sonda cada permissão e informa quais séries ficam indisponíveis. Os dois tokens devem ser do mesmo tipo (ambos de conta ou ambos de usuário), porque a verificação usa o mesmo endpoint para os dois.
 - `CLOUDFLARE_HOSTS` (opcional): lista separada por vírgula de `host:project`, com host exato (`app.example.net:indigo`) ou curinga inicial (`*.ridgeline.example.org:ridgeline`). Liga o tráfego por host. Exato vence curinga; entre curingas vence o sufixo mais longo; o curinga não casa o domínio raiz. Host sem mapeamento não é descartado: fica com `project: "unmapped"`. Os 10 hosts sem mapeamento com mais requisições mantêm o `host` real na dimensão; os demais são somados no host `(other unmapped)` (a nota do snapshot traz só a contagem). Sem a variável o tráfego por host fica desligado (`feature.hostTraffic: off`).
 - `CLOUDFLARE_R2_BUCKETS` (opcional): lista `bucket:project`. Bucket sem mapeamento fica em `project: "unmapped"`. Só tem efeito com `CLOUDFLARE_ACCOUNT_ID`.
+- `CLOUDFLARE_FEATURES` (opcional): lista separada por vírgula dos recursos opcionais a ligar: `security` (eventos de segurança), `certificates` (certificado de borda) e `subscriptions` (plano, preço e renovação da zona e, com conta, das assinaturas da conta). Padrão: tráfego por host liga sozinho com `CLOUDFLARE_HOSTS` e R2 com `CLOUDFLARE_ACCOUNT_ID`; `security`, `certificates` e `subscriptions` ficam desligados. Assim uma configuração só com token e zonas mantém exatamente as chamadas das versões anteriores. Também aceita `hosts` e `r2` (erro na partida se faltar `CLOUDFLARE_HOSTS` ou `CLOUDFLARE_ACCOUNT_ID`) e nome desconhecido é erro. As tools `security_events`, `ssl_certificates` e `billing_summary` recusam a chamada quando o recurso está desligado, e o `source_health` mostra `feature.security`, `feature.certificates` e `feature.subscriptions` (`on` ou `off: not in CLOUDFLARE_FEATURES`).
 
 Sem `CLOUDFLARE_API_TOKEN` ou `CLOUDFLARE_ZONES` válidos o servidor encerra na partida com a mensagem do que falta. Entrada inválida em `CLOUDFLARE_HOSTS`, `CLOUDFLARE_R2_BUCKETS` ou `CLOUDFLARE_ACCOUNT_ID` também encerra, sem ecoar valores.
 
@@ -44,12 +45,12 @@ Sem `CLOUDFLARE_API_TOKEN` ou `CLOUDFLARE_ZONES` válidos o servidor encerra na 
 
 Crie API tokens em My Profile, API Tokens (ou Manage Account, Account API Tokens), somente leitura. Lista exata por recurso:
 
-- **Zone, Analytics, Read**: `httpRequests1dGroups`, `httpRequestsAdaptiveGroups` (tráfego por host) e `firewallEventsAdaptiveGroups` (eventos de segurança). Token GraphQL.
-- **Zone, Zone, Read**: dados da zona (`GET /zones/{id}`).
-- **Zone, SSL and Certificates, Read**: certificados de borda (`GET /zones/{id}/ssl/certificate_packs`).
+- **Zone, Analytics, Read**: `httpRequests1dGroups`, `httpRequestsAdaptiveGroups` (tráfego por host) e `firewallEventsAdaptiveGroups` (eventos de segurança). Token GraphQL. Eventos de segurança só com `security`; tráfego por host só com `CLOUDFLARE_HOSTS`.
+- **Zone, Zone, Read**: dados da zona (`GET /zones/{id}`). Com `CLOUDFLARE_HOSTS` o nome da zona também é lido para validar hostnames.
+- **Zone, SSL and Certificates, Read**: certificados de borda (só com `certificates`) (`GET /zones/{id}/ssl/certificate_packs`).
 - **Account, Account Analytics, Read**: datasets de conta do R2 (`r2StorageAdaptiveGroups`, `r2OperationsAdaptiveGroups`, `r2BandwidthUsageAdaptiveGroups`). Token GraphQL.
 - **Account, Workers R2 Storage, Read**: `GET /accounts/{id}/r2/metrics` (detecta storage Infrequent Access). Opcional: sem ela o custo é calculado só para Standard e o motivo vai nas notas.
-- **Account, Billing, Read**: `GET /zones/{id}/subscription` e `GET /accounts/{id}/subscriptions`.
+- **Account, Billing, Read**: `GET /zones/{id}/subscription` e `GET /accounts/{id}/subscriptions`. Só com `subscriptions`.
 - Em Zone Resources, inclua somente as zonas de `CLOUDFLARE_ZONES`; em Account Resources, só a conta de `CLOUDFLARE_ACCOUNT_ID`.
 
 Recurso cuja permissão falta não é erro: o `source_snapshot` emite a série com pontos `null` e `unknown` (um ponto por período diário; trecho antigo ou futuro vem agregado em um ponto) e uma nota com a classe do erro, e o `source_health` lista a série em `series.unavailable`. Como a identidade real da série não é conhecida sem dado, a série marcador usa `host: "unknown"` (tráfego por host), `action: "unknown"` e `source: "unknown"` (eventos de segurança), `cert_type: "unknown"` (certificado), `bucket` do `CLOUDFLARE_R2_BUCKETS` ou `"unknown"` (R2) e `project: "account"` (assinaturas da conta). O mesmo vale para intervalo fora da retenção e para resposta vazia do tráfego por host. Nenhuma permissão de escrita é pedida nem usada.
@@ -58,11 +59,11 @@ Recurso cuja permissão falta não é erro: o `source_snapshot` emite a série c
 
 - `list_zones`: zonas de `CLOUDFLARE_ZONES` com `project`, nome, status e plano. Zona que falha vem com `error`.
 - `zone_traffic`: `zone`, `from`, `to`. Linhas diárias (`requests`, `cachedRequests`, `pageViews`, `uniques`, `threats`, `bytes`) e totais. Campo ausente na resposta vira `null`, nunca 0 (o total do campo também fica `null`). Máximo de 400 dias.
-- `host_traffic`: `zone`, `from`, `to`. Por host e por dia: requests, bytes, visits, contagens e razões de 4xx/5xx/52x e razão de cache. Exige `CLOUDFLARE_HOSTS`; histórico de até 30 dias.
-- `ssl_certificates`: `zone`. Certificado de borda mais próximo de vencer por tipo e dias até o vencimento.
+- `host_traffic`: `zone`, `from`, `to`. Por host e por dia: requests, bytes, visits, contagens e razões de 4xx/5xx/52x e razão de cache. Exige `CLOUDFLARE_HOSTS`; histórico de até 30 dias. Hosts inválidos ou fora da zona saem como `(invalid host)`.
+- `ssl_certificates`: `zone`. Certificado de borda mais próximo de vencer por tipo (enumeração, senão `other`) e dias até o vencimento; não devolve os hostnames do certificado. Exige `certificates` em `CLOUDFLARE_FEATURES`.
 - `r2_usage`: `from`, `to`. Uso por bucket e custo estimado em USD por mês, com as constantes de preço. Exige `CLOUDFLARE_ACCOUNT_ID`.
-- `billing_summary`: plano, preço mensal em USD e renovação por zona e, com conta, das assinaturas da conta. Item ilegível vem só com a classe do erro.
-- `security_events`: `zone`, `from`, `to`. Contagens agregadas por ação e origem (grupos), sem IP, user agent nem query string. Histórico de até 30 dias.
+- `billing_summary`: plano (`Free`, `Pro`, `Business`, `Enterprise` ou `other`), estado da assinatura (enumeração ou `other`), preço mensal em USD e renovação por zona e, com conta, das assinaturas da conta. Item ilegível vem só com a classe do erro. Exige `subscriptions`.
+- `security_events`: `zone`, `from`, `to`. Contagens agregadas por ação e origem (grupos), sem IP, user agent nem query string. Histórico de até 30 dias. Ação e origem fora das listas conhecidas viram `other`. Exige `security`.
 - `source_health`: documento de saúde (contrato v1).
 - `source_snapshot`: snapshot (contrato v1) de `{ from, to }`.
 
@@ -106,8 +107,9 @@ Constantes em `src/r2.js` (`R2_PRICING`, com URL da documentação e data da con
 ## Limites e paginação
 
 - Datasets adaptativos (`httpRequestsAdaptiveGroups`, `firewallEventsAdaptiveGroups`) têm janela de consulta de 30 dias e retenção de cerca de 31 dias, sem backfill. O servidor consulta os últimos 30 dias (hoje menos 29 dias até hoje); dias mais antigos viram um único ponto `unknown` cobrindo o trecho, com nota. Intervalo inteiro fora da retenção não gera consulta nem série por host (não há como descobrir os hosts), só a nota. Quem consome deve tirar um snapshot a cada 30 dias no máximo e guardar os pontos.
-- Dados adaptativos são amostrados: não batem exatamente com os totais não amostrados de `zone_traffic`. Máximo de 10000 linhas por consulta; ao atingir o limite os pontos ficam `partial` com nota.
+- Dados adaptativos são amostrados: não batem exatamente com os totais não amostrados de `zone_traffic`. Máximo de 10000 linhas por consulta: resposta com exatamente 10000 linhas (tráfego por host, cache e eventos de segurança, como no R2) é refeita dia a dia; o dia que ainda bate o limite deixa os grupos presentes `partial` e os grupos ausentes nesse dia `unknown` (nunca 0), com nota com a contagem de dias.
 - Um dia sem nenhuma linha na zona é `unknown`; host ausente em um dia com linhas na zona conta 0 requisição (razões ficam `unknown` com denominador 0).
+- Estimativa do R2: bucket sem linha de storage em dia em que a conta tem dados conta como 0 e deixa a estimativa `partial`; falha na detecção de Infrequent Access também a deixa `partial`.
 - Datasets de R2: consulta por mês de calendário (no máximo 31 dias). Resposta com exatamente 10000 linhas (o limite) não é confiável: a consulta é refeita dia a dia; dia que ainda bate o limite deixa os pontos desse dia e a estimativa do mês `partial`, com nota.
 - A API GraphQL limita o intervalo de datas conforme o plano da zona. `zone_traffic` e o snapshot mensal consultam um mês de calendário por vez (no máximo 31 dias por query). O intervalo total é limitado a 400 dias por chamada.
 - Limites da Cloudflare: 300 consultas GraphQL por 5 minutos por usuário, compartilhadas com 1200 chamadas REST. 429 é repetido até 2 vezes respeitando `Retry-After` (teto de 60 s); sem o header, espera 5 s e 10 s.
@@ -119,7 +121,7 @@ Constantes em `src/r2.js` (`R2_PRICING`, com URL da documentação e data da con
 - Texto GraphQL que contenha `mutation` é recusado antes de qualquer chamada.
 - Os tokens só são lidos do ambiente e são removidos de mensagens de erro e de saídas.
 - Nenhuma tool, detalhe de saúde, problema ou nota copia texto livre de erro da Cloudflare (nem ids ou e-mails dentro dele): todo erro sai como classe + recurso (`bad request`, `unauthorized`, `permission denied (<recurso>)`, `not found`, `rate limited`, `cloudflare error <status>`, `graphql error (<n>)`, `dataset unavailable`, `network error`), com ids de zona e conta mascarados no recurso. O texto original só é usado em memória para classificar (por exemplo, detectar token expirado) e não é serializado.
-- Valores vindos de respostas com sucesso que aparecem em notas ou dimensões também são restritos: status do token a `active`/`disabled`/`expired`/`other`, tipo de certificado a letras minúsculas, nome do plano a letras e espaços.
+- Todo string vindo de payload da Cloudflare que chega a uma saída (dimensão, nota, detalhe de saúde, `latestDataAt`, resultado de tool) passa por allowlist de formato ou é substituído, nunca "limpo" trocando caracteres. O cabeçalho Host de uma requisição é controlado por quem a envia, então vale como entrada hostil: hostname é convertido para minúsculas, precisa ter rótulos RFC 1123 (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`, total até 253) e ser igual ou subdomínio do nome da zona (também validado como hostname); senão entra no host `(invalid host)` (só a contagem aparece numa nota). Se o nome da zona não puder ser lido, só hosts que casam com `CLOUDFLARE_HOSTS` são aceitos. Datas precisam ser `AAAA-MM-DD` válidas (ou instante ISO, nos datasets do R2), senão a linha é descartada e contada em nota; `latestDataAt` só vem de datas validadas. Bucket de R2 precisa casar `^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`, senão `(invalid bucket)`. Campos enumerados (ação e origem de segurança, tipo de operação do R2, tipo e status de certificado, estado de assinatura, plano, status da zona, status do token) são mapeados contra as listas conhecidas, senão `other`; tipo de operação do R2 desconhecido só aparece como contagem. Notas nunca interpolam strings do payload, exceto hostnames e buckets já validados.
 - Eventos de segurança usam só o dataset de grupos. IP, user agent, query string, `objectName` e caminhos nunca são consultados.
 
 ## Premissas sobre a API
@@ -128,6 +130,7 @@ Confirmado na documentação: nomes dos datasets e dimensões `clientRequestHTTP
 
 - Filtro `date_geq`/`date_leq` e dimensão `date` nos datasets adaptativos de zona (se a API exigir `datetime_*`, a série fica indisponível com a classe `dataset unavailable`).
 - Dimensão `edgeResponseStatus`, `cacheStatus`, `action` e `source` como dimensões GraphQL; valores de `cacheStatus` contados como "em cache": `hit`, `stale`, `revalidated`, `updating`.
+- As listas de valores conhecidos (ação e origem de segurança, tipo e status de certificado, estado de assinatura, plano, status da zona) foram montadas a partir da documentação e podem estar incompletas: valor fora da lista vira `other` até a lista ser ampliada em `src/validate.js`.
 - Dimensão `datetime` (granularidade) e `bucketName` dos datasets R2; os valores literais de `actionType` (lista da página de preços, com `ListObjectsV2` classificado como Class A por ser a variante de `ListObjects`).
 - Forma da resposta de `GET /accounts/{id}/r2/metrics` (`infrequentAccess` com `payloadSize`/`objectCount`).
 - Caminhos `GET /zones/{id}/subscription` e `GET /accounts/{id}/subscriptions` e os campos `price`, `currency`, `frequency`, `current_period_end`, `state`, `rate_plan`; o endpoint de uso faturável (`billable-usage`) tem conflito de caminho na documentação e não é usado.

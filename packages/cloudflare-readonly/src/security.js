@@ -1,5 +1,6 @@
 import { CloudflareApiError } from "./client.js";
-import { dailyPoints, safeDimension, sumNullable } from "./util.js";
+import { dailyPoints, fetchCapped, sumNullable } from "./util.js";
+import { ACTIONS, enumValue, SOURCES, validDay } from "./validate.js";
 
 export const SECURITY_ROW_LIMIT = 10000;
 
@@ -14,36 +15,46 @@ export const SECURITY_QUERY = `query SecurityEvents($zoneTag: string, $from: Dat
   }
 }`;
 
-export async function fetchSecurityEvents(client, zoneTag, from, to) {
-  const data = await client.graphql(SECURITY_QUERY, { zoneTag, from, to });
-  const zone = data?.viewer?.zones?.[0];
-  if (!zone) {
-    throw new CloudflareApiError("zone not returned by the analytics API", { status: 200, code: "not_returned" });
-  }
-  return zone.firewallEventsAdaptiveGroups ?? [];
+export function fetchSecurityEvents(client, zoneTag, from, to) {
+  return fetchCapped(
+    async (rowFrom, rowTo) => {
+      const data = await client.graphql(SECURITY_QUERY, { zoneTag, from: rowFrom, to: rowTo });
+      const zone = data?.viewer?.zones?.[0];
+      if (!zone) {
+        throw new CloudflareApiError("zone not returned by the analytics API", { status: 200, code: "not_returned" });
+      }
+      return zone.firewallEventsAdaptiveGroups ?? [];
+    },
+    from,
+    to,
+    SECURITY_ROW_LIMIT
+  );
 }
 
 export function aggregateSecurity(rows) {
   const groups = new Map();
   const days = new Set();
+  let dropped = 0;
   for (const row of rows) {
     const day = row.dimensions?.date;
-    if (typeof day !== "string") continue;
+    if (!validDay(day)) {
+      dropped += 1;
+      continue;
+    }
     days.add(day);
-    const action = safeDimension(row.dimensions?.action);
-    const source = safeDimension(row.dimensions?.source);
+    const action = enumValue(row.dimensions?.action, ACTIONS);
+    const source = enumValue(row.dimensions?.source, SOURCES);
     const key = `${action}|${source}`;
     if (!groups.has(key)) groups.set(key, { action, source, days: new Map() });
     const group = groups.get(key);
     if (!group.days.has(day)) group.days.set(day, []);
     group.days.get(day).push(Number.isFinite(row.count) ? row.count : null);
   }
-  return { groups, days };
+  return { groups, days, dropped };
 }
 
-export function buildSecuritySeries({ zone, range, today, earliest, rows }) {
-  const { groups, days } = aggregateSecurity(rows);
-  const truncated = rows.length >= SECURITY_ROW_LIMIT;
+export function buildSecuritySeries({ zone, range, today, earliest, fetched }) {
+  const { groups, days, dropped } = aggregateSecurity(fetched.rows);
   const series = [...groups.keys()].sort().map((key) => {
     const group = groups.get(key);
     return {
@@ -52,11 +63,13 @@ export function buildSecuritySeries({ zone, range, today, earliest, rows }) {
       dimensions: { project: zone.project, zone: zone.zoneTag, action: group.action, source: group.source },
       points: dailyPoints(range, { earliest, today }, (day) => {
         if (!days.has(day)) return null;
-        return { value: group.days.has(day) ? sumNullable(group.days.get(day)) : 0, partial: truncated };
+        const capped = fetched.cappedDays.has(day);
+        if (!group.days.has(day)) return capped ? null : { value: 0, partial: false };
+        return { value: sumNullable(group.days.get(day)), partial: capped };
       }),
     };
   });
-  return { series, truncated };
+  return { series, cappedDays: fetched.cappedDays.size, droppedRows: dropped };
 }
 
 export function securityPlaceholderSeries({ zone, range, today, earliest }) {

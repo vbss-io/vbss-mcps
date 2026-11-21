@@ -10,7 +10,6 @@ import {
   eachDay,
   floorDays,
   ratioOf,
-  safeDimension,
   sumNullable,
 } from "../src/util.js";
 import { json, makeFetch, restOk, TOKEN } from "./helpers.js";
@@ -67,15 +66,6 @@ test("classifyError returns only classes and the resource, never the message", (
     assert.ok(!classifyError(error, "r").includes("10.0.0.1"));
   }
   assert.equal(classifyError({ status: 200 }, "r"), "cloudflare error (r)");
-});
-
-test("safeDimension keeps dimension values inside the safe alphabet", () => {
-  assert.equal(safeDimension("app.example.net"), "app.example.net");
-  assert.equal(safeDimension("a b/c?x=1"), "a_b_c_x_1");
-  assert.equal(safeDimension(""), "unknown");
-  assert.equal(safeDimension(null), "unknown");
-  assert.equal(safeDimension(5, "x"), "x");
-  assert.equal(safeDimension("a".repeat(300)).length, 253);
 });
 
 test("adaptiveWindow clamps the query to the 30 day retention and today", () => {

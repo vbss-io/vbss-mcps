@@ -10,13 +10,18 @@ import {
   cacheRow,
   featureRoute,
   hostRow,
-  makeContext,
+  makeContext as baseMakeContext,
+  ALL_FEATURES,
   NOW,
   opsRow,
   restFail,
   storageRow,
   ZONE_A,
 } from "./helpers.js";
+
+function makeContext(route, options = {}) {
+  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, ...options.features } });
+}
 
 const LIMIT = 10000;
 const ONE_ZONE = [{ zoneTag: ZONE_A, project: "alpha" }];
@@ -119,18 +124,18 @@ test("a bandwidth dataset at the row limit marks the transfer points partial", a
 });
 
 test("only the top 10 unmapped hosts keep their host dimension, the rest are aggregated", async () => {
-  const names = Array.from({ length: 12 }, (_, index) => `u${String(index + 1).padStart(2, "0")}.example.com`);
+  const names = Array.from({ length: 12 }, (_, index) => `u${String(index + 1).padStart(2, "0")}.example.net`);
   const rows = [
     hostRow("2026-11-16", "app.example.net", 200, 500),
     ...names.map((host, index) => hostRow("2026-11-16", host, 200, index + 1)),
-    hostRow("2026-11-17", "u01.example.com", 200, 1),
+    hostRow("2026-11-17", "u01.example.net", 200, 1),
   ];
-  const cache = [cacheRow("2026-11-16", "u01.example.com", "hit", 1), cacheRow("2026-11-16", "u02.example.com", "miss", 2)];
+  const cache = [cacheRow("2026-11-16", "u01.example.net", "hit", 1), cacheRow("2026-11-16", "u02.example.net", "miss", 2)];
   const snapshot = await collectSourceSnapshot(hostContext({ hostRows: rows, cacheRows: cache }), { from: "2026-11-16", to: "2026-11-17" }, NOW);
   const hosts = new Set(snapshot.series.filter((item) => item.metric === "host_requests").map((item) => item.dimensions.host));
   assert.equal(hosts.size, 12);
-  assert.ok(hosts.has("(other unmapped)") && hosts.has("app.example.net") && hosts.has("u12.example.com") && hosts.has("u03.example.com"));
-  assert.ok(!hosts.has("u01.example.com") && !hosts.has("u02.example.com"));
+  assert.ok(hosts.has("(other unmapped)") && hosts.has("app.example.net") && hosts.has("u12.example.net") && hosts.has("u03.example.net"));
+  assert.ok(!hosts.has("u01.example.net") && !hosts.has("u02.example.net"));
   const other = find(snapshot, "host_requests", { host: "(other unmapped)" });
   assert.equal(other.dimensions.project, "unmapped");
   assert.equal(pointsByFrom(other).get("2026-11-16").value, 3);

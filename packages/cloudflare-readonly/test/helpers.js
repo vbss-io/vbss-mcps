@@ -51,7 +51,9 @@ export function makeFetch(route) {
   return { fetchImpl, calls };
 }
 
-export function makeContext(route, { zones, accountId = null, hosts = [], r2Buckets = [], restToken } = {}) {
+export const ALL_FEATURES = { security: true, certificates: true, subscriptions: true };
+
+export function makeContext(route, { zones, accountId = null, hosts = [], r2Buckets = [], restToken, features = {} } = {}) {
   const { fetchImpl, calls } = makeFetch(route);
   const delays = [];
   const sleep = async (ms) => {
@@ -63,6 +65,14 @@ export function makeContext(route, { zones, accountId = null, hosts = [], r2Buck
     accountId,
     hosts,
     r2Buckets,
+    features: {
+      hosts: hosts.length > 0,
+      r2: accountId !== null,
+      security: false,
+      certificates: false,
+      subscriptions: false,
+      ...features,
+    },
     zones: zones ?? [
       { zoneTag: ZONE_A, project: "alpha" },
       { zoneTag: ZONE_B, project: "beta" },
@@ -205,8 +215,48 @@ export function featureRoute(data = {}) {
     if (call.path.endsWith("/subscriptions")) return resolve(call, "accountSubscriptions", [], restOk);
     if (call.path.endsWith("/r2/metrics")) return resolve(call, "r2Metrics", { standard: {} }, restOk);
     if (call.path.startsWith("/zones/")) {
-      return restOk({ id: call.path.split("/")[2], name: "example.test", status: "active", plan: { name: "Free" } });
+      return resolve(call, "zone", { id: call.path.split("/")[2], name: "example.net", status: "active", plan: { name: "Free" } }, restOk);
     }
     throw new Error(`unexpected ${call.method} ${call.path}`);
   };
+}
+
+const HUB_ISO = /^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+function hubIso(value, path) {
+  assert.ok(typeof value === "string" && HUB_ISO.test(value) && !Number.isNaN(Date.parse(value)), `${path} must be an ISO date`);
+}
+
+export function hubParseHealth(value) {
+  assert.equal(value.contractVersion, 1);
+  assert.equal(typeof value.ok, "boolean");
+  hubIso(value.checkedAt, "checkedAt");
+  assert.ok(["valid", "expiring", "expired", "unknown"].includes(value.credential.state));
+  if (value.credential.expiresAt !== null) hubIso(value.credential.expiresAt, "credential.expiresAt");
+  for (const key of ["from", "to"]) if (value.coverage[key] !== null) hubIso(value.coverage[key], `coverage.${key}`);
+  if (value.latestDataAt !== null) hubIso(value.latestDataAt, "latestDataAt");
+  for (const [key, entry] of Object.entries(value.details)) {
+    assert.ok(entry === null || ["string", "boolean"].includes(typeof entry) || (typeof entry === "number" && Number.isFinite(entry)), `details.${key}`);
+  }
+  assert.ok(Array.isArray(value.problems) && value.problems.every((item) => typeof item === "string"));
+  return value;
+}
+
+export function hubParseSnapshot(value) {
+  assert.equal(value.contractVersion, 1);
+  hubIso(value.period.from, "period.from");
+  hubIso(value.period.to, "period.to");
+  hubIso(value.generatedAt, "generatedAt");
+  for (const item of value.series) {
+    assert.ok(item.metric.length > 0 && item.unit.length > 0);
+    for (const entry of Object.values(item.dimensions)) assert.equal(typeof entry, "string");
+    for (const point of item.points) {
+      hubIso(point.from, "point.from");
+      hubIso(point.to, "point.to");
+      assert.ok(point.value === null || Number.isFinite(point.value));
+      assert.ok(["complete", "partial", "unknown"].includes(point.completeness));
+    }
+  }
+  assert.ok(value.notes.every((note) => typeof note === "string"));
+  return value;
 }
