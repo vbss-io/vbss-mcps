@@ -22,22 +22,38 @@ function hasPersonalData(text) {
   return text.includes("@") || /https?:\/\/|www\./i.test(text) || /\d{6}/.test(text) || hasPhoneRun(text);
 }
 
-function looksLikeId(segment) {
-  if (segment.includes("@") || /\d{5}/.test(segment)) return true;
-  for (const run of segment.match(/[A-Za-z0-9]{16,}/g) ?? []) {
-    if (/[A-Za-z]/.test(run) && /\d/.test(run)) return true;
-  }
-  return false;
+const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*(?:\.(?:html|htm|php))?$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HEX_RUN = /[0-9a-f]{8}/i;
+const CONTROL = /[\u0000-\u001f\u007f]/;
+const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const MAX_SEGMENT_DIGITS = 4;
+const MAX_SEGMENT_LENGTH = 80;
+export const INVALID_PAGE = "(invalid page)";
+
+function digitCount(text) {
+  return text.replace(/\D/g, "").length;
 }
 
-const SEGMENT_OK = /^[A-Za-z0-9._~-]{1,80}$/;
-const CONTROL = /[\u0000-\u001f\u007f]/;
-export const INVALID_PAGE = "(invalid page)";
+function isSafeSlug(segment) {
+  return (
+    segment.length <= MAX_SEGMENT_LENGTH &&
+    SLUG.test(segment) &&
+    digitCount(segment) <= MAX_SEGMENT_DIGITS &&
+    !HEX_RUN.test(segment) &&
+    !UUID.test(segment)
+  );
+}
+
+function safeLabels(labels) {
+  return labels.every((label) => LABEL.test(label) && digitCount(label) <= MAX_SEGMENT_DIGITS);
+}
 
 function hostMatches(hostname, siteUrl) {
   if (siteUrl.startsWith("sc-domain:")) {
     const domain = siteUrl.slice("sc-domain:".length).toLowerCase();
-    return hostname === domain || hostname.endsWith(`.${domain}`);
+    if (hostname === domain) return true;
+    return hostname.endsWith("." + domain) && safeLabels(hostname.slice(0, -(domain.length + 1)).split("."));
   }
   try {
     return new URL(siteUrl).hostname.toLowerCase() === hostname;
@@ -54,8 +70,7 @@ function safeSegment(raw) {
     return ":seg";
   }
   if (CONTROL.test(decoded)) return ":seg";
-  if (looksLikeId(decoded)) return ":id";
-  return SEGMENT_OK.test(decoded) ? decoded : ":seg";
+  return isSafeSlug(decoded) ? decoded : ":id";
 }
 
 export function safePageUrl(value, siteUrl) {

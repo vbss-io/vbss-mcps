@@ -495,9 +495,11 @@ export async function collectOpportunities(ctx, site, windows, partialFrom) {
   }
   const queries = loaded.query.current;
   const queriesKnown = queries !== null && !queries.empty;
-  const suppressed = queriesKnown
-    ? [...queries.entities.values()].filter((entity) => usable(entity.impressions) && entity.impressions < settings.minImpressions).length
-    : null;
+  const queryList = queriesKnown ? [...queries.entities.values()] : [];
+  const suppressed =
+    queriesKnown && queryList.every((entity) => usable(entity.impressions))
+      ? queryList.filter((entity) => entity.impressions < settings.minImpressions).length
+      : null;
   out.push(series("suppressed_queries", "count", dims, [windowPoint(current, suppressed, queriesKnown ? completeness(queries) : "unknown")]));
   const pages = loaded.page.current;
   const pagesKnown = pages !== null && !pages.empty;

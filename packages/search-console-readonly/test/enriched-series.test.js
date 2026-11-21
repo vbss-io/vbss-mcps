@@ -13,7 +13,7 @@ import {
   summarizePositionBuckets,
 } from "../src/analytics.js";
 import { collectSourceSnapshot } from "../src/source.js";
-import { createGlobMatcher } from "../src/glob.js";
+import { createGlobMatcher, matchSegments } from "../src/glob.js";
 import { createEnv, jsonResponse, TEST_TOKEN } from "./helpers.js";
 
 const glob = (pattern) => createGlobMatcher([pattern], "g");
@@ -563,7 +563,44 @@ test("missing fields make brand, group, bucket and mover aggregates unknown inst
   assert.equal(find(snapshot, "impressions_by_position_bucket", { positionBucket: "4-10" }).points[0].value, null);
   assert.equal(find(snapshot, "movers_up", { entity: "query" }).points[0].value, null);
   assert.equal(find(snapshot, "opportunity_queries", { project: "acme-site" }).points[0].value, null);
-  assert.equal(find(snapshot, "suppressed_queries", { project: "acme-site" }).points[0].value, 0);
+  const suppressed = find(snapshot, "suppressed_queries", { project: "acme-site" }).points[0];
+  assert.deepEqual([suppressed.value, suppressed.completeness], [null, "unknown"]);
+});
+
+test("unreadable metric values make the row and its aggregates unknown", async () => {
+  const bad = (fields) => ({ keys: [], clicks: 1, impressions: 2, ctr: 0.5, position: 3, ...fields });
+  for (const fields of [{ clicks: "7" }, { impressions: -1 }, { ctr: 1.5 }, { position: 0 }, { clicks: Infinity }]) {
+    const env = make({}, async () => ({ rows: [bad(fields)] }));
+    const snapshot = await collectSourceSnapshot(env.ctx, { from: "2026-10-01", to: "2026-10-31" });
+    const unknown = snapshot.series.filter((entry) => entry.points[0].value === null && entry.points[0].completeness === "unknown");
+    assert.equal(unknown.length, 1, JSON.stringify(fields));
+  }
+});
+
+test("the glob matcher agrees with a reference implementation and stays linear in the path", () => {
+  const reference = (pattern, segments) => {
+    if (pattern.length === 0) return segments.length === 0;
+    if (pattern[0] === "**") return reference(pattern.slice(1), segments) || (segments.length > 0 && reference(pattern, segments.slice(1)));
+    if (segments.length === 0) return false;
+    const regex = new RegExp("^" + pattern[0].split("*").map((part) => part.replace(/[.]/g, "\.")).join("[^/]*") + "$");
+    return regex.test(segments[0]) && reference(pattern.slice(1), segments.slice(1));
+  };
+  const parts = ["a", "b", "ab", "*", "a*", "*b", "**"];
+  let seed = 7;
+  const next = (limit) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed % limit;
+  };
+  for (let round = 0; round < 3000; round++) {
+    const pattern = Array.from({ length: next(5) }, () => parts[next(parts.length)]);
+    const segments = Array.from({ length: next(6) }, () => ["a", "b", "ab", "aab", "ba"][next(5)]);
+    assert.equal(matchSegments(pattern, segments), reference(pattern, segments), JSON.stringify([pattern, segments]));
+  }
+  const segments = Array.from({ length: 100000 }, (_, index) => (index % 2 ? "a" : "b"));
+  const started = process.hrtime.bigint();
+  assert.equal(matchSegments(["**", "a", "**", "a", "**", "a", "**", "c"], segments), false);
+  assert.equal(matchSegments(["**", "b", "**", "a", "**", "a"], segments), true);
+  assert.ok(Number(process.hrtime.bigint() - started) / 1e6 < 2000);
 });
 
 test("non finite sums become unknown", async () => {

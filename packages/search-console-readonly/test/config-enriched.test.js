@@ -13,7 +13,7 @@ import {
 } from "../src/config.js";
 import { compileGlob, createGlobMatcher, MAX_GLOB_LENGTH } from "../src/glob.js";
 import { MAX_REDACTED_LENGTH, pagePath, redactQuery, resolveQueryTextMode, stripPageUrl } from "../src/pii.js";
-import { errorClass, median, numberOf, sortedDimensions } from "../src/util.js";
+import { countOf, errorClass, int64Of, median, numberOf, positionOf, ratioOf, sortedDimensions } from "../src/util.js";
 
 const SITES = [
   { siteUrl: "https://www.acme.test/", project: "acme-site" },
@@ -216,8 +216,17 @@ test("util helpers classify errors without free text and compute medians", () =>
   assert.equal(median([]), null);
   assert.equal(median([3, 1, 2]), 2);
   assert.equal(median([4, 1, 2, 3]), 2.5);
-  assert.equal(numberOf("12"), 12);
-  assert.equal(numberOf(""), null);
-  assert.equal(numberOf("x"), null);
+  assert.equal(numberOf(12), 12);
+  for (const bad of ["12", "", "x", NaN, Infinity, -Infinity, null, undefined, {}, [], true]) assert.equal(numberOf(bad), null, String(bad));
+  assert.equal(countOf(0), 0);
+  assert.equal(countOf(-1), null);
+  assert.equal(ratioOf(0.5), 0.5);
+  assert.equal(ratioOf(1.01), null);
+  assert.equal(ratioOf(-0.1), null);
+  assert.equal(positionOf(1), 1);
+  assert.equal(positionOf(0.5), null);
+  assert.equal(int64Of("120"), 120);
+  assert.equal(int64Of(7), 7);
+  for (const bad of ["-1", "1.5", "1e3", "x", "1234567890123456", 1.5, -2, null, undefined, {}]) assert.equal(int64Of(bad), null, String(bad));
   assert.equal(sortedDimensions({ b: "2", a: "1" }), '{"a":"1","b":"2"}');
 });

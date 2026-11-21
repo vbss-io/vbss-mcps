@@ -47,28 +47,20 @@ function matchSegment(pattern, text) {
 }
 
 export function matchSegments(pattern, segments) {
-  let p = 0;
-  let t = 0;
-  let star = -1;
-  let mark = 0;
-  while (t < segments.length) {
-    if (p < pattern.length && pattern[p] === GLOBSTAR) {
-      star = p;
-      p += 1;
-      mark = t;
-    } else if (p < pattern.length && matchSegment(pattern[p], segments[t])) {
-      p += 1;
-      t += 1;
-    } else if (star !== -1) {
-      p = star + 1;
-      mark += 1;
-      t = mark;
+  const size = segments.length;
+  let next = new Array(size + 1).fill(false);
+  next[size] = true;
+  for (let p = pattern.length - 1; p >= 0; p--) {
+    const row = new Array(size + 1).fill(false);
+    if (pattern[p] === GLOBSTAR) {
+      row[size] = next[size];
+      for (let t = size - 1; t >= 0; t--) row[t] = next[t] || row[t + 1];
     } else {
-      return false;
+      for (let t = size - 1; t >= 0; t--) row[t] = next[t + 1] && matchSegment(pattern[p], segments[t]);
     }
+    next = row;
   }
-  while (p < pattern.length && pattern[p] === GLOBSTAR) p += 1;
-  return p === pattern.length;
+  return next[0];
 }
 
 export function createGlobMatcher(globs, label) {

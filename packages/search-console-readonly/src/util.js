@@ -60,9 +60,27 @@ export function compareStrings(a, b) {
 }
 
 export function numberOf(value) {
-  if (value === undefined || value === null || value === "") return null;
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function ratioOf(value) {
+  const number = numberOf(value);
+  return number !== null && number >= 0 && number <= 1 ? number : null;
+}
+
+export function countOf(value) {
+  const number = numberOf(value);
+  return number !== null && number >= 0 ? number : null;
+}
+
+export function positionOf(value) {
+  const number = numberOf(value);
+  return number !== null && number >= 1 ? number : null;
+}
+
+export function int64Of(value) {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  return typeof value === "string" && /^\d{1,15}$/.test(value) ? Number(value) : null;
 }
 
 export function errorClass(error, resource) {

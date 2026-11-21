@@ -1,6 +1,6 @@
 import { siteUrlPath } from "./gsc.js";
 import { safeContentType, safeSitemapPath } from "./pii.js";
-import { compareStrings, errorClass, numberOf } from "./util.js";
+import { compareStrings, errorClass, int64Of } from "./util.js";
 
 export const MAX_CHILD_SITEMAPS = 20;
 const HOUR_MS = 3600000;
@@ -51,8 +51,8 @@ export async function collectSitemaps(ctx, site, today) {
     seen.add(sitemap);
     const dims = { project: site.project, sitemap };
     series.push(
-      { metric: "sitemap_errors", unit: "count", dimensions: dims, points: [point(today, numberOf(entry.errors))] },
-      { metric: "sitemap_warnings", unit: "count", dimensions: dims, points: [point(today, numberOf(entry.warnings))] },
+      { metric: "sitemap_errors", unit: "count", dimensions: dims, points: [point(today, int64Of(entry.errors))] },
+      { metric: "sitemap_warnings", unit: "count", dimensions: dims, points: [point(today, int64Of(entry.warnings))] },
       { metric: "sitemap_age_since_download", unit: "hours", dimensions: dims, points: [point(today, ageHours(entry.lastDownloaded, nowMs))] },
       {
         metric: "sitemap_pending",
@@ -71,7 +71,7 @@ export async function collectSitemaps(ctx, site, today) {
         metric: "sitemap_submitted_urls",
         unit: "urls",
         dimensions: { ...dims, contentType },
-        points: [point(today, numberOf(content.submitted))],
+        points: [point(today, int64Of(content.submitted))],
       });
     }
   }

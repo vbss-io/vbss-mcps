@@ -1,7 +1,7 @@
 import { normalizeSiteUrl, settingsOf, SEARCH_TYPES } from "./config.js";
 import { addDays, formatDay, parseRange } from "./dates.js";
 import { INVALID, isIsoDay, redactQuery, resolveQueryTextMode, safeCountry, safeDay, safeDevice, safePageUrl } from "./pii.js";
-import { numberOf } from "./util.js";
+import { countOf, positionOf, ratioOf } from "./util.js";
 
 export const ALLOWED_DIMENSIONS = ["query", "page", "date", "country", "device"];
 export const DATA_STATES = ["final", "all"];
@@ -113,10 +113,10 @@ export async function fetchSearchRows(
     for (const row of batch) {
       rows.push({
         keys: dimensions.map((_, index) => row.keys?.[index] ?? ""),
-        clicks: numberOf(row.clicks),
-        impressions: numberOf(row.impressions),
-        ctr: numberOf(row.ctr),
-        position: numberOf(row.position),
+        clicks: countOf(row.clicks),
+        impressions: countOf(row.impressions),
+        ctr: ratioOf(row.ctr),
+        position: positionOf(row.position),
       });
     }
     startRow += batch.length;
