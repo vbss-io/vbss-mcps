@@ -1,4 +1,4 @@
-import { defaultSleep, messageOf, parseRetryAfter, redact, withRetry } from "./util.js";
+import { defaultSleep, parseRetryAfter, statusClass, withRetry } from "./util.js";
 
 export const BASE_URL = "https://api.vercel.com";
 export const POST_ALLOWLIST = new Set(["/v2/observability/query"]);
@@ -20,7 +20,7 @@ export function isAuthError(error) {
 }
 
 export function isExpiredCredential(error) {
-  return isAuthError(error) && (error.invalidToken === true || /expired/i.test(error.message));
+  return isAuthError(error) && (error.invalidToken === true || /expired/i.test(error.code ?? ""));
 }
 
 function retryDelay(headers) {
@@ -88,7 +88,7 @@ export function createClient({ token, teamId = null, fetchImpl = globalThis.fetc
     try {
       response = await fetchImpl(url.toString(), init);
     } catch (error) {
-      throw new VercelApiError(`request failed: ${messageOf(error, secrets)}`);
+      throw new VercelApiError("network error");
     }
     let payload = null;
     let text = "";
@@ -99,12 +99,12 @@ export function createClient({ token, teamId = null, fetchImpl = globalThis.fetc
       if (error instanceof SyntaxError) {
         payload = null;
       } else {
-        throw new VercelApiError(`failed to read response: ${messageOf(error, secrets)}`, { status: response.status });
+        throw new VercelApiError("network error");
       }
     }
     if (!response.ok) {
-      const detail = payload?.error?.message ?? (response.statusText || "request failed");
-      throw new VercelApiError(`HTTP ${response.status}: ${redact(detail, secrets)}`, {
+      const label = statusClass(response.status);
+      throw new VercelApiError(label.startsWith("vercel error") ? label : `HTTP ${response.status}: ${label}`, {
         status: response.status,
         code: payload?.error?.code ?? null,
         invalidToken: payload?.error?.invalidToken === true,

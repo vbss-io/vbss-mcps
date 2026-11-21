@@ -122,17 +122,20 @@ async function eventSeries(client, entry, projectId, windows, today, windowStart
     const since = maxDay(window.from, windowStart);
     const until = minDay(window.to, today);
     const counts = new Map();
+    let saturated = false;
     if (since <= until) {
-      for (const row of await aggregate(client, EVENTS_AGGREGATE_PATH, projectId, "eventName", since, until, TOP_EVENTS)) {
+      const rows = await aggregate(client, EVENTS_AGGREGATE_PATH, projectId, "eventName", since, until, TOP_EVENTS);
+      saturated = rows.length >= TOP_EVENTS;
+      for (const row of rows) {
         const name = eventName(row?.eventName);
         const count = numberOrNull(row?.count);
         if (name !== null && count !== null) counts.set(name, (counts.get(name) ?? 0) + count);
       }
     }
-    perWindow.push(counts);
+    perWindow.push({ counts, saturated });
   }
   const totals = new Map();
-  for (const counts of perWindow) {
+  for (const { counts } of perWindow) {
     for (const [name, count] of counts) totals.set(name, (totals.get(name) ?? 0) + count);
   }
   const names = [...totals.entries()]
@@ -147,9 +150,32 @@ async function eventSeries(client, entry, projectId, windows, today, windowStart
       const base = { from: window.from, to: window.to };
       if (window.to < windowStart || window.from > today) return { ...base, value: null, completeness: "unknown" };
       const partial = window.from !== window.monthStart || window.to !== window.monthEnd || window.to >= today || window.from < windowStart;
-      return { ...base, value: perWindow[index].get(name) ?? 0, completeness: partial ? "partial" : "complete" };
+      const { counts, saturated } = perWindow[index];
+      if (!counts.has(name) && saturated) return { ...base, value: null, completeness: "unknown" };
+      return { ...base, value: counts.get(name) ?? 0, completeness: partial ? "partial" : "complete" };
     }),
   }));
+}
+
+export function unknownWebAnalyticsSeries(entry, range, windows) {
+  const monthly = (metric, unit) => ({
+    metric,
+    unit,
+    dimensions: buildDimensions(entry),
+    points: windows.map((window) => ({ from: window.from, to: window.to, value: null, completeness: "unknown" })),
+  });
+  const daily = (metric, unit) => ({
+    metric,
+    unit,
+    dimensions: buildDimensions(entry),
+    points: daysInRange(range.from, range.to).map((day) => ({ from: day, to: day, value: null, completeness: "unknown" })),
+  });
+  return [
+    monthly("page_views", "pageviews"),
+    monthly("visitors", "visitors"),
+    daily("page_views_daily", "pageviews"),
+    daily("visitors_daily", "visitors"),
+  ];
 }
 
 export async function collectWebAnalyticsSeries({ client, entry, projectId, range, windows, today, windowStart, notes }) {
@@ -162,7 +188,7 @@ export async function collectWebAnalyticsSeries({ client, entry, projectId, rang
     ];
   } catch (error) {
     notes.push(`${label}: web analytics unavailable: ${errorClass(error, "web analytics")}`);
-    return [];
+    return unknownWebAnalyticsSeries(entry, range, windows);
   }
   try {
     series.push(...(await eventSeries(client, entry, projectId, windows, today, windowStart)));

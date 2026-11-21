@@ -30,6 +30,12 @@ function billingRoute(rows = ROWS, overrides = {}) {
   };
 }
 
+function assertUnknownCosts(snapshot) {
+  const costs = snapshot.series.filter((item) => item.metric.startsWith("cost_"));
+  assert.deepEqual(costs.map((item) => item.metric).sort(), ["cost_billed", "cost_billed", "cost_effective", "cost_effective"]);
+  assert.ok(costs.every((item) => item.points.every((point) => point.value === null && point.completeness === "unknown")));
+}
+
 function find(snapshot, metric, project, extra = {}) {
   return snapshot.series.find(
     (item) => item.metric === metric && item.dimensions.project === project && Object.entries(extra).every(([k, v]) => item.dimensions[k] === v)
@@ -103,24 +109,24 @@ test("a range before today does not ask for future charges and later months are 
   assert.deepEqual(points.map((point) => point.completeness), ["complete", "partial", "unknown"]);
 });
 
-test("billing that the plan or role does not allow adds a class note and no series", async () => {
+test("billing that the plan or role does not allow adds a class note and unknown cost series", async () => {
   for (const [status, expected] of [
     [403, /billing unavailable: permission denied \(billing\)/],
-    [402, /plan does not include \(billing\)/],
+    [402, /plan required \(billing\)/],
     [404, /not found \(billing\)/],
   ]) {
     const ctx = context(billingRoute(ROWS, { [CHARGES_PATH]: () => vercelFail(status, `hobby has no billing ${TOKEN}`) }));
     const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
-    assert.equal(snapshot.series.some((item) => item.metric.startsWith("cost_")), false);
+    assertUnknownCosts(snapshot);
     assert.ok(snapshot.notes.some((note) => expected.test(note)));
     assert.ok(!JSON.stringify(snapshot).includes("hobby has no billing"));
     assert.ok(!JSON.stringify(snapshot).includes(TOKEN));
   }
 });
 
-test("an empty charge stream is reported instead of a series of zeros", async () => {
+test("an empty charge stream is reported with unknown costs instead of zeros", async () => {
   const snapshot = await collectSourceSnapshot(context(billingRoute([])), RANGE, NOW);
-  assert.equal(snapshot.series.some((item) => item.metric.startsWith("cost_")), false);
+  assertUnknownCosts(snapshot);
   assert.ok(snapshot.notes.some((note) => /no charge rows returned/.test(note)));
 });
 
@@ -129,6 +135,8 @@ test("a stream over the row cap is flagged and its rows are ignored when invalid
   const ctx = context((call) => (call.path === CHARGES_PATH ? flood : billingRoute()(call)), { projects: [{ key: "web-app", project: "alpha" }] });
   const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
   assert.ok(snapshot.notes.some((note) => /truncated at the row cap/.test(note)));
+  assert.ok(find(snapshot, "cost_billed", "alpha").points.every((point) => point.completeness === "partial"));
+  assert.ok(find(snapshot, "cost_effective", "alpha").points.every((point) => point.completeness === "partial"));
   assert.ok(snapshot.notes.some((note) => /200000 charge rows without a valid date or cost were ignored/.test(note)));
 });
 

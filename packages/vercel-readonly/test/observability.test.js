@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  aggregationFor,
   buildQueryBody,
   GRANULARITY_SHAPES,
   METRICS,
@@ -8,13 +9,24 @@ import {
   parseObservabilityRows,
   probeObservability,
   QUERY_PATH,
+  REJECTION_TTL_MS,
   resolveOwnerId,
 } from "../src/observability.js";
-import { collectSourceSnapshot } from "../src/source.js";
+import { collectSourceHealth, collectSourceSnapshot } from "../src/source.js";
 import { assertSnapshotShape, healthyRoute, json, makeContext, NOW, TEAM, TOKEN, vercelFail } from "./helpers.js";
 
 const RANGE = { from: "2026-10-10", to: "2026-11-18" };
 const ONE_PROJECT = [{ key: "web-app", project: "alpha" }];
+const DAILY = { bucketSeconds: 86400 };
+const ALL_METRICS = [
+  "fast_data_transfer_out",
+  "function_errors_5xx",
+  "function_invocations",
+  "web_vitals_cls_p75",
+  "web_vitals_inp_p75_ms",
+  "web_vitals_lcp_p75_ms",
+  "web_vitals_ttfb_p75_ms",
+];
 
 function valueFor(body, day) {
   if (body.metric.includes("function_invocation") && /httpStatus/.test(body.filter ?? "")) return day === "2026-11-17" ? 2 : undefined;
@@ -34,9 +46,10 @@ function rowsFor(body) {
   return rows;
 }
 
-function acceptedShape(body, { granularity = { days: 1 }, countAggregation = "count" } = {}) {
+function acceptedShape(body, { granularity = DAILY, countAggregation = "sum" } = {}) {
   if (JSON.stringify(body.granularity) !== JSON.stringify(granularity)) return false;
-  if (/function_invocation\.count|fdt_out_bytes/.test(body.metric)) return body.aggregation === countAggregation;
+  if (/fdt_out_bytes/.test(body.metric)) return body.aggregation === "sum";
+  if (/function_invocation\.count/.test(body.metric)) return body.aggregation === countAggregation;
   return body.aggregation === "p75";
 }
 
@@ -59,24 +72,28 @@ function context(route, extra = {}) {
   return makeContext(route, { projects: ONE_PROJECT, features: new Set(["observability"]), ...extra });
 }
 
+function obsSeries(snapshot) {
+  return snapshot.series.filter((item) => ALL_METRICS.includes(item.metric));
+}
+
 function find(snapshot, metric) {
   return snapshot.series.find((item) => item.metric === metric);
+}
+
+function assertAllUnknown(series) {
+  assert.ok(series.points.length > 0);
+  assert.ok(series.points.every((point) => point.value === null && point.completeness === "unknown"), series.metric);
 }
 
 test("snapshot detects the request shape and builds daily series per project", async () => {
   const ctx = context(obsRoute(), { teamId: TEAM });
   const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
   assertSnapshotShape(snapshot);
-  const names = snapshot.series.filter((item) => item.metric.startsWith("function_") || item.metric.startsWith("fast_") || item.metric.startsWith("web_vitals")).map((item) => item.metric).sort();
-  assert.deepEqual(names, [
-    "fast_data_transfer_out",
-    "function_errors_5xx",
-    "function_invocations",
-    "web_vitals_cls_p75",
-    "web_vitals_inp_p75_ms",
-    "web_vitals_lcp_p75_ms",
-    "web_vitals_ttfb_p75_ms",
-  ]);
+  const names = snapshot.series
+    .filter((item) => item.metric.startsWith("function_") || item.metric.startsWith("fast_") || item.metric.startsWith("web_vitals"))
+    .map((item) => item.metric)
+    .sort();
+  assert.deepEqual(names, ALL_METRICS);
   assert.deepEqual(find(snapshot, "function_invocations").dimensions, { project: "alpha", vercelProject: "web-app" });
   const day = (metric, date) => find(snapshot, metric).points.find((point) => point.from === date);
   assert.deepEqual(day("function_invocations", "2026-11-17"), { from: "2026-11-17", to: "2026-11-17", value: 100, completeness: "complete" });
@@ -90,11 +107,11 @@ test("snapshot detects the request shape and builds daily series per project", a
   assert.equal(find(snapshot, "web_vitals_cls_p75").unit, "score");
   assert.deepEqual(day("web_vitals_inp_p75_ms", "2026-11-17"), { from: "2026-11-17", to: "2026-11-17", value: null, completeness: "unknown" });
   assert.deepEqual(day("web_vitals_lcp_p75_ms", "2026-11-15"), { from: "2026-11-15", to: "2026-11-15", value: null, completeness: "unknown" });
-  assert.deepEqual(observabilityShape(ctx.client), { granularity: { days: 1 }, countAggregation: "count" });
+  assert.deepEqual(observabilityShape(ctx.client), { granularity: DAILY, countAggregation: "sum" });
   assert.ok(snapshot.notes.some((note) => /observability: production data, UTC days, 30-day retention/.test(note)));
 });
 
-test("only the observability query path is ever POSTed and the body carries scope, filter and UTC buckets", async () => {
+test("only the observability query path is ever POSTed and the body carries scope, filter, daily granularity and UTC buckets", async () => {
   const ctx = context(obsRoute(), { teamId: TEAM });
   await collectSourceSnapshot(ctx, RANGE, NOW);
   const posts = ctx.calls.filter((call) => call.method === "POST");
@@ -102,6 +119,7 @@ test("only the observability query path is ever POSTed and the body carries scop
   assert.ok(posts.every((call) => call.path === QUERY_PATH));
   assert.ok(ctx.calls.filter((call) => call.method !== "POST").every((call) => call.method === "GET"));
   assert.ok(posts.every((call) => call.query.teamId === TEAM));
+  assert.ok(posts.every((call) => JSON.stringify(call.body.granularity) === JSON.stringify(DAILY)));
   const errors = posts.find((call) => /httpStatus ge 500/.test(call.body.filter ?? ""));
   assert.equal(errors.body.filter, "environment eq 'production' and httpStatus ge 500");
   assert.deepEqual(errors.body.scope, { ownerId: TEAM, projectIds: ["prj_web-app"] });
@@ -111,66 +129,103 @@ test("only the observability query path is ever POSTed and the body carries scop
   const speed = posts.find((call) => call.body.metric === "vercel.speed_insights.lcp_ms" && call.body.startTime === "2026-10-19T00:00:00.000Z");
   assert.equal("filter" in speed.body, false);
   assert.equal(speed.body.aggregation, "p75");
-  assert.equal(posts.some((call) => /^(events|visitor|ip|user)/i.test(JSON.stringify(call.body.groupBy ?? ""))), false);
+  const bytes = posts.filter((call) => call.body.metric === "vercel.request.fdt_out_bytes");
+  assert.ok(bytes.length > 0 && bytes.every((call) => call.body.aggregation === "sum"));
+  assert.equal(posts.some((call) => "groupBy" in call.body), false);
 });
 
-test("the request shape probe walks the candidate granularities and aggregations until one answers", async () => {
-  const ctx = context(obsRoute());
+test("the request shape probe tries the documented daily granularity with each count aggregation until one answers", async () => {
+  assert.deepEqual(GRANULARITY_SHAPES, [DAILY]);
+  const ctx = context(obsRoute({ shape: { countAggregation: "count" } }));
   await collectSourceSnapshot(ctx, RANGE, NOW);
   const probes = ctx.calls.filter((call) => call.method === "POST" && call.body.metric === "vercel.function_invocation.count" && call.body.startTime === "2026-11-17T00:00:00.000Z");
-  assert.deepEqual(
-    probes.map((call) => [call.body.granularity, call.body.aggregation]),
-    [
-      [{ bucketSeconds: 86400 }, "sum"],
-      [{ bucketSeconds: 86400 }, "count"],
-      [{ days: 1 }, "sum"],
-      [{ days: 1 }, "count"],
-    ]
-  );
-  const other = context(obsRoute({ shape: { granularity: { bucketSeconds: 86400 }, countAggregation: "sum" } }));
+  assert.deepEqual(probes.map((call) => [call.body.granularity, call.body.aggregation]), [[DAILY, "sum"], [DAILY, "count"]]);
+  const other = context(obsRoute());
   const snapshot = await collectSourceSnapshot(other, RANGE, NOW);
-  assert.deepEqual(observabilityShape(other.client), { granularity: GRANULARITY_SHAPES[0], countAggregation: "sum" });
+  assert.deepEqual(observabilityShape(other.client), { granularity: DAILY, countAggregation: "sum" });
   assert.equal(find(snapshot, "function_invocations").points.find((point) => point.from === "2026-11-17").value, 100);
+  assert.equal(find(snapshot, "fast_data_transfer_out").points.find((point) => point.from === "2026-11-17").value, 5000);
 });
 
-test("a plan without Observability Plus keeps the Speed Insights series and reports the core class", async () => {
+test("bytes never fall back to the count aggregation: they are unavailable when only count was accepted", async () => {
+  const ctx = context(obsRoute({ shape: { countAggregation: "count" } }));
+  const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
+  assert.deepEqual(observabilityShape(ctx.client), { granularity: DAILY, countAggregation: "count" });
+  assert.equal(find(snapshot, "function_invocations").points.find((point) => point.from === "2026-11-17").value, 100);
+  assertAllUnknown(find(snapshot, "fast_data_transfer_out"));
+  assert.ok(snapshot.notes.includes("web-app/alpha: fast_data_transfer_out unavailable: sum aggregation not accepted (observability)"));
+  const bytesPosts = ctx.calls.filter((call) => call.method === "POST" && call.body.metric === "vercel.request.fdt_out_bytes");
+  assert.equal(bytesPosts.length, 0);
+});
+
+test("a plan without Observability Plus keeps the Speed Insights series and emits the core series as unknown", async () => {
   const route = obsRoute({ gate: { core: () => vercelFail(402, `needs plus ${TOKEN}`, { code: "payment_required" }) } });
   const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
   assertSnapshotShape(snapshot);
-  assert.equal(snapshot.series.some((item) => item.metric.startsWith("function_")), false);
-  assert.ok(find(snapshot, "web_vitals_lcp_p75_ms"));
-  assert.ok(snapshot.notes.includes("observability core metrics unavailable: plan does not include (observability core)"));
+  for (const metric of ["function_invocations", "function_errors_5xx", "fast_data_transfer_out"]) assertAllUnknown(find(snapshot, metric));
+  assert.equal(find(snapshot, "web_vitals_lcp_p75_ms").points.find((point) => point.from === "2026-11-17").value, 1800);
+  assert.ok(snapshot.notes.includes("observability core metrics unavailable: plan required (observability core)"));
   assert.ok(!JSON.stringify(snapshot).includes("needs plus"));
   assert.ok(!JSON.stringify(snapshot).includes(TOKEN));
 });
 
-test("a plan without any observability access reports both groups unavailable and no series", async () => {
+test("a plan without any observability access emits every series as unknown and reports both groups", async () => {
   for (const status of [403, 404, 401]) {
     const gate = { core: () => vercelFail(status, "no"), speed: () => vercelFail(status, "no") };
     const ctx = context(obsRoute({ gate }));
     const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
-    assert.equal(snapshot.series.some((item) => item.metric.startsWith("web_vitals") || item.metric.startsWith("function_")), false);
+    assertSnapshotShape(snapshot);
+    assert.deepEqual(obsSeries(snapshot).map((item) => item.metric).sort(), ALL_METRICS);
+    for (const series of obsSeries(snapshot)) assertAllUnknown(series);
     assert.equal(snapshot.notes.filter((note) => /observability (core|speed) metrics unavailable/.test(note)).length, 2);
     assert.equal(ctx.calls.filter((call) => call.method === "POST").length, 2);
     assert.equal(observabilityShape(ctx.client), null);
+    assert.equal(snapshot.notes.some((note) => /production data, UTC days/.test(note)), false);
   }
 });
 
-test("an endpoint that rejects every candidate shape is reported as unrecognized, cleanly", async () => {
+test("an endpoint that rejects every candidate shape is reported as unrecognized and its series are unknown", async () => {
   const ctx = context(obsRoute({ shape: { granularity: { never: true } } }));
   const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
   assert.ok(snapshot.notes.includes("observability core metrics unavailable: unrecognized request shape (observability)"));
-  assert.equal(snapshot.series.length > 0, true);
-  assert.equal(snapshot.series.some((item) => item.metric.startsWith("web_vitals")), false);
-  assert.equal(ctx.calls.filter((call) => call.method === "POST").length, 12);
+  for (const series of obsSeries(snapshot)) assertAllUnknown(series);
+  assert.equal(obsSeries(snapshot).length, 7);
+  assert.equal(ctx.calls.filter((call) => call.method === "POST").length, 4);
+});
+
+test("a rejected shape is remembered for six hours so health and snapshots do not resend the probes", async () => {
+  const ctx = context(obsRoute({ shape: { granularity: { never: true } } }));
+  const posts = () => ctx.calls.filter((call) => call.method === "POST").length;
+  await collectSourceHealth(ctx, NOW);
+  assert.equal(posts(), 4);
+  const health = await collectSourceHealth(ctx, new Date(NOW.getTime() + 3600 * 1000));
+  await collectSourceSnapshot(ctx, RANGE, new Date(NOW.getTime() + 2 * 3600 * 1000));
+  assert.equal(posts(), 4);
+  assert.equal(health.details["capability.observability"], "unavailable: unrecognized request shape (observability)");
+  await collectSourceSnapshot(ctx, RANGE, new Date(NOW.getTime() + REJECTION_TTL_MS + 1000));
+  assert.equal(posts(), 8);
+  const other = context(obsRoute({ shape: { granularity: { never: true } } }));
+  await collectSourceSnapshot(other, RANGE, NOW);
+  assert.equal(other.calls.filter((call) => call.method === "POST").length, 4);
+});
+
+test("access and transient failures are not remembered as a rejected shape", async () => {
+  let status = 403;
+  const ctx = context(obsRoute({ overrides: { [QUERY_PATH]: () => vercelFail(status, "later") } }));
+  await collectSourceSnapshot(ctx, RANGE, NOW);
+  const first = ctx.calls.filter((call) => call.method === "POST").length;
+  assert.equal(first, 2);
+  status = 500;
+  await collectSourceSnapshot(ctx, RANGE, NOW);
+  assert.equal(ctx.calls.filter((call) => call.method === "POST").length, 4);
 });
 
 test("an answer that cannot be read as daily rows is reported as an unrecognized response", async () => {
   for (const body of [{ result: "x" }, { data: [{ timestamp: "never", value: 1 }] }, "text"]) {
     const route = obsRoute({ overrides: { [QUERY_PATH]: () => json(body) } });
     const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
-    assert.ok(snapshot.notes.some((note) => /unrecognized response shape \(observability\)/.test(note)), snapshot.notes.join("|"));
-    assert.equal(snapshot.series.some((item) => item.metric.startsWith("web_vitals")), false);
+    assert.ok(snapshot.notes.some((note) => /unrecognized response \(observability (core|speed)\)/.test(note)), snapshot.notes.join("|"));
+    for (const series of obsSeries(snapshot)) assertAllUnknown(series);
   }
 });
 
@@ -183,11 +238,9 @@ test("transient failures stop the probe without guessing other shapes", async ()
 });
 
 test("a metric that fails after detection becomes an unknown series with a class note", async () => {
-  let calls = 0;
   const route = obsRoute({
     overrides: {
       [QUERY_PATH]: (call) => {
-        calls += 1;
         if (call.body.startTime === "2026-10-19T00:00:00.000Z" && call.body.metric.endsWith("ttfb_ms")) return vercelFail(500, `boom ${TOKEN}`);
         return obsRoute()(call);
       },
@@ -195,10 +248,49 @@ test("a metric that fails after detection becomes an unknown series with a class
   });
   const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
   assertSnapshotShape(snapshot);
-  assert.ok(calls > 0);
-  assert.ok(find(snapshot, "web_vitals_ttfb_p75_ms").points.every((point) => point.value === null && point.completeness === "unknown"));
+  assertAllUnknown(find(snapshot, "web_vitals_ttfb_p75_ms"));
   assert.ok(snapshot.notes.includes("web-app/alpha: web_vitals_ttfb_p75_ms failed: vercel error 500 (observability)"));
   assert.ok(!JSON.stringify(snapshot).includes(TOKEN));
+});
+
+test("all rows of a day are summed for counts and bytes, never the last one", async () => {
+  const route = obsRoute({
+    overrides: {
+      [QUERY_PATH]: (call) => {
+        const body = call.body;
+        if (call.body.startTime === "2026-11-17T00:00:00.000Z" && call.body.endTime === "2026-11-18T00:00:00.000Z") return obsRoute()(call);
+        const hours = ["T00:00:00Z", "T06:00:00Z", "T12:00:00Z"].map((hour, index) => ({ timestamp: `2026-11-17${hour}`, [body.aggregation]: index + 1 }));
+        return json({ data: hours });
+      },
+    },
+  });
+  const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+  const day = (metric) => find(snapshot, metric).points.find((point) => point.from === "2026-11-17");
+  assert.deepEqual(day("function_invocations"), { from: "2026-11-17", to: "2026-11-17", value: 6, completeness: "complete" });
+  assert.equal(day("fast_data_transfer_out").value, 6);
+  assert.equal(day("function_errors_5xx").value, 6);
+});
+
+test("p75 vitals returned as sub-daily rows are unknown, never the last row, and noted", async () => {
+  const route = obsRoute({
+    overrides: {
+      [QUERY_PATH]: (call) => {
+        if (!call.body.metric.endsWith("lcp_ms") || call.body.startTime !== "2026-10-19T00:00:00.000Z") return obsRoute()(call);
+        return json({
+          data: [
+            { timestamp: "2026-11-16T00:00:00Z", p75: 1500 },
+            { timestamp: "2026-11-17T00:00:00Z", p75: 1000 },
+            { timestamp: "2026-11-17T12:00:00Z", p75: 9000 },
+          ],
+        });
+      },
+    },
+  });
+  const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+  const points = find(snapshot, "web_vitals_lcp_p75_ms").points;
+  assert.equal(points.find((point) => point.from === "2026-11-16").value, 1500);
+  assert.deepEqual(points.find((point) => point.from === "2026-11-17"), { from: "2026-11-17", to: "2026-11-17", value: null, completeness: "unknown" });
+  assert.ok(snapshot.notes.includes("web-app/alpha: web_vitals_lcp_p75_ms returned sub-daily rows for 1 day(s), those days are unknown"));
 });
 
 test("days older than the 30 day retention or in the future are unknown and cost no query", async () => {
@@ -214,14 +306,16 @@ test("days older than the 30 day retention or in the future are unknown and cost
   assert.equal(find(mixed, "function_invocations").points.find((point) => point.from === "2026-10-19").value, 0);
 });
 
-test("without a team the owner is the account id, and a missing id makes the feature unavailable", async () => {
+test("without a team the owner is the account id, and an unusable account makes every series unknown", async () => {
   const ctx = context(obsRoute());
   await collectSourceSnapshot(ctx, RANGE, NOW);
   assert.equal(ctx.calls.find((call) => call.method === "POST").body.scope.ownerId, "u1");
   const noId = context(obsRoute({ overrides: { "/v2/user": () => json({ user: { username: "x" } }) } }));
   const snapshot = await collectSourceSnapshot(noId, RANGE, NOW);
-  assert.ok(snapshot.notes.some((note) => /observability unavailable: vercel error 200 \(account\)|unrecognized response \(account\)/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /observability unavailable: unrecognized response \(account\)/.test(note)));
   assert.equal(noId.calls.some((call) => call.method === "POST"), false);
+  assert.deepEqual(obsSeries(snapshot).map((item) => item.metric).sort(), ALL_METRICS);
+  for (const series of obsSeries(snapshot)) assertAllUnknown(series);
   const denied = context(obsRoute({ overrides: { "/v2/user": () => vercelFail(403, "no") } }));
   const second = await collectSourceSnapshot(denied, RANGE, NOW);
   assert.ok(second.notes.includes("observability unavailable: permission denied (account)"));
@@ -240,33 +334,54 @@ test("projects that could not be resolved produce no observability call", async 
 test("parseObservabilityRows reads the usual envelopes, epoch timestamps and every value key", () => {
   const day = "2026-11-17";
   const ms = Date.parse(`${day}T00:00:00Z`);
+  const value = (response, aggregation, kind) => parseObservabilityRows(response, aggregation, kind).byDay.get(day);
   for (const envelope of [(rows) => rows, (rows) => ({ data: rows }), (rows) => ({ rows }), (rows) => ({ results: rows }), (rows) => ({ series: rows })]) {
-    assert.equal(parseObservabilityRows(envelope([{ timestamp: `${day}T00:00:00Z`, value: 7 }]), "sum").get(day), 7);
+    assert.equal(value(envelope([{ timestamp: `${day}T00:00:00Z`, value: 7 }]), "sum"), 7);
   }
-  assert.equal(parseObservabilityRows([{ time: ms, sum: 3 }], "sum").get(day), 3);
-  assert.equal(parseObservabilityRows([{ bucket: ms / 1000, count: 4 }], "count").get(day), 4);
-  assert.equal(parseObservabilityRows([{ timestamp: ms, p75: 9 }], "p75").get(day), 9);
-  assert.equal(parseObservabilityRows([{ timestamp: ms, other: 1 }], "sum").get(day), null);
-  assert.equal(parseObservabilityRows({ data: [] }, "sum").size, 0);
+  assert.equal(value([{ time: ms, sum: 3 }], "sum"), 3);
+  assert.equal(value([{ bucket: ms / 1000, count: 4 }], "count"), 4);
+  assert.equal(value([{ timestamp: ms, p75: 9 }], "p75", "p75"), 9);
+  assert.equal(value([{ timestamp: ms, other: 1 }], "sum"), null);
+  assert.equal(parseObservabilityRows({ data: [] }, "sum").byDay.size, 0);
   assert.throws(() => parseObservabilityRows({ nothing: true }, "sum"), /unrecognized response shape/);
   assert.throws(() => parseObservabilityRows([{ value: 1 }], "sum"), /unrecognized response shape/);
 });
 
+test("parseObservabilityRows sums a day for counts and refuses to merge percentiles", () => {
+  const rows = [
+    { timestamp: "2026-11-17T00:00:00Z", value: 1 },
+    { timestamp: "2026-11-17T08:00:00Z", value: 2 },
+    { timestamp: "2026-11-18T00:00:00Z", value: 5 },
+    { timestamp: "2026-11-19T00:00:00Z", value: 1 },
+    { timestamp: "2026-11-19T10:00:00Z" },
+  ];
+  const counts = parseObservabilityRows(rows, "sum", "count");
+  assert.deepEqual([...counts.byDay], [["2026-11-17", 3], ["2026-11-18", 5], ["2026-11-19", null]]);
+  assert.equal(counts.subDaily.size, 0);
+  const vitals = parseObservabilityRows(rows, "p75", "p75");
+  assert.deepEqual([...vitals.byDay], [["2026-11-17", null], ["2026-11-18", 5], ["2026-11-19", null]]);
+  assert.deepEqual([...vitals.subDaily], ["2026-11-17"]);
+});
+
 test("buildQueryBody maps the metric specs onto the documented body fields", () => {
-  const shape = { granularity: { days: 1 }, countAggregation: "sum" };
+  const shape = { granularity: DAILY, countAggregation: "count" };
   const count = METRICS.find((item) => item.name === "function_invocations");
+  const bytes = METRICS.find((item) => item.name === "fast_data_transfer_out");
   const vital = METRICS.find((item) => item.name === "web_vitals_lcp_p75_ms");
   const body = buildQueryBody({ ownerId: "team_x", projectId: "prj_a", spec: count, shape, from: "2026-11-01", to: "2026-11-02" });
   assert.deepEqual(body, {
     metric: "vercel.function_invocation.count",
     scope: { ownerId: "team_x", projectIds: ["prj_a"] },
-    aggregation: "sum",
+    aggregation: "count",
     filter: "environment eq 'production'",
-    granularity: { days: 1 },
+    granularity: DAILY,
     startTime: "2026-11-01T00:00:00.000Z",
     endTime: "2026-11-03T00:00:00.000Z",
     bucketTimezone: "UTC",
   });
+  assert.equal(aggregationFor(bytes, shape), "sum");
+  assert.equal(aggregationFor(vital, shape), "p75");
+  assert.equal(aggregationFor(count, { ...shape, countAggregation: "sum" }), "sum");
   assert.equal(buildQueryBody({ ownerId: "o", projectId: "p", spec: vital, shape, from: "2026-11-01", to: "2026-11-01" }).aggregation, "p75");
 });
 

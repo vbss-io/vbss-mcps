@@ -107,6 +107,7 @@ export async function collectDomainSeries({ client, resolved, today, now, notes 
       result = await inspectProjectDomains({ client, projectId: item.id ?? item.entry.key, certs: certResult.certs, cache, now });
     } catch (error) {
       notes.push(`${label}: domains unavailable: ${errorClass(error, "domains")}`);
+      series.push({ metric: "misconfigured_domains", unit: "domains", dimensions, points: [point(null)] });
       continue;
     }
     if (result.truncated) notes.push(`${label}: domain list truncated at ${MAX_DOMAINS} domains`);

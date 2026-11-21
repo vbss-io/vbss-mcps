@@ -113,7 +113,7 @@ export async function probeFeatures({ client, config, accountOk, plan, projectId
   if (pending("observability")) {
     try {
       const ownerId = await resolveOwnerId(client, config);
-      const probe = await probeObservability(client, { ownerId, projectId, today });
+      const probe = await probeObservability(client, { ownerId, projectId, today, now });
       facts["capability.observability"] = status(probe.core);
       facts["capability.speedInsights"] = status(probe.speed);
     } catch (error) {
@@ -252,7 +252,7 @@ function countPoints(windows, deployments, truncated, today) {
     const base = { from: window.from, to: window.to };
     const windowStart = Date.parse(`${window.from}T00:00:00.000Z`);
     const windowEnd = Date.parse(`${window.to}T23:59:59.999Z`);
-    if (truncated && coverageStart > windowEnd) {
+    if (window.from > today || (truncated && coverageStart > windowEnd)) {
       return { ...base, values: UNKNOWN_VALUES, codes: null, completeness: "unknown" };
     }
     const entry = stats.get(window.key) ?? emptyStats();
@@ -307,10 +307,10 @@ function seriesKey(series) {
     .sort((a, b) => (a[0] < b[0] ? -1 : 1))
     .map(([key, value]) => `${key}=${value}`)
     .join(",");
-  return `${series.dimensions.project}|${series.dimensions.vercelProject}|${series.metric} ${extra}`;
+  return `${series.dimensions.project}|${series.dimensions.vercelProject}|${series.metric}\u0000${extra}`;
 }
 
-async function accountPlan(client, config) {
+export async function accountPlan(client, config) {
   try {
     return (await checkAccount(client, config)).plan;
   } catch {
@@ -354,7 +354,7 @@ export async function collectSourceSnapshot({ client, config }, { from, to }, no
     }
   }
   if (features.has("observability")) {
-    series.push(...(await collectObservabilitySeries({ client, config, resolved, range, today, notes })));
+    series.push(...(await collectObservabilitySeries({ client, config, resolved, range, today, notes, now })));
   }
   series.sort((a, b) => {
     const keyA = seriesKey(a);

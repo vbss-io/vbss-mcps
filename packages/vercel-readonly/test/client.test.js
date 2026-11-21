@@ -65,8 +65,8 @@ test("an error thrown while reading the response body is wrapped and redacted", 
   await assert.rejects(client.get("/v2/user"), (error) => {
     assert.ok(error instanceof VercelApiError);
     assert.ok(!error.message.includes(TOKEN));
-    assert.match(error.message, /failed to read response/);
-    assert.equal(error.status, 200);
+    assert.equal(error.message, "network error");
+    assert.equal(error.status, null);
     return true;
   });
 });
@@ -122,16 +122,16 @@ test("network failures are wrapped and redacted", async () => {
   await assert.rejects(client.get("/v2/user"), (error) => {
     assert.ok(error instanceof VercelApiError);
     assert.ok(!error.message.includes(TOKEN));
-    assert.match(error.message, /request failed/);
+    assert.equal(error.message, "network error");
     return true;
   });
 });
 
-test("non-ok responses without a Vercel error body use the status text", async () => {
+test("non-ok responses carry only the status and a class, never the body or status text", async () => {
   const html = build(() => new Response("<html>bad gateway</html>", { status: 502, statusText: "Bad Gateway" }));
-  await assert.rejects(html.client.get("/v2/user"), /HTTP 502: Bad Gateway/);
+  await assert.rejects(html.client.get("/v2/user"), (error) => error.message === "vercel error 502" && error.status === 502);
   const empty = build(() => new Response("", { status: 500 }));
-  await assert.rejects(empty.client.get("/v2/user"), (error) => /HTTP 500: request failed/.test(error.message) && error.code === null);
+  await assert.rejects(empty.client.get("/v2/user"), (error) => error.message === "vercel error 500" && error.code === null);
 });
 
 test("ok responses that are not JSON fail", async () => {
@@ -142,9 +142,10 @@ test("ok responses that are not JSON fail", async () => {
 });
 
 test("isExpiredCredential needs an auth status and an invalid or expired signal", () => {
-  assert.equal(isExpiredCredential(new VercelApiError("Token expired", { status: 401 })), true);
+  assert.equal(isExpiredCredential(new VercelApiError("x", { status: 401, code: "token_expired" })), true);
+  assert.equal(isExpiredCredential(new VercelApiError("Token expired", { status: 401 })), false);
   assert.equal(isExpiredCredential(new VercelApiError("no access to team", { status: 403 })), false);
-  assert.equal(isExpiredCredential(new VercelApiError("expired", { status: 500 })), false);
+  assert.equal(isExpiredCredential(new VercelApiError("expired", { status: 500, code: "expired" })), false);
   assert.equal(isAuthError(undefined), false);
 });
 

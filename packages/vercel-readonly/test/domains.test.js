@@ -91,14 +91,16 @@ test("certificates that cannot be listed are reported and only the registrar gau
   assert.ok(!JSON.stringify(snapshot).includes(TOKEN));
 });
 
-test("unavailable project domains add a class note and no gauges", async () => {
+test("unavailable project domains add a class note and an unknown gauge", async () => {
   for (const [response, expected] of [
     [() => vercelFail(403, "private", { code: "forbidden" }), /domains unavailable: permission denied \(domains\)/],
     [() => vercelFail(404, "private", { code: "not_found" }), /not found \(domains\)/],
     [() => json({ domains: "nope" }), /unrecognized response \(domains\)/],
   ]) {
     const snapshot = await collectSourceSnapshot(context(domainsRoute({ "/v9/projects/prj_web-app/domains": response })), RANGE, NOW);
-    assert.equal(snapshot.series.some((item) => item.metric === "misconfigured_domains"), false);
+    const gauge = snapshot.series.find((item) => item.metric === "misconfigured_domains");
+    assert.deepEqual(gauge.points, [{ from: "2026-11-18", to: "2026-11-18", value: null, completeness: "unknown" }]);
+    assert.equal(snapshot.series.some((item) => item.metric.includes("days_to_expiry")), false);
     assert.ok(snapshot.notes.some((note) => expected.test(note)), snapshot.notes.join("|"));
     assert.ok(!JSON.stringify(snapshot).includes("private"));
   }

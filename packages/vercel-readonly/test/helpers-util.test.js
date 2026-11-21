@@ -59,9 +59,11 @@ test("sanitizeLabel keeps a safe subset and refuses empty or non-string values",
 test("errorClass names the failure class and resource without any API text or ids", () => {
   const api = (status, message = "free text with prj_secret123") => new VercelApiError(message, { status });
   assert.equal(errorClass(api(404), "billing"), "not found (billing)");
-  assert.equal(errorClass(api(401), "billing"), "permission denied (billing)");
+  assert.equal(errorClass(api(401), "billing"), "unauthorized (billing)");
+  assert.equal(errorClass(api(400), "billing"), "bad request (billing)");
+  assert.equal(errorClass(api(422), "billing"), "bad request (billing)");
   assert.equal(errorClass(api(403), "billing"), "permission denied (billing)");
-  assert.equal(errorClass(api(402), "observability"), "plan does not include (observability)");
+  assert.equal(errorClass(api(402), "observability"), "plan required (observability)");
   assert.equal(errorClass(api(429), "domains"), "rate limited (domains)");
   assert.equal(errorClass(api(200), "domains"), "unrecognized response (domains)");
   assert.equal(errorClass(api(503), "domains"), "vercel error 503 (domains)");

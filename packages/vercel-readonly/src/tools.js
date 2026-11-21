@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { failedDeployment, fetchDeployments, fetchProject, publicDeployment } from "./vercel.js";
-import { collectCapabilities, collectSourceHealth, collectSourceSnapshot } from "./source.js";
+import { accountPlan, collectCapabilities, collectSourceHealth, collectSourceSnapshot } from "./source.js";
 import { collectWebAnalyticsSeries, windowMonthsFor, windowStartDay } from "./analytics.js";
 import { summarizeCharges } from "./billing.js";
 import { domainProblems, inspectProjectDomains, probeCertificates } from "./domains.js";
@@ -159,7 +159,7 @@ export function registerTools(server, { client, config, now = () => new Date() }
         requireFeature("web-analytics");
         const info = await projectInfo(project);
         const { range, windows, today } = rangeOf(from, to);
-        const plan = config.webAnalyticsWindowMonths === null ? (await collectCapabilities({ client, config }, now())).capabilities["account.plan"] : null;
+        const plan = config.webAnalyticsWindowMonths === null ? await accountPlan(client, config) : null;
         const window = windowMonthsFor({ override: config.webAnalyticsWindowMonths, plan });
         const notes = [];
         const series = await collectWebAnalyticsSeries({
@@ -231,7 +231,7 @@ export function registerTools(server, { client, config, now = () => new Date() }
         const info = await projectInfo(project);
         const { range, today } = rangeOf(from, to);
         const notes = [];
-        const series = await collectObservabilitySeries({ client, config, resolved: [info], range, today, notes });
+        const series = await collectObservabilitySeries({ client, config, resolved: [info], range, today, notes, now: now() });
         return truncatedResult({ key: info.entry.key, project: info.entry.project, series, notes });
       } catch (error) {
         return failure(error);

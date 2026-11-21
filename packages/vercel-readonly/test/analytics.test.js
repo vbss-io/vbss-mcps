@@ -174,7 +174,7 @@ test("custom events that the plan does not allow leave the visit series in place
   assert.ok(!JSON.stringify(snapshot).includes("custom events need pro"));
 });
 
-test("unavailable or unrecognized visit data yields no analytics series and a class note without API text", async () => {
+test("unavailable or unrecognized visit data yields unknown analytics series and a class note without API text", async () => {
   for (const [response, expected] of [
     [() => vercelFail(403, "private message prj_secret", { code: "forbidden" }), /web analytics unavailable: permission denied \(web analytics\)/],
     [() => vercelFail(404, "x", { code: "not_found" }), /not found \(web analytics\)/],
@@ -183,7 +183,10 @@ test("unavailable or unrecognized visit data yields no analytics series and a cl
   ]) {
     const snapshot = await collectSourceSnapshot(context(waRoute({ [VISITS_AGGREGATE_PATH]: response })), RANGE, NOW);
     assertSnapshotShape(snapshot);
-    assert.equal(snapshot.series.some((item) => item.metric.startsWith("page_views")), false);
+    const views = snapshot.series.filter((item) => item.metric.startsWith("page_views") || item.metric.startsWith("visitors"));
+    assert.deepEqual(views.map((item) => item.metric).sort(), ["page_views", "page_views_daily", "visitors", "visitors_daily"]);
+    assert.ok(views.every((item) => item.points.length > 0 && item.points.every((point) => point.value === null && point.completeness === "unknown")));
+    assert.equal(snapshotEvents(snapshot), 0);
     assert.ok(snapshot.notes.some((note) => expected.test(note)), snapshot.notes.join("|"));
     assert.ok(!JSON.stringify(snapshot).includes("private message"));
     assert.ok(!JSON.stringify(snapshot).includes("prj_secret"));

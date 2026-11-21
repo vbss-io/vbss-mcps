@@ -95,8 +95,8 @@ test("source_health reports each unavailable capability with its error class and
   assert.equal(health.details["capability.web-analytics"], "unavailable: permission denied (web analytics)");
   assert.equal(health.details["capability.billing"], "unavailable: permission denied (billing)");
   assert.equal(health.details["capability.certificates"], "unavailable: not found (certificates)");
-  assert.equal(health.details["capability.observability"], "unavailable: plan does not include (observability core)");
-  assert.equal(health.details["capability.speedInsights"], "unavailable: plan does not include (observability speed)");
+  assert.equal(health.details["capability.observability"], "unavailable: plan required (observability core)");
+  assert.equal(health.details["capability.speedInsights"], "unavailable: plan required (observability speed)");
   assert.equal(health.details["capability.domains"], "available");
   assert.ok(!JSON.stringify(health).includes("private text"));
 });

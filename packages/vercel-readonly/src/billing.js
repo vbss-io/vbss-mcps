@@ -100,11 +100,11 @@ export function aggregateCharges(rows, resolved, window) {
   return { perProject, stats };
 }
 
-function monthPoint(window, billingWindow, today, byMonth, field) {
+function monthPoint(window, billingWindow, today, byMonth, field, truncated) {
   const base = { from: window.from, to: window.to };
   if (window.to < billingWindow.from || window.from > billingWindow.lastDay) return { ...base, value: null, completeness: "unknown" };
   const value = byMonth ? (byMonth.get(window.key)?.[field] ?? 0) : 0;
-  const partial = window.from !== window.monthStart || window.to !== window.monthEnd || window.to >= today || window.from < billingWindow.from;
+  const partial = truncated || window.from !== window.monthStart || window.to !== window.monthEnd || window.to >= today || window.from < billingWindow.from;
   return { ...base, value: round(value, 6), completeness: partial ? "partial" : "complete" };
 }
 
@@ -116,13 +116,24 @@ function topKeys(map, limit) {
     .map(([key]) => key);
 }
 
-export function buildBillingSeries(entry, state, windows, billingWindow, today) {
+export function unknownBillingSeries(entry, windows) {
+  const dimensions = { project: entry.project, vercelProject: entry.key };
+  const make = (metric) => ({
+    metric,
+    unit: "USD",
+    dimensions,
+    points: windows.map((window) => ({ from: window.from, to: window.to, value: null, completeness: "unknown" })),
+  });
+  return [make("cost_billed"), make("cost_effective")];
+}
+
+export function buildBillingSeries(entry, state, windows, billingWindow, today, truncated = false) {
   const dimensions = { project: entry.project, vercelProject: entry.key };
   const total = (metric, field) => ({
     metric,
     unit: "USD",
     dimensions,
-    points: windows.map((window) => monthPoint(window, billingWindow, today, state?.total, field)),
+    points: windows.map((window) => monthPoint(window, billingWindow, today, state?.total, field, truncated)),
   });
   const series = [total("cost_billed", "billed"), total("cost_effective", "effective")];
   const dimensional = (metric, map, name) =>
@@ -130,11 +141,15 @@ export function buildBillingSeries(entry, state, windows, billingWindow, today) 
       metric,
       unit: "USD",
       dimensions: { ...dimensions, [name]: key },
-      points: windows.map((window) => monthPoint(window, billingWindow, today, map.get(key), "effective")),
+      points: windows.map((window) => monthPoint(window, billingWindow, today, map.get(key), "effective", truncated)),
     }));
   series.push(...dimensional("cost_effective_by_service", state?.services, "service"));
   series.push(...dimensional("cost_effective_by_sku", state?.skus, "sku"));
   return series;
+}
+
+function unknownSeriesFor(resolved, windows) {
+  return resolved.flatMap((item) => unknownBillingSeries(item.entry, windows));
 }
 
 export async function collectBillingSeries({ client, resolved, range, windows, today, notes }) {
@@ -145,13 +160,13 @@ export async function collectBillingSeries({ client, resolved, range, windows, t
     result = await fetchCharges(client, billingWindow.from, billingWindow.toExclusive);
   } catch (error) {
     notes.push(`billing unavailable: ${errorClass(error, "billing")}`);
-    return [];
+    return unknownSeriesFor(resolved, windows);
   }
   if (result.rows.length === 0) {
     notes.push("billing: no charge rows returned, the plan may have no billing data");
-    return [];
+    return unknownSeriesFor(resolved, windows);
   }
-  if (result.truncated) notes.push("billing: charge rows truncated at the row cap, costs may be understated");
+  if (result.truncated) notes.push("billing: charge rows truncated at the row cap, costs may be understated and every point is partial");
   if (billingWindow.from > range.from) notes.push(`billing: charges are limited to ${MAX_CHARGE_DAYS} days, earlier months are unknown`);
   const { perProject, stats } = aggregateCharges(result.rows, resolved, billingWindow);
   const ignored = stats.invalid + result.invalid;
@@ -161,7 +176,7 @@ export async function collectBillingSeries({ client, resolved, range, windows, t
   }
   const series = [];
   for (const item of resolved) {
-    series.push(...buildBillingSeries(item.entry, perProject.get(item.entry.key), windows, billingWindow, today));
+    series.push(...buildBillingSeries(item.entry, perProject.get(item.entry.key), windows, billingWindow, today, result.truncated));
   }
   return series;
 }

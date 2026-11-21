@@ -192,16 +192,26 @@ export function sanitizeLabel(value, max = 64) {
   return text === "" ? null : text;
 }
 
+const STATUS_CLASSES = new Map([
+  [400, "bad request"],
+  [401, "unauthorized"],
+  [402, "plan required"],
+  [403, "permission denied"],
+  [404, "not found"],
+  [422, "bad request"],
+  [429, "rate limited"],
+]);
+
+export function statusClass(status) {
+  return STATUS_CLASSES.get(status) ?? `vercel error ${status}`;
+}
+
 export function errorClass(error, resource) {
   if (error?.name !== "VercelApiError") return `${resource} error`;
   const status = error.status ?? null;
   if (status === null) return `network error (${resource})`;
   if (status === 200) return `unrecognized response (${resource})`;
-  if (status === 404) return `not found (${resource})`;
-  if (status === 401 || status === 403) return `permission denied (${resource})`;
-  if (status === 402) return `plan does not include (${resource})`;
-  if (status === 429) return `rate limited (${resource})`;
-  return `vercel error ${status} (${resource})`;
+  return `${statusClass(status)} (${resource})`;
 }
 
 export function isGateError(error) {

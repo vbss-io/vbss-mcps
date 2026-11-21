@@ -300,9 +300,9 @@ test("a body read failure never leaks the token into health details or snapshot 
     return healthyRoute(call);
   };
   const health = await collectSourceHealth(makeContext(leaky), NOW);
-  assert.ok(JSON.stringify(health.details).includes("failed to read response"));
+  assert.ok(JSON.stringify(health.details).includes("network error"));
   assert.ok(!JSON.stringify(health).includes(TOKEN));
   const snapshot = await collectSourceSnapshot(makeContext(leaky), { from: "2026-11-01", to: "2026-11-18" }, NOW);
-  assert.ok(snapshot.notes.some((note) => /failed to read response/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /network error/.test(note)));
   assert.ok(!JSON.stringify(snapshot).includes(TOKEN));
 });
