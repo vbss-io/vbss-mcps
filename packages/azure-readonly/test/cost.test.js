@@ -78,7 +78,8 @@ test("get_cost_breakdown does not fall back on unrelated errors", async () => {
   });
   const result = await server.call("get_cost_breakdown", ARGS);
   assert.equal(result.isError, true);
-  assert.match(result.content[0].text, /Forbidden/);
+  assert.match(result.content[0].text, /permission denied \(cost management\)/);
+  assert.doesNotMatch(result.content[0].text, /Forbidden/);
   assert.equal(calls.usage.length, 1);
 });
 
@@ -170,7 +171,8 @@ test("get_cost_breakdown surfaces dimension, timeframe and grouping errors witho
     const result = await server.call("get_cost_breakdown", ARGS);
     assert.equal(result.isError, true, message);
     assert.equal(calls.usage.length, 1, message);
-    assert.ok(result.content[0].text.includes(message), message);
+    assert.ok(result.content[0].text.includes("bad request"), message);
+    assert.equal(result.content[0].text.includes(message), false, message);
   }
 });
 
@@ -322,7 +324,7 @@ test("get_cost_breakdown fails a persistently throttled next page after the retr
   const result = await pending;
   assert.equal(calls.next.length, 3);
   assert.equal(result.isError, true);
-  assert.match(result.content[0].text, /Too many requests/);
+  assert.match(result.content[0].text, /throttled/);
 });
 
 test("get_cost_breakdown never falls back when a later page returns a column-style 400", async () => {
@@ -409,7 +411,8 @@ test("get_cost_breakdown surfaces a failing next page as a tool error", async ()
   });
   const result = await server.call("get_cost_breakdown", ARGS);
   assert.equal(result.isError, true);
-  assert.match(result.content[0].text, /page failed/);
+  assert.match(result.content[0].text, /azure error 500/);
+  assert.doesNotMatch(result.content[0].text, /page failed/);
 });
 
 test("get_cost_breakdown reports a single page as not truncated", async () => {

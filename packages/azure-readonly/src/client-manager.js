@@ -4,6 +4,8 @@ import { ResourceManagementClient } from "@azure/arm-resources";
 import { CostManagementClient } from "@azure/arm-costmanagement";
 import { SubscriptionClient } from "@azure/arm-subscriptions";
 import { MonitorClient } from "@azure/arm-monitor";
+import { classifyError, InputError } from "./errors.js";
+import { createRestClient } from "./rest.js";
 
 export function createCredential(config) {
   if (config.authMode === "cli") {
@@ -16,16 +18,19 @@ export function createCredential(config) {
   );
 }
 
-export function createClients(config) {
-  const credential = createCredential(config);
+export const SDK_OPTIONS = { retryOptions: { maxRetries: 0 } };
+
+export function createClients(config, { credential = createCredential(config), ...extra } = {}) {
+  const options = { ...SDK_OPTIONS, ...extra };
   return {
     credential,
     subscriptionId: config.subscriptionId,
-    resourceGraph: new ResourceGraphClient(credential),
-    resources: new ResourceManagementClient(credential, config.subscriptionId),
-    costManagement: new CostManagementClient(credential),
-    subscriptions: new SubscriptionClient(credential),
-    monitor: new MonitorClient(credential, config.subscriptionId),
+    resourceGraph: new ResourceGraphClient(credential, options),
+    resources: new ResourceManagementClient(credential, config.subscriptionId, options),
+    costManagement: new CostManagementClient(credential, options),
+    subscriptions: new SubscriptionClient(credential, options),
+    monitor: new MonitorClient(credential, config.subscriptionId, options),
+    rest: createRestClient({ credential }),
   };
 }
 
@@ -45,7 +50,7 @@ export class ClientManager {
   getConfig(orgKey) {
     const config = this.configs.get(orgKey);
     if (!config) {
-      throw new Error(
+      throw new InputError(
         `Organization "${orgKey}" not found. Available: ${[...this.configs.keys()].join(", ")}`
       );
     }
@@ -75,14 +80,14 @@ export class ClientManager {
     }));
   }
 
-  async testConnection(orgKey) {
+  async testConnection(orgKey, retry = (fn) => fn()) {
     try {
       const { subscriptions } = this.getClients(orgKey);
       const config = this.getConfig(orgKey);
-      const sub = await subscriptions.subscriptions.get(config.subscriptionId);
+      const sub = await retry(() => subscriptions.subscriptions.get(config.subscriptionId));
       return { connected: true, subscriptionName: sub.displayName, state: sub.state };
     } catch (error) {
-      return { connected: false, error: error.message };
+      return { connected: false, error: classifyError(error, { resource: "subscription" }) };
     }
   }
 }

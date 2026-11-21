@@ -1,4 +1,19 @@
 import { ClientManager } from "../src/client-manager.js";
+import { createPacing } from "../src/cost-gate.js";
+
+export function fakeClock() {
+  const clock = { at: 0, slept: [] };
+  clock.now = () => clock.at;
+  clock.sleep = async (ms) => {
+    clock.slept.push(ms);
+    clock.at += ms;
+  };
+  return clock;
+}
+
+export function fastSettings(base, clock = fakeClock()) {
+  return { ...base, pacing: createPacing({ now: clock.now, sleep: clock.sleep }) };
+}
 
 export const SUB_A = "11111111-1111-1111-1111-111111111111";
 export const SUB_B = "22222222-2222-2222-2222-222222222222";
@@ -71,6 +86,7 @@ export function makeManager(orgs, behaviours = {}) {
         },
       },
     },
+    ...(behaviours.clients ? behaviours.clients(config) : {}),
   });
   const manager = new ClientManager({ clientFactory });
   manager.initialize(new Map(orgs.map((org) => [org.key, org])));
@@ -102,3 +118,58 @@ export function badRequest(message) {
   error.code = "BadRequest";
   return error;
 }
+
+export function fakeRest(handler) {
+  const calls = [];
+  const record = (method) => async (url, ...rest) => {
+    calls.push({ method, url, rest });
+    return handler(method, url, rest);
+  };
+  return { calls, get: record("GET"), post: record("POST"), getPaged: record("PAGED") };
+}
+
+export function fakeGraph(handler) {
+  const calls = [];
+  return {
+    calls,
+    resources: async (request) => {
+      calls.push(request);
+      return handler(request);
+    },
+  };
+}
+
+export function fakeMonitor({ definitions = {}, metrics }) {
+  const calls = { metrics: [], definitions: [] };
+  return {
+    calls,
+    metricDefinitions: {
+      list: async function* (uri) {
+        calls.definitions.push(uri);
+        const entry = definitions[uri];
+        if (entry instanceof Error) throw entry;
+        for (const name of entry ?? []) yield { name: { value: name } };
+      },
+    },
+    metrics: {
+      list: async (uri, options) => {
+        calls.metrics.push({ uri, options });
+        return metrics(uri, options);
+      },
+    },
+  };
+}
+
+export function timeseries(dimensions, data) {
+  return {
+    metadatavalues: Object.entries(dimensions).map(([name, value]) => ({ name: { value: name }, value })),
+    data,
+  };
+}
+
+export function httpError(statusCode, message = "secret body text") {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+export const VM_ID = `/subscriptions/${SUB_A}/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/k3s-vm`;
+export const AI_ID = `/subscriptions/${SUB_A}/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/aif-main`;

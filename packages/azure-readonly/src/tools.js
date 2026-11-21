@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { textResult, errorResult, truncatedResult, withRetry, parseCostResult } from "./util.js";
+import { loadSettings } from "./config.js";
+import { createBudget, monthsSpanned } from "./cost-gate.js";
+import { gateFor, pacingOf } from "./features.js";
+import { textResult, failureResult, truncatedResult, parseCostResult } from "./util.js";
 import { registerSourceTools } from "./source-tools.js";
 
 async function collectPages(pageable, maxItems = 5000) {
@@ -49,7 +52,17 @@ function buildCostQuery({ timeframe, startDate, endDate, granularity, groupBy, f
   return queryDef;
 }
 
-export function registerTools(server, clientManager) {
+function costQpu(queryDef) {
+  return queryDef.timePeriod ? monthsSpanned(new Date(queryDef.timePeriod.from), new Date(queryDef.timePeriod.to)) : 1;
+}
+
+export function registerTools(server, clientManager, options = {}) {
+  const settings = options.settings ?? loadSettings();
+  const pacing = pacingOf(settings);
+  const guarded = async (org, fn, qpu) => {
+    const gate = await gateFor(clientManager, org, clientManager.getConfig(org).subscriptionId, pacing, createBudget(pacing));
+    return qpu === undefined ? gate.retry(fn) : gate.run(qpu, fn);
+  };
   const orgSchema = z
     .string()
     .describe("Organization identifier (use list_organizations to see available ones)");
@@ -64,7 +77,7 @@ export function registerTools(server, clientManager) {
       const orgs = clientManager.getOrganizations();
       const results = await Promise.all(
         orgs.map(async (org) => {
-          const status = await clientManager.testConnection(org.key);
+          const status = await clientManager.testConnection(org.key, (fn) => guarded(org.key, fn));
           return { ...org, ...status };
         })
       );
@@ -81,7 +94,7 @@ export function registerTools(server, clientManager) {
     async ({ org }) => {
       try {
         const { subscriptions } = clientManager.getClients(org);
-        const items = await collectPages(subscriptions.subscriptions.list());
+        const items = await guarded(org, () => collectPages(subscriptions.subscriptions.list()));
         const result = items.map((s) => ({
           id: s.subscriptionId,
           name: s.displayName,
@@ -90,7 +103,7 @@ export function registerTools(server, clientManager) {
         }));
         return textResult(result);
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "resourceGraph", "subscriptions");
       }
     }
   );
@@ -107,18 +120,20 @@ export function registerTools(server, clientManager) {
     async ({ org, query }) => {
       try {
         const clients = clientManager.getClients(org);
-        const result = await clients.resourceGraph.resources({
-          subscriptions: [clients.subscriptionId],
-          query,
-          options: { top: 100 },
-        });
+        const result = await guarded(org, () =>
+          clients.resourceGraph.resources({
+            subscriptions: [clients.subscriptionId],
+            query,
+            options: { top: 100 },
+          })
+        );
         return truncatedResult({
           total_records: result.totalRecords,
           count: result.count,
           data: result.data,
         });
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "resourceGraph", "resource graph");
       }
     }
   );
@@ -141,10 +156,10 @@ export function registerTools(server, clientManager) {
     async ({ org, resourceId, apiVersion }) => {
       try {
         const { resources } = clientManager.getClients(org);
-        const result = await resources.resources.getById(resourceId, apiVersion);
+        const result = await guarded(org, () => resources.resources.getById(resourceId, apiVersion));
         return truncatedResult(result);
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "resourceGraph", "resource");
       }
     }
   );
@@ -158,7 +173,7 @@ export function registerTools(server, clientManager) {
     async ({ org }) => {
       try {
         const { resources } = clientManager.getClients(org);
-        const items = await collectPages(resources.resourceGroups.list());
+        const items = await guarded(org, () => collectPages(resources.resourceGroups.list()));
         const result = items.map((rg) => ({
           name: rg.name,
           location: rg.location,
@@ -167,7 +182,7 @@ export function registerTools(server, clientManager) {
         }));
         return textResult(result);
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "resourceGraph", "resource groups");
       }
     }
   );
@@ -213,11 +228,11 @@ export function registerTools(server, clientManager) {
         const clients = clientManager.getClients(org);
         const scope = `subscriptions/${clients.subscriptionId}`;
         const queryDef = buildCostQuery({ timeframe, startDate, endDate, granularity, groupBy, filterDimension, filterValues });
-        const result = await withRetry(() => clients.costManagement.query.usage(scope, queryDef));
+        const result = await guarded(org, () => clients.costManagement.query.usage(scope, queryDef), costQpu(queryDef));
         const { columns, rows } = parseCostResult(result);
         return textResult({ columns, row_count: rows.length, rows });
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "cost", "cost management");
       }
     }
   );
@@ -240,14 +255,14 @@ export function registerTools(server, clientManager) {
         const clients = clientManager.getClients(org);
         const scope = `subscriptions/${clients.subscriptionId}`;
         const queryDef = buildCostQuery({ timeframe, startDate, endDate, groupBy: "ResourceGroup" });
-        const result = await withRetry(() => clients.costManagement.query.usage(scope, queryDef));
+        const result = await guarded(org, () => clients.costManagement.query.usage(scope, queryDef), costQpu(queryDef));
         const { rows } = parseCostResult(result);
         const sorted = rows
           .sort((a, b) => (b.PreTaxCost || 0) - (a.PreTaxCost || 0))
           .slice(0, top);
         return textResult({ timeframe, top_resource_groups: sorted });
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "cost", "cost management");
       }
     }
   );
@@ -270,14 +285,14 @@ export function registerTools(server, clientManager) {
         const clients = clientManager.getClients(org);
         const scope = `subscriptions/${clients.subscriptionId}`;
         const queryDef = buildCostQuery({ timeframe, startDate, endDate, groupBy: "ServiceName" });
-        const result = await withRetry(() => clients.costManagement.query.usage(scope, queryDef));
+        const result = await guarded(org, () => clients.costManagement.query.usage(scope, queryDef), costQpu(queryDef));
         const { rows } = parseCostResult(result);
         const sorted = rows
           .sort((a, b) => (b.PreTaxCost || 0) - (a.PreTaxCost || 0))
           .slice(0, top);
         return textResult({ timeframe, top_services: sorted });
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "cost", "cost management");
       }
     }
   );
@@ -303,11 +318,11 @@ export function registerTools(server, clientManager) {
         const clients = clientManager.getClients(org);
         const scope = `subscriptions/${clients.subscriptionId}`;
         const queryDef = buildCostQuery({ timeframe, startDate, endDate, granularity: "Daily", groupBy });
-        const result = await withRetry(() => clients.costManagement.query.usage(scope, queryDef));
+        const result = await guarded(org, () => clients.costManagement.query.usage(scope, queryDef), costQpu(queryDef));
         const { rows } = parseCostResult(result);
         return textResult({ timeframe, granularity: "Daily", row_count: rows.length, rows });
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "cost", "cost management");
       }
     }
   );
@@ -326,20 +341,23 @@ export function registerTools(server, clientManager) {
     async ({ org, resourceUri }) => {
       try {
         const { monitor } = clientManager.getClients(org);
-        const definitions = [];
-        for await (const def of monitor.metricDefinitions.list(resourceUri)) {
-          definitions.push({
-            name: def.name?.value,
-            displayName: def.name?.localizedValue,
-            unit: def.unit,
-            aggregationType: def.primaryAggregationType,
-            supportedAggregations: def.supportedAggregationTypes,
-            namespace: def.namespace,
-          });
-        }
+        const definitions = await guarded(org, async () => {
+          const found = [];
+          for await (const def of monitor.metricDefinitions.list(resourceUri)) {
+            found.push({
+              name: def.name?.value,
+              displayName: def.name?.localizedValue,
+              unit: def.unit,
+              aggregationType: def.primaryAggregationType,
+              supportedAggregations: def.supportedAggregationTypes,
+              namespace: def.namespace,
+            });
+          }
+          return found;
+        });
         return textResult(definitions);
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "metrics", "monitor");
       }
     }
   );
@@ -377,7 +395,7 @@ export function registerTools(server, clientManager) {
         };
         if (interval) options.interval = interval;
         if (aggregation) options.aggregation = aggregation;
-        const response = await monitor.metrics.list(resourceUri, options);
+        const response = await guarded(org, () => monitor.metrics.list(resourceUri, options));
         const result = (response.value || []).map((metric) => ({
           name: metric.name?.value,
           displayName: metric.name?.localizedValue,
@@ -396,7 +414,7 @@ export function registerTools(server, clientManager) {
         }));
         return truncatedResult(result);
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "metrics", "monitor");
       }
     }
   );
@@ -410,7 +428,7 @@ export function registerTools(server, clientManager) {
     async ({ org }) => {
       try {
         const clients = clientManager.getClients(org);
-        const result = await clients.resourceGraph.resources({
+        const result = await guarded(org, () => clients.resourceGraph.resources({
           subscriptions: [clients.subscriptionId],
           query: `Resources
             | where type == "microsoft.network/virtualnetworks"
@@ -419,7 +437,7 @@ export function registerTools(server, clientManager) {
                       subnets=properties.subnets,
                       peerings=properties.virtualNetworkPeerings
             | order by name asc`,
-        });
+        }));
         const vnets = (result.data || []).map((v) => ({
           name: v.name,
           resourceGroup: v.resourceGroup,
@@ -439,10 +457,10 @@ export function registerTools(server, clientManager) {
         }));
         return textResult(vnets);
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "resourceGraph", "resource graph");
       }
     }
   );
 
-  registerSourceTools(server, clientManager);
+  registerSourceTools(server, clientManager, { ...options, settings });
 }

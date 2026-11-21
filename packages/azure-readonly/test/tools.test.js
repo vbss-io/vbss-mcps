@@ -19,7 +19,19 @@ const EXISTING = [
   "list_vnets",
 ];
 
-const NEW = ["get_cost_breakdown", "source_health", "source_snapshot"];
+const NEW = [
+  "get_cost_breakdown",
+  "source_health",
+  "source_snapshot",
+  "get_credit_status",
+  "list_expiring_secrets",
+  "get_cost_forecast",
+  "get_ai_usage",
+  "get_vm_metrics",
+  "get_advisor_recommendations",
+  "get_resource_health",
+  "get_quotas",
+];
 
 test("existing tools keep their names and the new ones are added", () => {
   const { manager } = makeManager([cliOrg("acme", [SUB_A])], { usage: async () => costResult([], []) });
@@ -58,6 +70,7 @@ test("existing tools keep their parameters", () => {
     "granularity",
     "groupBy",
     "costType",
+    "groupByTag",
   ]);
 });
 
