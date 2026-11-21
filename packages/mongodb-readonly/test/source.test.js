@@ -411,6 +411,7 @@ test("source tools default to the system clock", async () => {
 
 const FULL = { from: "2026-09-01", to: "2026-10-31" };
 const NO_DATA = "orders: no publishable data for this period";
+const RELABELLED = (count) => `${count} series had dimension values outside the allowed shape; they were relabelled (redacted)`;
 
 async function snapshotWith({ metrics, rows, orgKey = "demo", range = FULL, maxDocs = 1000 }) {
   const { manager } = makeManager([org(orgKey, "shop", { metrics })], {
@@ -498,7 +499,7 @@ test("source_snapshot never applies the cap to metrics without dimensions", asyn
   assert.equal(snapshot.series.length, 1);
 });
 
-test("source_snapshot converts dimension values to strings and truncates them to 64 characters", async () => {
+test("source_snapshot converts dimension values to strings and relabels the over-long ones (redacted)", async () => {
   const long = "x".repeat(200);
   const rows = [
     { _id: { period: "2026-10", d0: long }, value: 1 },
@@ -509,9 +510,10 @@ test("source_snapshot converts dimension values to strings and truncates them to
   ];
   const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
   const values = snapshot.series.map((series) => series.dimensions.plan).sort();
-  assert.deepEqual(values, ["42", "true", "unknown", "x".repeat(64), "y".repeat(64)]);
+  assert.deepEqual(values, ["(redacted)", "42", "true", "unknown"]);
   assert.equal(values.every((value) => typeof value === "string" && value.length <= 64), true);
   assert.equal(JSON.stringify(snapshot).includes("x".repeat(65)), false);
+  assert.equal(JSON.stringify(snapshot).includes("x".repeat(64)), false);
 });
 
 test("source_snapshot merges values that collide after truncation instead of exposing the long text", async () => {
@@ -524,10 +526,10 @@ test("source_snapshot merges values that collide after truncation instead of exp
   assert.equal(snapshot.series[0].points.find((point) => point.from === "2026-10-01").value, 3);
 });
 
-test("source_snapshot never cuts a surrogate pair in half when truncating", async () => {
+test("source_snapshot never cuts a surrogate pair in half and relabels the truncated value (redacted)", async () => {
   const rows = [{ _id: { period: "2026-10", d0: `${"a".repeat(63)}\u{1F600}` }, value: 1 }];
   const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
-  assert.equal(snapshot.series[0].dimensions.plan, "a".repeat(63));
+  assert.equal(snapshot.series[0].dimensions.plan, "(redacted)");
 });
 
 test("source_snapshot revision covers the organization, the unit and the requested period", async () => {
@@ -766,16 +768,16 @@ test("source_snapshot keeps scalar dimension values: strings, numbers, booleans 
   assert.deepEqual(snapshot.notes, [NO_DATA]);
 });
 
-test("source_snapshot sums counts of groups that collide after truncation before checking minGroupSize", async () => {
+test("source_snapshot sums counts of groups that collide after truncation before checking minGroupSize, then relabels", async () => {
   const rows = [
     { _id: { period: "2026-10", d0: `${"z".repeat(64)}A` }, value: 1, count: 3 },
     { _id: { period: "2026-10", d0: `${"z".repeat(64)}B` }, value: 2, count: 2 },
   ];
   const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
   assert.equal(snapshot.series.length, 1);
-  assert.equal(snapshot.series[0].dimensions.plan, "z".repeat(64));
+  assert.equal(snapshot.series[0].dimensions.plan, "(redacted)");
   assert.equal(snapshot.series[0].points.find((point) => point.from === "2026-10-01").value, 3);
-  assert.deepEqual(snapshot.notes, [NO_DATA]);
+  assert.deepEqual(snapshot.notes, [NO_DATA, RELABELLED(1)]);
 });
 
 test("source_snapshot ignores groups whose count is missing or not a non-negative integer", async () => {
@@ -852,7 +854,7 @@ test("source_health lists the dimension fields overridden by allowDimensions", a
 });
 
 test("source_health caps the count of documents whose dateField is not a date", async () => {
-  const capped = setup({ managerOptions: { nonDate: (collection) => (collection === "users" ? [{ nonDate: 10001 }] : [{ nonDate: null }]) } });
+  const capped = setup({ managerOptions: { nonDate: (collection) => (collection === "users" ? [{ nonDate: 10001 }] : []) } });
   const health = parseText(await capped.server.call("source_health"));
   assert.equal(health.ok, false);
   assert.deepEqual(health.problems, [

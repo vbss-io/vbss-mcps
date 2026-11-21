@@ -1,3 +1,5 @@
+import { shownName } from "./safe.js";
+
 export const FORMATS = ["csv", "json"];
 export const DECIMALS = [".", ","];
 export const DATE_FORMATS = ["YYYY-MM-DD", "DD/MM/YYYY", "ISO"];
@@ -32,7 +34,7 @@ function isText(value) {
 
 function checkUnknownKeys(value, allowed, where, errors) {
   for (const key of Object.keys(value)) {
-    if (!allowed.has(key)) errors.push(`${where}: unknown field "${key}"`);
+    if (!allowed.has(key)) errors.push(`${where}: unknown field "${shownName(key)}"`);
   }
 }
 
@@ -165,7 +167,7 @@ function checkUnique(datasets, key, label, errors) {
   const seen = new Set();
   datasets.forEach((dataset, index) => {
     if (dataset === null || dataset[key] === "") return;
-    if (seen.has(dataset[key])) errors.push(`datasets[${index}].${key}: duplicated ${label} "${dataset[key]}"`);
+    if (seen.has(dataset[key])) errors.push(`datasets[${index}].${key}: duplicated ${label} "${shownName(dataset[key])}"`);
     seen.add(dataset[key]);
   });
 }
