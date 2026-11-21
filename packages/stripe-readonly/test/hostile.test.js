@@ -303,7 +303,11 @@ test("hostile top level bodies for every endpoint fail closed with clean classes
       const output = parseText(await server.call(name, args));
       assertClean(output);
       if (name === "get_balance") assert.match(output.accounts[0].error, /^(?:unrecognized response shape|unexpected response) \(balance\)$/);
-      if (name === "list_accounts") assert.match(output.accounts[0].error, /^(?:unrecognized response shape|unexpected response) \(account\)$/);
+      if (name === "list_accounts" && output.accounts[0].error !== undefined) {
+        assert.match(output.accounts[0].error, /^(?:unrecognized response shape|unexpected response) \(account\)$/);
+      } else if (name === "list_accounts") {
+        assert.deepEqual([output.accounts[0].country, output.accounts[0].defaultCurrency], [null, null]);
+      }
     }
   }
 });

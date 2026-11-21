@@ -79,13 +79,15 @@ export async function collectFailedPayments(client, config, range) {
   const resolver = createResolver(client, { appProjects: config.appProjects });
   const result = await fetchInvoices(client, { fromSeconds, untilSeconds, maxPages: config.maxPages });
   const failures = [];
+  let unrecognizedStatus = 0;
   for (const invoice of result.items) {
+    if (invoice.status === "other") unrecognizedStatus += 1;
     const failed = invoice.attempt_count >= 1 && (invoice.status === "open" || invoice.status === "uncollectible");
     if (!failed) continue;
     failures.push({ createdSeconds: invoice.created, currency: invoice.currency, app: await resolver.appOfInvoice(invoice) });
   }
   const oldest = result.items.length > 0 ? result.items[result.items.length - 1].created : null;
-  return { failures, truncated: result.truncated, oldestCreatedSeconds: oldest, warnings: resolver.warnings() };
+  return { failures, unrecognizedStatus, truncated: result.truncated, oldestCreatedSeconds: oldest, warnings: resolver.warnings() };
 }
 
 function bump(map, key, init) {
@@ -158,7 +160,7 @@ export function summarizeSubscriptions(config, account, data) {
       .sort((a, b) => a.currency.localeCompare(b.currency)),
     truncated: data.truncated,
     notes: [
-      ...(unknownTotal > 0 ? [`mrr unknown for ${unknownTotal} active subscription${unknownTotal === 1 ? "" : "s"} with tiered, metered or no flat unit amount prices`] : []),
+      ...(unknownTotal > 0 ? [`mrr unknown for ${unknownTotal} active subscription${unknownTotal === 1 ? "" : "s"} with tiered, metered, incomplete or no flat unit amount prices`] : []),
       ...(data.truncated ? ["subscription list truncated, totals are partial"] : []),
       ...(unrecognizedStatus > 0 ? [`${unrecognizedStatus} subscription${unrecognizedStatus === 1 ? "" : "s"} with an unrecognized status are counted as other`] : []),
       ...data.warnings,

@@ -6,9 +6,20 @@ const ZERO_DECIMAL = new Set([
 const THREE_DECIMAL = new Set(["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"]);
 const INTERVAL_TO_MONTH = { day: 365 / 12, week: 52 / 12, month: 1, year: 1 / 12 };
 const CURRENCY_SHAPE = /^[A-Za-z]{3}$/;
+export const ISO_4217 = new Set(
+  (
+    "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP CRC " +
+    "CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD " +
+    "JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD " +
+    "NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SLL SOS SRD SSP STN SVC " +
+    "SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XOF XPF YER ZAR ZMW ZWG ZWL"
+  ).split(" ")
+);
 
 export function normalizeCurrency(value) {
-  return typeof value === "string" && CURRENCY_SHAPE.test(value) ? value.toUpperCase() : null;
+  if (typeof value !== "string" || !CURRENCY_SHAPE.test(value)) return null;
+  const code = value.toUpperCase();
+  return ISO_4217.has(code) ? code : null;
 }
 
 export function minorFactor(currency) {

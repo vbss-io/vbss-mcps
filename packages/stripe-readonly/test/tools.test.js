@@ -178,7 +178,7 @@ test("subscriptions_summary counts by status, app and interval and computes mrr 
   });
   assert.equal(summary.mrr.some((item) => item.currency === "USD"), false);
   assert.deepEqual(summary.mrrByCurrency, [{ currency: "BRL", mrr: null }]);
-  assert.ok(summary.notes.includes("mrr unknown for 1 active subscription with tiered, metered or no flat unit amount prices"));
+  assert.ok(summary.notes.includes("mrr unknown for 1 active subscription with tiered, metered, incomplete or no flat unit amount prices"));
   assert.equal(JSON.stringify(summary).includes("cus_"), false);
 });
 

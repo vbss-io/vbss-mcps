@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { shapeError } from "./client.js";
-import { MAX_MINOR } from "./money.js";
+import { ISO_4217, MAX_MINOR } from "./money.js";
 import { MAX_EPOCH_SECONDS, MIN_EPOCH_SECONDS } from "./util.js";
 
 export const ID_PATTERN = /^[a-z]{2,6}_[A-Za-z0-9]{8,64}$/;
@@ -30,6 +30,7 @@ const SUBSCRIPTION_STATUSES = ["incomplete", "incomplete_expired", "trialing", "
 const INVOICE_STATUSES = ["draft", "open", "paid", "uncollectible", "void"];
 const INTERVALS = ["day", "week", "month", "year"];
 const USAGE_TYPES = ["licensed", "metered"];
+const MAX_INTERVAL_COUNT = 1200;
 const SOURCE_OBJECTS = ["charge", "refund", "dispute"];
 
 export function enumOrOther(allowed) {
@@ -37,11 +38,50 @@ export function enumOrOther(allowed) {
 }
 
 const Id = z.string().regex(ID_PATTERN);
-const Currency = z.string().regex(/^[A-Za-z]{3}$/).transform((value) => value.toUpperCase());
+const Currency = z
+  .string()
+  .regex(/^[A-Za-z]{3}$/)
+  .refine((value) => ISO_4217.has(value.toUpperCase()))
+  .transform((value) => value.toUpperCase());
 const Signed = z.number().int().min(-MAX_MINOR).max(MAX_MINOR);
 const Unsigned = z.number().int().min(0).max(MAX_MINOR);
 const Epoch = z.number().int().min(MIN_EPOCH_SECONDS).max(MAX_EPOCH_SECONDS);
-const Ref = z.union([Id, z.object({ id: Id }).transform((value) => value.id)]).nullable().optional();
+export const INVALID_ID = "(invalid id)";
+export const KIND_PREFIXES = {
+  charge: ["ch", "py"],
+  refund: ["re", "pyr"],
+  dispute: ["dp", "du"],
+  paymentIntent: ["pi"],
+  invoice: ["in"],
+  customer: ["cus"],
+};
+
+function prefixPattern(prefixes) {
+  return new RegExp(`^(?:${prefixes.join("|")})_[A-Za-z0-9]{8,64}$`);
+}
+
+const KIND_PATTERNS = Object.fromEntries(Object.entries(KIND_PREFIXES).map(([kind, prefixes]) => [kind, prefixPattern(prefixes)]));
+
+export function isIdOfKind(kind, value) {
+  return typeof value === "string" && KIND_PATTERNS[kind].test(value);
+}
+
+function Ref(kind) {
+  return z.unknown().transform((value) => {
+    if (value === null || value === undefined) return null;
+    const id = typeof value === "string" ? value : typeof value === "object" && typeof value.id === "string" ? value.id : null;
+    return isIdOfKind(kind, id) ? id : INVALID_ID;
+  });
+}
+
+function ExposedId(prefix) {
+  const pattern = prefixPattern([prefix]);
+  return z.string().transform((value) => (pattern.test(value) ? value : INVALID_ID));
+}
+
+function lenientEnum(allowed) {
+  return z.string().nullable().transform((value) => (value !== null && allowed.includes(value) ? value : OTHER));
+}
 const Metadata = z.record(z.string(), z.unknown()).nullable().optional();
 const SubscriptionDetails = z.object({ metadata: Metadata }).nullable().optional();
 
@@ -61,10 +101,13 @@ export const ProbeTransactions = z.object({ data: z.array(z.object({ created: Ep
 
 const BalanceEntry = z.object({ amount: Signed, currency: Currency });
 export const Balance = z.object({ livemode: z.boolean(), available: z.array(BalanceEntry), pending: z.array(BalanceEntry) });
-export const Account = z.object({ country: z.string().regex(/^[A-Z]{2}$/), default_currency: Currency });
+export const Account = z.object({
+  country: z.string().regex(/^[A-Z]{2}$/).nullable().optional(),
+  default_currency: Currency.nullable().optional(),
+});
 
 export const BalanceTransaction = z.object({
-  id: Id,
+  id: ExposedId("txn"),
   amount: Signed,
   fee: Signed,
   net: Signed,
@@ -78,8 +121,8 @@ export const BalanceTransaction = z.object({
 });
 
 export const Payout = z.object({
-  id: Id,
-  amount: Unsigned,
+  id: ExposedId("po"),
+  amount: Signed,
   currency: Currency,
   arrival_date: Epoch,
   status: enumOrOther(PAYOUT_STATUSES),
@@ -87,7 +130,7 @@ export const Payout = z.object({
 
 const Recurring = z.object({
   interval: enumOrOther(INTERVALS),
-  interval_count: z.number().int().min(1).max(1000),
+  interval_count: z.number().int().min(1).max(MAX_INTERVAL_COUNT),
   usage_type: enumOrOther(USAGE_TYPES).optional(),
 });
 const Price = z.object({
@@ -100,14 +143,25 @@ const Plan = z.object({
   currency: Currency.optional(),
   amount: Unsigned.nullable().optional(),
   interval: enumOrOther(INTERVALS),
-  interval_count: z.number().int().min(1).max(1000),
+  interval_count: z.number().int().min(1).max(MAX_INTERVAL_COUNT),
   usage_type: enumOrOther(USAGE_TYPES).optional(),
 });
-const SubscriptionItem = z.object({
-  price: Price.nullable().optional(),
-  plan: Plan.nullable().optional(),
-  quantity: Unsigned.nullable().optional(),
-});
+const SubscriptionItem = z
+  .object({
+    price: Price.nullable().optional(),
+    plan: z.unknown(),
+    quantity: Unsigned.nullable().optional(),
+  })
+  .transform((item, context) => {
+    if (item.price !== null && item.price !== undefined) return { price: item.price, quantity: item.quantity };
+    if (item.plan === null || item.plan === undefined) return { quantity: item.quantity };
+    const plan = Plan.safeParse(item.plan);
+    if (!plan.success) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: "invalid plan" });
+      return z.NEVER;
+    }
+    return { plan: plan.data, quantity: item.quantity };
+  });
 
 export const Subscription = z.object({
   id: Id,
@@ -116,33 +170,38 @@ export const Subscription = z.object({
   ended_at: Epoch.nullable().optional(),
   canceled_at: Epoch.nullable().optional(),
   currency: Currency.nullable().optional(),
-  customer: Ref,
+  customer: Ref("customer"),
   metadata: Metadata,
   items: z.object({ data: z.array(SubscriptionItem), has_more: z.boolean().optional() }),
 });
 
 export const Invoice = z.object({
   id: Id,
-  status: enumOrOther(INVOICE_STATUSES),
+  status: lenientEnum(INVOICE_STATUSES),
   attempt_count: z.number().int().min(0).max(1000000),
   created: Epoch,
   currency: Currency,
-  customer: Ref,
+  customer: Ref("customer"),
   metadata: Metadata,
   subscription_details: SubscriptionDetails,
   parent: z.object({ subscription_details: SubscriptionDetails }).nullable().optional(),
 });
 
-const ChargeLookup = z.object({ metadata: Metadata, payment_intent: Ref, invoice: Ref, customer: Ref });
-const IntentLookup = z.object({ metadata: Metadata, invoice: Ref, customer: Ref });
+const ChargeLookup = z.object({
+  metadata: Metadata,
+  payment_intent: Ref("paymentIntent"),
+  invoice: Ref("invoice"),
+  customer: Ref("customer"),
+});
+const IntentLookup = z.object({ metadata: Metadata, invoice: Ref("invoice"), customer: Ref("customer") });
 const InvoiceLookup = z.object({
   metadata: Metadata,
-  customer: Ref,
+  customer: Ref("customer"),
   subscription_details: SubscriptionDetails,
   parent: z.object({ subscription_details: SubscriptionDetails }).nullable().optional(),
 });
 const CustomerLookup = z.object({ metadata: Metadata });
-const ChargeRelatedLookup = z.object({ charge: Ref, payment_intent: Ref, customer: Ref });
+const ChargeRelatedLookup = z.object({ charge: Ref("charge"), payment_intent: Ref("paymentIntent"), customer: Ref("customer") });
 
 export const LOOKUP_SCHEMAS = {
   charge: ChargeLookup,
@@ -174,6 +233,7 @@ export function refIdOf(ref) {
 export function appIdOf(metadata) {
   if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) return null;
   if (!Object.hasOwn(metadata, "appId")) return null;
-  const value = metadata.appId;
-  return typeof value === "string" && APP_ID_PATTERN.test(value) ? value : null;
+  const raw = metadata.appId;
+  const value = typeof raw === "string" ? raw.trim() : null;
+  return value !== null && APP_ID_PATTERN.test(value) ? value : null;
 }

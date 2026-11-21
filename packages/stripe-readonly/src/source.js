@@ -220,6 +220,9 @@ async function accountSeries(account, context) {
   const invoices = await attempt(() => collectFailedPayments(client, config, range), "invoices", account, notes);
   if (invoices.ok) {
     const data = invoices.value;
+    if (data.unrecognizedStatus > 0) {
+      notes.push(`${account.key}: ${data.unrecognizedStatus} invoice${data.unrecognizedStatus === 1 ? "" : "s"} with an unrecognized status were not counted as failed payments`);
+    }
     for (const failure of data.failures) {
       const base = track(failure.currency, failure.app);
       addTo(counts, `${base}|${bucketOf(failure.createdSeconds, timeZone, "month")}`, "payments_failed", 1);
@@ -269,7 +272,12 @@ async function accountSeries(account, context) {
       make("subscriptions_past_due", "subscriptions", currency, project, pointOf(known(entry.pastDue ?? 0)));
       make("mrr", currency, currency, project, pointOf(toMajor(entry.mrr ?? 0, currency), mrrKnown));
       if (subscriptions.ok && !mrrKnown) {
-        notes.push(`${account.key}: mrr unknown for ${entry.mrrUnknown} active subscription${entry.mrrUnknown === 1 ? "" : "s"} with tiered, metered or no flat unit amount prices (project ${project}, currency ${currency})`);
+        const count = entry.mrrUnknown ?? 0;
+        notes.push(
+          count > 0
+            ? `${account.key}: mrr unknown for ${count} active subscription${count === 1 ? "" : "s"} with tiered, metered, incomplete or no flat unit amount prices (project ${project}, currency ${currency})`
+            : `${account.key}: mrr unknown because the sum is out of range (project ${project}, currency ${currency})`
+        );
       }
     }
   }

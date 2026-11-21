@@ -193,7 +193,7 @@ test("subscription metrics: new, canceled, failed payments, active and mrr", asy
   assert.equal(find(snapshot, "mrr", "proj-img", "BRL").unit, "BRL");
   assert.equal(find(snapshot, "subscriptions_active", "proj-sage", "BRL").points[0].value, 2);
   assert.deepEqual(find(snapshot, "mrr", "proj-sage", "BRL").points, [{ from: "2026-11-18", to: "2026-11-18", value: null, completeness: "unknown" }]);
-  assert.ok(snapshot.notes.some((note) => note === "vbss: mrr unknown for 1 active subscription with tiered, metered or no flat unit amount prices (project proj-sage, currency BRL)"));
+  assert.ok(snapshot.notes.some((note) => note === "vbss: mrr unknown for 1 active subscription with tiered, metered, incomplete or no flat unit amount prices (project proj-sage, currency BRL)"));
   assert.equal(find(snapshot, "subscriptions_active", "proj-rt", "USD").points[0].value, 0);
   assert.equal(find(snapshot, "subscriptions_trialing", "proj-rt", "USD").points[0].value, 1);
   assert.deepEqual(find(snapshot, "subscriptions_trialing", "proj-rt", "USD").points, [{ from: "2026-11-18", to: "2026-11-18", value: 1, completeness: "partial" }]);

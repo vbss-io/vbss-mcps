@@ -1,10 +1,10 @@
+import { APP_ID_PATTERN } from "./schemas.js";
 import { isValidTimeZone } from "./util.js";
 
 export const DEFAULT_API_VERSION = "2025-02-24.acacia";
 
 const ACCOUNT_KEY_PATTERN = /^[A-Za-z0-9_]+$/;
 const PROJECT_PATTERN = /^[A-Za-z0-9_.-]+$/;
-const APP_ID_PATTERN = /^[A-Za-z0-9_.-]+$/;
 const API_VERSION_PATTERN = /^\d{4}-\d{2}-\d{2}(\.[a-z]+)?$/;
 const RESTRICTED_KEY_PATTERN = /^rk_(live|test)_[A-Za-z0-9]+$/;
 const DOT_SEGMENTS = new Set([".", ".."]);
@@ -45,12 +45,12 @@ export function parseAppProjects(value) {
     .map((item) => item.trim())
     .filter(Boolean);
   const mapping = {};
-  for (const entry of entries) {
+  for (const [index, entry] of entries.entries()) {
     const separator = entry.indexOf(":");
     const appId = separator === -1 ? entry : entry.slice(0, separator).trim();
     const project = separator === -1 ? "" : entry.slice(separator + 1).trim();
     if (!APP_ID_PATTERN.test(appId) || !isValidProject(project)) {
-      throw new Error(`Invalid STRIPE_APP_PROJECTS entry "${entry}", expected appId:project`);
+      throw new Error(`Invalid STRIPE_APP_PROJECTS entry #${index + 1}, expected appId:project (appId ${APP_ID_PATTERN}, project ${PROJECT_PATTERN})`);
     }
     if (Object.hasOwn(mapping, appId)) {
       throw new Error(`Duplicate app "${appId}" in STRIPE_APP_PROJECTS`);

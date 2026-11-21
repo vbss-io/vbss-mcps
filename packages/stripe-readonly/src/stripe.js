@@ -7,6 +7,7 @@ import {
   BalanceTransaction,
   ID_PATTERN,
   Invoice,
+  isIdOfKind,
   ListPage,
   LOOKUP_SCHEMAS,
   Payout,
@@ -92,7 +93,7 @@ export async function fetchBalance(client) {
 
 export async function fetchAccountInfo(client) {
   const account = shapeOf(Account, await client.get("/v1/account"), "account");
-  return { country: account.country, defaultCurrency: account.default_currency };
+  return { country: account.country ?? null, defaultCurrency: account.default_currency ?? null };
 }
 
 export function fetchBalanceTransactions(client, { fromSeconds, untilSeconds, type = null, limit = Infinity, maxPages = MAX_PAGES, onInvalid = "throw" }) {
@@ -128,7 +129,7 @@ export function createResolver(client, { permissions = DEFAULT_PERMISSIONS, appP
   const cache = new Map();
   const affected = new Map();
   let current = null;
-  let unmapped = 0;
+  const unmapped = new Map();
 
   function noteFailure(kind, failure) {
     const label = `${kind}|${failure}`;
@@ -169,7 +170,7 @@ export function createResolver(client, { permissions = DEFAULT_PERMISSIONS, appP
       noteFailure(kind, `unrecognized response shape (${resourceName(kind)})`);
       return null;
     }
-    if (typeof ref !== "string" || !ID_PATTERN.test(ref)) {
+    if (!isIdOfKind(kind, ref)) {
       noteFailure(kind, "invalid reference");
       return null;
     }
@@ -228,12 +229,12 @@ export function createResolver(client, { permissions = DEFAULT_PERMISSIONS, appP
     return fromRefs({ customer: subscription.customer });
   }
 
-  function scoped(resolve) {
+  function scoped(resolve, itemLabel) {
     return async (item) => {
       current = { failures: new Set(), unmapped: false };
       try {
         const app = await resolve(item);
-        if (app === null && current.unmapped) unmapped += 1;
+        if (app === null && current.unmapped) unmapped.set(itemLabel, (unmapped.get(itemLabel) ?? 0) + 1);
         return app;
       } finally {
         current = null;
@@ -246,16 +247,16 @@ export function createResolver(client, { permissions = DEFAULT_PERMISSIONS, appP
       const [kind, failure] = label.split("|");
       return `${kind} lookup failed (${failure}), app attribution fell back for ${count} item${count === 1 ? "" : "s"}`;
     });
-    if (unmapped > 0) {
-      lines.push(`${unmapped} item${unmapped === 1 ? "" : "s"} with an appId outside STRIPE_APP_PROJECTS were left unattributed`);
+    for (const [itemLabel, count] of unmapped) {
+      lines.push(`${count} ${itemLabel}${count === 1 ? "" : "s"} with an appId outside STRIPE_APP_PROJECTS left unattributed`);
     }
     return lines.sort();
   }
 
   return {
-    appOfTransaction: scoped(transactionApp),
-    appOfInvoice: scoped(invoiceApp),
-    appOfSubscription: scoped(subscriptionApp),
+    appOfTransaction: scoped(transactionApp, "balance transaction"),
+    appOfInvoice: scoped(invoiceApp, "invoice"),
+    appOfSubscription: scoped(subscriptionApp, "subscription"),
     warnings,
   };
 }
