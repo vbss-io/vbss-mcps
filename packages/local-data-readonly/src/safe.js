@@ -1,8 +1,13 @@
-const SAFE_TEXT = /^[A-Za-z0-9][A-Za-z0-9 ._:/()+-]{0,63}$/;
-const SAFE_PATH = /^[A-Za-z0-9][A-Za-z0-9 ._()+/-]{0,199}$/;
-const LONG_DIGIT_RUN = /\d{7,}/;
-const TOKEN_RUN = /[A-Za-z0-9]{24,}/g;
-const MAX_WORDS = 4;
+const SHAPE = /^[A-Za-z0-9]+(?:[._:-][A-Za-z0-9]+)*$/;
+const DIGITS_ONLY = /^\d{1,6}$/;
+const LONG_DIGIT_RUN = /\d{5,}/;
+const TOKEN_RUN = /[A-Za-z0-9]{16,}/g;
+const MAX_LENGTH = 48;
+const MAX_DIGITS = 8;
+const MAX_NUMBER_DIGITS = 6;
+const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const MAX_PATH_DIGITS = 8;
+const MAX_PATH_LENGTH = 200;
 export const MAX_MAGNITUDE = 1e15;
 export const OTHER_GROUP = "(other)";
 export const REAL_OTHER = "(other: value)";
@@ -16,20 +21,32 @@ function looksLikeToken(text) {
   return runs.some((run) => /[A-Za-z]/.test(run) && /\d/.test(run));
 }
 
+function acceptableText(text) {
+  if (DIGITS_ONLY.test(text)) return true;
+  if (text.length > MAX_LENGTH || !SHAPE.test(text) || LONG_DIGIT_RUN.test(text) || looksLikeToken(text)) return false;
+  return (text.match(/\d/g) ?? []).length <= MAX_DIGITS;
+}
+
 export function safeDimensionText(raw) {
   if (typeof raw === "boolean") return String(raw);
-  if (typeof raw === "number") return Number.isSafeInteger(raw) ? String(raw) : null;
-  if (typeof raw !== "string") return null;
-  if (!SAFE_TEXT.test(raw) || LONG_DIGIT_RUN.test(raw) || looksLikeToken(raw)) return null;
-  return raw.split(/\s+/).filter((word) => word !== "").length <= MAX_WORDS ? raw : null;
+  if (typeof raw === "number") {
+    const text = String(raw);
+    return Number.isSafeInteger(raw) && raw >= 0 && text.length <= MAX_NUMBER_DIGITS ? text : null;
+  }
+  return typeof raw === "string" && acceptableText(raw) ? raw : null;
 }
 
 export function inRange(value) {
   return Number.isFinite(value) && Math.abs(value) <= MAX_MAGNITUDE;
 }
 
+function safeSegment(segment) {
+  return SAFE_SEGMENT.test(segment) && (segment.match(/\d/g) ?? []).length <= MAX_PATH_DIGITS;
+}
+
 export function shownPath(value) {
-  return typeof value === "string" && SAFE_PATH.test(value) && !value.split("/").includes("..") ? value : UNSAFE_PATH;
+  if (typeof value !== "string" || value.length > MAX_PATH_LENGTH) return UNSAFE_PATH;
+  return value.split("/").every(safeSegment) ? value : UNSAFE_PATH;
 }
 
 export function shownName(value) {
