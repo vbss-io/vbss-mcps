@@ -32,9 +32,14 @@ export function credentialFor(expiresAt, nowMs) {
   return { state: "valid", expiresAt: canonical };
 }
 
+export function datesReadable(token) {
+  if (Number.isNaN(parseGraphTime(token.obtainedAt))) return false;
+  return token.expiresAt === undefined || token.expiresAt === null || !Number.isNaN(parseGraphTime(token.expiresAt));
+}
+
 function isDue(token, nowMs) {
-  const obtained = Date.parse(token.obtainedAt);
-  const ageMs = Number.isNaN(obtained) ? 0 : nowMs - obtained;
+  if (!datesReadable(token)) return true;
+  const ageMs = nowMs - parseGraphTime(token.obtainedAt);
   if (!(ageMs > REFRESH_MIN_AGE_MS)) return false;
   const expires = parseGraphTime(token.expiresAt);
   if (Number.isNaN(expires)) return true;
@@ -146,6 +151,7 @@ export function createTokenManager({ store, client, now = () => new Date() }) {
   }
 
   async function runRefresh(account, current, attempt) {
+    const unreadable = !datesReadable(current);
     const nowIso = now().toISOString();
     try {
       const next = await refreshToken(client, current.token);
@@ -160,7 +166,7 @@ export function createTokenManager({ store, client, now = () => new Date() }) {
       });
       return { refreshed: created, discarded: !created, error: null };
     } catch (error) {
-      if (isExpiredCredential(error)) {
+      if (isExpiredCredential(error) && !unreadable) {
         await invalidate(account, current.seq);
         return { refreshed: false, discarded: false, error: null };
       }
@@ -214,6 +220,7 @@ export function createTokenManager({ store, client, now = () => new Date() }) {
       refreshed,
       refreshDiscarded,
       refreshError,
+      datesUnreadable: !datesReadable(current),
     };
   }
 

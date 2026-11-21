@@ -365,13 +365,15 @@ test("hostile state files cannot inject text or numbers into health, snapshot or
     [at("cache", key, "media", `${mid(3)}.json`)]: JSON.stringify({ fetchedAt: NOW.toISOString(), values: { reach: 1 } }),
     [at("cache", key, "media", `${mid(4)}.json`)]: JSON.stringify([HOSTILE]),
   };
-  const route = withRoute(only(MEDIA, () => json(mediaBody([mediaItem(mid(1), "2026-10-25T10:00:00+0000"), mediaItem(mid(2), "2026-10-26T10:00:00+0000"), mediaItem(mid(3), "2026-10-27T10:00:00+0000"), mediaItem(mid(4), "2026-10-28T10:00:00+0000")]))));
+  const route = withRoute(only(MEDIA, () => json(mediaBody([mediaItem(mid(1), "2026-10-25T10:00:00+0000"), mediaItem(mid(2), "2026-10-26T10:00:00+0000"), mediaItem(mid(3), "2026-10-27T10:00:00+0000"), mediaItem(mid(4), "2026-10-28T10:00:00+0000")]))), only("/refresh_access_token", () => igFail(500, HOSTILE, { code: 1 })));
   const { ctx } = register(route, { files });
   const health = parseSourceHealth(await collectSourceHealth(ctx, NOW));
   const snapshot = parseSourceSnapshot(await collectSourceSnapshot(ctx, RANGE, NOW));
   for (const value of [health, snapshot]) assertClean(value, "state");
   assertInvariants(snapshot);
   assert.equal(health.credential.state, "unknown");
+  assert.equal(health.ok, false);
+  assert.ok(health.problems.includes("ridgeline/proj-retro: token dates unreadable"));
   assert.equal(health.credential.expiresAt, null);
   assert.equal(health.coverage.from, "2026-11-10");
   assert.equal(health.coverage.to, "2026-11-18");

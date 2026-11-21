@@ -224,11 +224,15 @@ export function createStore({
   }
 
   const recordTotals = guarded(async (key, day, totals) => {
-    await writeJsonRaw(`history/${key}/${day}.json`, {
-      followers: totals.followers ?? null,
-      follows: totals.follows ?? null,
-      mediaCount: totals.mediaCount ?? null,
-    });
+    const rel = `history/${key}/${day}.json`;
+    const existing = parseHistoryRow(await readJsonRaw(rel));
+    const merged = {};
+    for (const field of ["followers", "follows", "mediaCount"]) {
+      const fresh = countOrNull(totals[field]);
+      merged[field] = fresh !== null ? fresh : (existing?.[field] ?? null);
+    }
+    if (Object.values(merged).every((value) => value === null)) return;
+    await writeJsonRaw(rel, merged);
     await prune(`history/${key}`, HISTORY_CAP_DAYS, byName);
   });
 

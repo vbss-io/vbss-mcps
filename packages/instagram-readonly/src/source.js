@@ -80,6 +80,8 @@ async function checkAccount(ctx, account, now, today) {
       facts[`${prefix}.token.expiryKnown`] = session.expiryKnown;
       facts[`${prefix}.token.refreshed`] = session.refreshed;
       facts[`${prefix}.token.refreshDiscarded`] = session.refreshDiscarded;
+      facts[`${prefix}.token.datesUnreadable`] = session.datesUnreadable;
+      if (session.datesUnreadable) problems.push(`${account.key}/${account.project}: token dates unreadable`);
       if (session.refreshError !== null) {
         facts[`${prefix}.token.refreshError`] = session.refreshError;
         problems.push(`${account.key}/${account.project}: token refresh failed: ${session.refreshError}`);
@@ -228,6 +230,8 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
   let after = null;
   let truncated = false;
   let invalidRows = 0;
+  let emptyWithNext = 0;
+  const seenCursors = new Set();
   for (let pages = 1; ; pages++) {
     const page = await fetchMediaPage(ctx.client, {
       token,
@@ -249,11 +253,16 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
       truncated = true;
       break;
     }
-    if (after === null || page.items.length === 0) break;
-    if (posts.length >= MAX_SNAPSHOT_MEDIA || pages >= MAX_MEDIA_PAGES) {
+    if (after === null) {
+      if (page.items.length === 0 && page.hasCursor) truncated = true;
+      break;
+    }
+    emptyWithNext = page.items.length === 0 ? emptyWithNext + 1 : 0;
+    if (emptyWithNext >= 2 || seenCursors.has(after) || posts.length >= MAX_SNAPSHOT_MEDIA || pages >= MAX_MEDIA_PAGES) {
       truncated = true;
       break;
     }
+    seenCursors.add(after);
   }
   const cached = await ctx.store.readMediaCache(account.key, posts.map((post) => post.id));
   const fresh = {};
@@ -262,7 +271,8 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
   for (const post of posts) {
     const finalized = nowMs - Date.parse(post.timestamp) > FINAL_POST_AGE_MS;
     const hit = cached[post.id];
-    if (finalized && hit && nowMs - Date.parse(hit.fetchedAt) < MEDIA_CACHE_REFRESH_MS) {
+    const cacheAge = hit ? nowMs - Date.parse(hit.fetchedAt) : NaN;
+    if (finalized && cacheAge >= 0 && cacheAge < MEDIA_CACHE_REFRESH_MS) {
       post.insights = hit.values;
       continue;
     }
@@ -353,7 +363,8 @@ export async function collectSourceSnapshot(ctx, { from, to }, now = new Date())
     let daily = null;
     let media = null;
     try {
-      await ctx.tokens.withToken(account, async (token) => {
+      await ctx.tokens.withToken(account, async (token, session) => {
+        if (session.datesUnreadable) notes.push(`${label}: token dates unreadable`);
         const profile = await fetchProfile(ctx.client, token);
         if (profile.invalid.length > 0) notes.push(`${label}: profile fields unrecognized (${profile.invalid.join(", ")}), reported as unknown`);
         await ctx.store.recordTotals(account.key, today, profile);

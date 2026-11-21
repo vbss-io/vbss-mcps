@@ -180,7 +180,7 @@ test("history: one file per day, rewritten in place, listed, read and capped", a
   await store.recordTotals("acc", "2026-11-18", { followers: 12, mediaCount: 4 });
   await store.recordTotals("acc", "2026-11-17", { followers: 9, follows: 2, mediaCount: 3 });
   assert.deepEqual(await store.historyDays("acc"), ["2026-11-17", "2026-11-18"]);
-  assert.deepEqual(await store.readHistory("acc", ["2026-11-16", "2026-11-18"]), { "2026-11-18": { followers: 12, follows: null, mediaCount: 4 } });
+  assert.deepEqual(await store.readHistory("acc", ["2026-11-16", "2026-11-18"]), { "2026-11-18": { followers: 12, follows: 2, mediaCount: 4 } });
   assert.deepEqual(await store.historyDays("nobody"), []);
   fs.files.set(at("history", "acc", "junk.json"), "{}");
   fs.files.set(at("history", "acc", "2026-11-19.json"), "[]");
