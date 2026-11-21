@@ -1,7 +1,7 @@
 import { CloudflareApiError } from "./client.js";
 import { projectForHost, UNMAPPED_PROJECT } from "./config.js";
 import { classifyError, dailyPoints, fetchCapped, ratioOf, sumNullable } from "./util.js";
-import { INVALID_HOST, normalizeHostname, validDay, withinZone } from "./validate.js";
+import { countOf, INVALID_HOST, isBadNumber, normalizeHostname, validDay, withinZone } from "./validate.js";
 
 export const HOST_ROW_LIMIT = 10000;
 export const UNMAPPED_HOST_LIMIT = 10;
@@ -89,7 +89,7 @@ export function createHostResolver(rows, hostConfig, zoneName) {
     if (!validDay(row.dimensions?.date)) continue;
     const host = validated(row);
     if (host === INVALID_HOST || projectForHost(hostConfig, host) !== UNMAPPED_PROJECT) continue;
-    totals.set(host, (totals.get(host) ?? 0) + (Number.isFinite(row.count) ? row.count : 0));
+    totals.set(host, (totals.get(host) ?? 0) + (countOf(row.count) ?? 0));
   }
   const ranked = [...totals.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
   const kept = new Set(ranked.slice(0, UNMAPPED_HOST_LIMIT).map(([host]) => host));
@@ -121,6 +121,7 @@ export function aggregateHostRows(rows, resolve) {
   const hosts = new Map();
   const zoneDays = new Set();
   let dropped = 0;
+  let unreadable = 0;
   for (const row of rows) {
     const day = row.dimensions?.date;
     if (!validDay(day)) {
@@ -128,18 +129,19 @@ export function aggregateHostRows(rows, resolve) {
       continue;
     }
     zoneDays.add(day);
+    if ([row.count, row.sum?.edgeResponseBytes, row.sum?.visits].some(isBadNumber)) unreadable += 1;
     const entry = entryFor(hosts, resolve(row), day);
-    const count = Number.isFinite(row.count) ? row.count : null;
+    const count = countOf(row.count);
     const klass = statusClass(row.dimensions?.edgeResponseStatus);
     entry.counts.push(count);
-    entry.bytes.push(Number.isFinite(row.sum?.edgeResponseBytes) ? row.sum.edgeResponseBytes : null);
-    entry.visits.push(Number.isFinite(row.sum?.visits) ? row.sum.visits : null);
+    entry.bytes.push(countOf(row.sum?.edgeResponseBytes));
+    entry.visits.push(countOf(row.sum?.visits));
     if (klass === null) entry.classKnown = false;
     entry.four.push(klass?.four ? count : 0);
     entry.five.push(klass?.five ? count : 0);
     entry.fiftyTwo.push(klass?.fiftyTwo ? count : 0);
   }
-  return { hosts, zoneDays, dropped };
+  return { hosts, zoneDays, dropped, unreadable };
 }
 
 export function aggregateCacheRows(rows, resolve) {
@@ -154,7 +156,7 @@ export function aggregateCacheRows(rows, resolve) {
     const days = hosts.get(host);
     if (!days.has(day)) days.set(day, { total: [], cached: [] });
     const entry = days.get(day);
-    const count = Number.isFinite(row.count) ? row.count : null;
+    const count = countOf(row.count);
     entry.total.push(count);
     entry.cached.push(CACHED_STATUSES.has(String(row.dimensions?.cacheStatus ?? "").toLowerCase()) ? count : 0);
   }
@@ -219,6 +221,7 @@ export function buildHostSeries({ zone, range, today, earliest, hostConfig, zone
     unmappedCount: resolver.unmappedCount,
     invalidCount: resolver.invalidCount(),
     droppedRows: status.dropped,
+    unreadableRows: status.unreadable,
     cappedDays: new Set([...traffic.cappedDays, ...traffic.cacheCappedDays]).size,
   };
 }
@@ -237,6 +240,7 @@ export function hostDailyRows(traffic, hostConfig, zoneName) {
     hosts,
     invalidHostNames: resolver.invalidCount(),
     droppedRows: status.dropped,
+    unreadableRows: status.unreadable,
     cappedDays: new Set([...traffic.cappedDays, ...traffic.cacheCappedDays]).size,
   };
 }

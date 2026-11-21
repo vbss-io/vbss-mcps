@@ -6,7 +6,7 @@ import { registerTools } from "../src/tools.js";
 import { ALL_FEATURES, featureRoute, json, makeContext as baseMakeContext, makeFakeServer, NOW, restFail, restOk, TOKEN, ZONE_A } from "./helpers.js";
 
 function makeContext(route, options = {}) {
-  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, ...options.features } });
+  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, r2: options.accountId !== undefined && options.accountId !== null, ...options.features } });
 }
 
 

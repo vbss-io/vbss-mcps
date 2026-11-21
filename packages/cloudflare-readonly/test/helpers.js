@@ -67,7 +67,7 @@ export function makeContext(route, { zones, accountId = null, hosts = [], r2Buck
     r2Buckets,
     features: {
       hosts: hosts.length > 0,
-      r2: accountId !== null,
+      r2: false,
       security: false,
       certificates: false,
       subscriptions: false,

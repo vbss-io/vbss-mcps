@@ -55,6 +55,7 @@ export function registerExtraTools(server, { client, config, now, failure }) {
         const result = hostDailyRows(traffic, config.hosts, zoneName);
         if (result.invalidHostNames > 0) notes.push(`${result.invalidHostNames} host names failed validation and are grouped under (invalid host)`);
         if (result.droppedRows > 0) notes.push(`${result.droppedRows} rows with an invalid date were dropped`);
+        if (result.unreadableRows > 0) notes.push(`${result.unreadableRows} rows with unreadable numbers, those values are unknown`);
         if (result.cappedDays > 0) notes.push(`row limit reached on ${result.cappedDays} days: groups missing on those days are unknown, the rest are partial`);
         return truncatedResult({
           zone: target.zoneTag,
@@ -99,7 +100,7 @@ export function registerExtraTools(server, { client, config, now, failure }) {
     },
     async ({ from, to }) => {
       try {
-        if (config.accountId === null) throw new Error("CLOUDFLARE_ACCOUNT_ID is not set: R2 usage is disabled");
+        if (!config.features.r2) throw new Error("r2 is disabled: add r2 to CLOUDFLARE_FEATURES (requires CLOUDFLARE_ACCOUNT_ID)");
         const range = parseRange(from, to);
         const r2 = await fetchR2(client, config.accountId, monthWindows(range.from, range.to), today());
         const built = buildR2Series({ range, today: today(), bucketConfig: config.r2Buckets, r2 });
@@ -132,6 +133,7 @@ export function registerExtraTools(server, { client, config, now, failure }) {
           series: built.series,
           unclassifiedOperationTypes: built.unclassifiedCount,
           droppedRows: built.droppedRows,
+          unreadableRows: built.unreadableRows,
           problems,
         });
       } catch (error) {
@@ -186,13 +188,14 @@ export function registerExtraTools(server, { client, config, now, failure }) {
         const target = configuredZone(zone);
         const window = adaptiveQuery(parseRange(from, to));
         const fetched = await fetchSecurityEvents(client, target.zoneTag, window.query.from, window.query.to);
-        const { groups, dropped } = aggregateSecurity(fetched.rows);
+        const { groups, dropped, unreadable } = aggregateSecurity(fetched.rows);
         return truncatedResult({
           zone: target.zoneTag,
           project: target.project,
           from: window.query.from,
           to: window.query.to,
           droppedRows: dropped,
+          unreadableRows: unreadable,
           cappedDays: fetched.cappedDays.size,
           groups: [...groups.values()].map((group) => ({
             action: group.action,

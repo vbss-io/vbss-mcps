@@ -22,7 +22,7 @@ import {
 } from "./helpers.js";
 
 function makeContext(route, options = {}) {
-  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, ...options.features } });
+  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, r2: options.accountId !== undefined && options.accountId !== null, ...options.features } });
 }
 
 const ONE_ZONE = [{ zoneTag: ZONE_A, project: "alpha" }];
@@ -115,7 +115,7 @@ test("r2_usage reports dataset problems as classes and refuses without an accoun
   const off = register({});
   const refused = await off.server.call("r2_usage", { from: "2026-11-01", to: "2026-11-18" });
   assert.equal(refused.isError, true);
-  assert.match(refused.content[0].text, /CLOUDFLARE_ACCOUNT_ID is not set/);
+  assert.match(refused.content[0].text, /r2 is disabled: add r2 to CLOUDFLARE_FEATURES/);
   const bad = await register({}, { accountId: ACCOUNT }).server.call("r2_usage", { from: "x", to: "y" });
   assert.equal(bad.isError, true);
 });

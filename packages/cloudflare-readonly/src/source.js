@@ -22,7 +22,7 @@ import {
   ratioOf,
   sumNullable,
 } from "./util.js";
-import { INVALID_HOST } from "./validate.js";
+import { INVALID_HOST, isoOf, parseInstant } from "./validate.js";
 
 export const CONTRACT_VERSION = 1;
 export const ACCOUNT_PROJECT = "account";
@@ -47,12 +47,12 @@ function verifyPath(config) {
 
 function credentialFromVerify(result, now) {
   const status = String(result?.status ?? "unknown").toLowerCase();
-  const expiry = Date.parse(result?.expires_on);
-  const expiresAt = Number.isFinite(expiry) ? new Date(expiry).toISOString() : null;
+  const expiry = parseInstant(result?.expires_on);
+  const expiresAt = expiry === null ? null : isoOf(expiry);
   if (status === "expired") return { state: "expired", expiresAt };
   if (status !== "active") return { state: "unknown", expiresAt };
   if (expiresAt !== null) {
-    const remainingMs = Date.parse(expiresAt) - now.getTime();
+    const remainingMs = expiry - now.getTime();
     if (remainingMs <= 0) return { state: "expired", expiresAt };
     if (remainingMs <= EXPIRING_DAYS * 86400000) return { state: "expiring", expiresAt };
   }
@@ -193,7 +193,7 @@ export async function collectSourceHealth({ client, config }, now = new Date()) 
     "token.split": splitTokens,
     zoneCount: config.zones.length,
     "feature.hostTraffic": config.features.hosts ? "on" : "off: CLOUDFLARE_HOSTS not set",
-    "feature.r2": config.features.r2 ? "on" : "off: CLOUDFLARE_ACCOUNT_ID not set",
+    "feature.r2": config.features.r2 ? "on" : "off: add r2 to CLOUDFLARE_FEATURES (needs CLOUDFLARE_ACCOUNT_ID)",
     "feature.security": config.features.security ? "on" : "off: not in CLOUDFLARE_FEATURES",
     "feature.certificates": config.features.certificates ? "on" : "off: not in CLOUDFLARE_FEATURES",
     "feature.subscriptions": config.features.subscriptions ? "on" : "off: not in CLOUDFLARE_FEATURES",
@@ -348,6 +348,7 @@ async function hostSeriesFor({ client, config, zone, range, today, window, notes
       notes.push(`${label}: ${built.invalidCount} host names failed validation and are grouped under ${INVALID_HOST}`);
     }
     if (built.droppedRows > 0) notes.push(`${label}: ${built.droppedRows} host rows with an invalid date were dropped`);
+    if (built.unreadableRows > 0) notes.push(`${label}: ${built.unreadableRows} host rows with unreadable numbers, those values are unknown`);
     if (built.cappedDays > 0) {
       notes.push(`${label}: host traffic reached the row limit on ${built.cappedDays} days, groups missing on those days are unknown and the rest are partial`);
     }
@@ -374,6 +375,7 @@ async function securitySeriesFor({ client, zone, range, today, window, notes }) 
       notes.push(`${label}: no security events returned for ${window.query.from}..${window.query.to}, no series emitted`);
     }
     if (built.droppedRows > 0) notes.push(`${label}: ${built.droppedRows} security rows with an invalid date were dropped`);
+    if (built.unreadableRows > 0) notes.push(`${label}: ${built.unreadableRows} security rows with unreadable numbers, those values are unknown`);
     if (built.cappedDays > 0) {
       notes.push(`${label}: security events reached the row limit on ${built.cappedDays} days, groups missing on those days are unknown and the rest are partial`);
     }
@@ -460,6 +462,7 @@ async function r2SeriesFor({ client, config, range, today, notes }) {
   const built = buildR2Series({ range, today, bucketConfig: config.r2Buckets, r2 });
   if (built.buckets.length === 0) notes.push("r2: no bucket data returned, no series emitted");
   if (built.droppedRows > 0) notes.push(`r2: ${built.droppedRows} rows with an invalid date were dropped`);
+  if (built.unreadableRows > 0) notes.push(`r2: ${built.unreadableRows} rows with unreadable numbers, those values are unknown`);
   if (built.unclassifiedCount > 0) {
     notes.push(`r2: ${built.unclassifiedCount} operation types are not classified as Class A or B, the estimate is partial`);
   }
@@ -517,6 +520,7 @@ export async function collectSourceSnapshot({ client, config }, { from, to }, no
       for (const key of emptyMonths) failedKeys.add(key);
     }
     if (traffic.invalidRows > 0) notes.push(`${label}: ${traffic.invalidRows} analytics rows with an invalid date were dropped`);
+    if (traffic.unreadableRows > 0) notes.push(`${label}: ${traffic.unreadableRows} analytics rows with unreadable numbers, those values are unknown`);
     const byMonth = monthlySums(traffic.days);
     for (const metric of ZONE_METRICS) {
       series.push(seriesFor(zone, metric, traffic.windows, byMonth, failedKeys, today));

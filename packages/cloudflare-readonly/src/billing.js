@@ -1,5 +1,5 @@
 import { floorDays, sumNullable } from "./util.js";
-import { enumValue, planClass, SUBSCRIPTION_STATES } from "./validate.js";
+import { enumValue, parseInstant, planClass, priceOf, SUBSCRIPTION_STATES } from "./validate.js";
 
 const MONTHS_PER_FREQUENCY = { monthly: 1, quarterly: 3, yearly: 12, annually: 12, annual: 12 };
 const INACTIVE_STATES = new Set(["cancelled", "canceled", "expired", "failed"]);
@@ -17,12 +17,14 @@ export function describeSubscription(subscription, nowMs) {
   if (subscription === null || typeof subscription !== "object") {
     return { planName: null, monthlyUsd: null, daysToRenewal: null, state: null, issue: "no subscription returned" };
   }
-  const price = Number.isFinite(subscription.price) ? subscription.price : null;
+  const price = priceOf(subscription.price);
   const currency = typeof subscription.currency === "string" ? subscription.currency.toUpperCase() : null;
   const months = MONTHS_PER_FREQUENCY[String(subscription.frequency ?? "").toLowerCase()] ?? null;
   let monthlyUsd = null;
   let issue = null;
-  if (price === 0) {
+  if (subscription.price !== undefined && subscription.price !== null && price === null) {
+    issue = "price out of range";
+  } else if (price === 0) {
     monthlyUsd = 0;
   } else if (price !== null && currency !== "USD") {
     issue = "price not in USD";
@@ -31,12 +33,12 @@ export function describeSubscription(subscription, nowMs) {
   } else if (price !== null) {
     monthlyUsd = price / months;
   }
-  const renewal = Date.parse(subscription.current_period_end);
+  const renewal = parseInstant(subscription.current_period_end);
   const planName = subscription.rate_plan?.public_name ?? subscription.rate_plan?.id ?? null;
   return {
     planName: planName === null ? null : planClass(planName),
     monthlyUsd,
-    daysToRenewal: Number.isFinite(renewal) ? floorDays(nowMs, renewal) : null,
+    daysToRenewal: renewal === null ? null : floorDays(nowMs, renewal),
     state: typeof subscription.state === "string" ? enumValue(subscription.state, SUBSCRIPTION_STATES) : null,
     issue,
   };

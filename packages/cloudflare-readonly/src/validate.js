@@ -4,12 +4,41 @@ export const OTHER = "other";
 
 const LABEL_PATTERN = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 const BUCKET_PATTERN = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
+const INSTANT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2}))?$/;
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const INSTANT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+const MAX_PRICE = 1e6;
+
+function daysInMonth(year, month) {
+  return [31, year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+}
+
+export function parseInstant(value) {
+  if (typeof value !== "string") return null;
+  const match = INSTANT_PATTERN.exec(value);
+  if (match === null) return null;
+  const [year, month, day, hour, minute, second] = [1, 2, 3, 4, 5, 6].map((index) => Number(match[index] ?? 0));
+  if (year < 1970 || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  let offsetMs = 0;
+  const zone = match[8];
+  if (zone !== undefined && zone !== "Z") {
+    const offsetHour = Number(zone.slice(1, 3));
+    const offsetMinute = Number(zone.slice(4, 6));
+    if (offsetHour > 23 || offsetMinute > 59) return null;
+    offsetMs = (zone[0] === "-" ? -1 : 1) * (offsetHour * 60 + offsetMinute) * 60000;
+  }
+  const fractionMs = match[7] === undefined ? 0 : Math.floor(Number(`0.${match[7]}`) * 1000);
+  const ms = Date.UTC(year, month - 1, day, hour, minute, second, fractionMs) - offsetMs;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function isoOf(ms) {
+  return new Date(ms).toISOString();
+}
 
 export function normalizeHostname(value) {
   if (typeof value !== "string") return null;
-  const host = value.toLowerCase();
+  const host = (value.endsWith(".") ? value.slice(0, -1) : value).toLowerCase();
   if (host.length === 0 || host.length > 253) return null;
   return host.split(".").every((label) => LABEL_PATTERN.test(label)) ? host : null;
 }
@@ -23,17 +52,24 @@ export function bucketName(value) {
 }
 
 export function validDay(value) {
-  if (typeof value !== "string" || !DAY_PATTERN.test(value)) return false;
-  const parsed = new Date(`${value}T00:00:00Z`);
-  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+  return typeof value === "string" && DAY_PATTERN.test(value) && parseInstant(value) !== null;
 }
 
 export function dayOfInstant(value) {
-  if (typeof value !== "string" || !INSTANT_PATTERN.test(value)) return null;
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return null;
-  const day = value.slice(0, 10);
-  return validDay(day) ? day : null;
+  const ms = parseInstant(value);
+  return ms === null ? null : isoOf(ms).slice(0, 10);
+}
+
+export function countOf(value) {
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+export function isBadNumber(value) {
+  return value !== undefined && value !== null && countOf(value) === null;
+}
+
+export function priceOf(value) {
+  return Number.isFinite(value) && value >= 0 && value < MAX_PRICE ? value : null;
 }
 
 export function enumValue(value, allowed) {

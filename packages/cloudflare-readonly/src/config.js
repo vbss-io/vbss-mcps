@@ -96,7 +96,7 @@ export function parseFeatures(value, { hosts, accountId }) {
   if (listed.has("r2") && accountId === null) throw new Error("CLOUDFLARE_FEATURES lists r2 but CLOUDFLARE_ACCOUNT_ID is not set");
   return {
     hosts: hosts.length > 0,
-    r2: accountId !== null,
+    r2: listed.has("r2"),
     security: listed.has("security"),
     certificates: listed.has("certificates"),
     subscriptions: listed.has("subscriptions"),

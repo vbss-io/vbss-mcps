@@ -143,12 +143,13 @@ export function sumNullable(values) {
     if (!Number.isFinite(value)) return null;
     total += value;
   }
-  return total;
+  return Number.isFinite(total) ? total : null;
 }
 
 export function ratioOf(part, whole) {
   if (!Number.isFinite(part) || !Number.isFinite(whole) || whole <= 0) return null;
-  return part / whole;
+  const ratio = part / whole;
+  return Number.isFinite(ratio) && ratio >= 0 && ratio <= 1 ? ratio : null;
 }
 
 const GRAPHQL_PERMISSION_PATTERN = /access|permission|authori[sz]|forbidden|not allowed/i;

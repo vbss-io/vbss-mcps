@@ -1,5 +1,5 @@
 import { floorDays } from "./util.js";
-import { CERT_TYPES, enumValue } from "./validate.js";
+import { CERT_TYPES, enumValue, isoOf, parseInstant } from "./validate.js";
 
 export const CERT_EXPIRING_DAYS = 14;
 
@@ -12,8 +12,8 @@ export async function fetchCertificatePacks(client, zoneTag) {
 function packExpiry(pack) {
   const stamps = (Array.isArray(pack?.certificates) ? pack.certificates : [])
     .filter((certificate) => certificate?.status === undefined || String(certificate.status).toLowerCase() === "active")
-    .map((certificate) => Date.parse(certificate?.expires_on))
-    .filter((stamp) => Number.isFinite(stamp));
+    .map((certificate) => parseInstant(certificate?.expires_on))
+    .filter((stamp) => stamp !== null);
   return stamps.length === 0 ? null : Math.min(...stamps);
 }
 
@@ -31,7 +31,7 @@ export function summarizeCertificates(packs, nowMs) {
     .sort((a, b) => (a[0] < b[0] ? -1 : 1))
     .map(([type, expiry]) => ({
       type,
-      expiresAt: new Date(expiry).toISOString(),
+      expiresAt: isoOf(expiry),
       daysToExpiry: floorDays(nowMs, expiry),
     }));
 }

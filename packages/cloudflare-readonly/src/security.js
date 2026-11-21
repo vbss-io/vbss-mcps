@@ -1,6 +1,6 @@
 import { CloudflareApiError } from "./client.js";
 import { dailyPoints, fetchCapped, sumNullable } from "./util.js";
-import { ACTIONS, enumValue, SOURCES, validDay } from "./validate.js";
+import { ACTIONS, countOf, enumValue, isBadNumber, SOURCES, validDay } from "./validate.js";
 
 export const SECURITY_ROW_LIMIT = 10000;
 
@@ -35,6 +35,7 @@ export function aggregateSecurity(rows) {
   const groups = new Map();
   const days = new Set();
   let dropped = 0;
+  let unreadable = 0;
   for (const row of rows) {
     const day = row.dimensions?.date;
     if (!validDay(day)) {
@@ -42,19 +43,20 @@ export function aggregateSecurity(rows) {
       continue;
     }
     days.add(day);
+    if (isBadNumber(row.count)) unreadable += 1;
     const action = enumValue(row.dimensions?.action, ACTIONS);
     const source = enumValue(row.dimensions?.source, SOURCES);
     const key = `${action}|${source}`;
     if (!groups.has(key)) groups.set(key, { action, source, days: new Map() });
     const group = groups.get(key);
     if (!group.days.has(day)) group.days.set(day, []);
-    group.days.get(day).push(Number.isFinite(row.count) ? row.count : null);
+    group.days.get(day).push(countOf(row.count));
   }
-  return { groups, days, dropped };
+  return { groups, days, dropped, unreadable };
 }
 
 export function buildSecuritySeries({ zone, range, today, earliest, fetched }) {
-  const { groups, days, dropped } = aggregateSecurity(fetched.rows);
+  const { groups, days, dropped, unreadable } = aggregateSecurity(fetched.rows);
   const series = [...groups.keys()].sort().map((key) => {
     const group = groups.get(key);
     return {
@@ -69,7 +71,7 @@ export function buildSecuritySeries({ zone, range, today, earliest, fetched }) {
       }),
     };
   });
-  return { series, cappedDays: fetched.cappedDays.size, droppedRows: dropped };
+  return { series, cappedDays: fetched.cappedDays.size, droppedRows: dropped, unreadableRows: unreadable };
 }
 
 export function securityPlaceholderSeries({ zone, range, today, earliest }) {

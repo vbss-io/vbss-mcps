@@ -19,7 +19,7 @@ import {
 } from "./helpers.js";
 
 function makeContext(route, options = {}) {
-  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, ...options.features } });
+  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, r2: options.accountId !== undefined && options.accountId !== null, ...options.features } });
 }
 
 const ONE_ZONE = [{ zoneTag: ZONE_A, project: "alpha" }];
@@ -115,7 +115,7 @@ test("source_health shows the features off when their env is absent and does not
   const ctx = makeContext(featureRoute(), { zones: ONE_ZONE });
   const health = await collectSourceHealth(ctx, NOW);
   assert.equal(health.details["feature.hostTraffic"], "off: CLOUDFLARE_HOSTS not set");
-  assert.equal(health.details["feature.r2"], "off: CLOUDFLARE_ACCOUNT_ID not set");
+  assert.equal(health.details["feature.r2"], "off: add r2 to CLOUDFLARE_FEATURES (needs CLOUDFLARE_ACCOUNT_ID)");
   assert.equal(health.details[`series.hostTraffic.${ZONE_A}`], undefined);
   assert.equal(health.details["series.r2.storage"], undefined);
   assert.ok(!ctx.calls.some((call) => /r2|clientRequestHTTPHost/.test(call.path + (call.body?.query ?? ""))));

@@ -1,6 +1,6 @@
 import { CloudflareApiError, isAuthError } from "./client.js";
 import { messageOf, monthWindows, sumNullable } from "./util.js";
-import { enumValue, planClass, validDay, normalizeHostname, ZONE_STATUSES } from "./validate.js";
+import { countOf, enumValue, isBadNumber, normalizeHostname, planClass, validDay, ZONE_STATUSES } from "./validate.js";
 
 export const TRAFFIC_QUERY = `query ZoneTraffic($zoneTag: string, $from: string, $to: string) {
   viewer {
@@ -23,19 +23,19 @@ export const TRAFFIC_METRICS = [
   { metric: "bytes", field: "bytes", unit: "bytes" },
 ];
 
-function numberOf(value) {
-  return Number.isFinite(value) ? value : null;
+function hasUnreadableNumber(row) {
+  return [row.sum?.requests, row.sum?.cachedRequests, row.sum?.pageViews, row.sum?.bytes, row.sum?.threats, row.uniq?.uniques].some(isBadNumber);
 }
 
 function toDay(row) {
   return {
     date: row.dimensions?.date ?? null,
-    requests: numberOf(row.sum?.requests),
-    cachedRequests: numberOf(row.sum?.cachedRequests),
-    pageViews: numberOf(row.sum?.pageViews),
-    uniques: numberOf(row.uniq?.uniques),
-    threats: numberOf(row.sum?.threats),
-    bytes: numberOf(row.sum?.bytes),
+    requests: countOf(row.sum?.requests),
+    cachedRequests: countOf(row.sum?.cachedRequests),
+    pageViews: countOf(row.sum?.pageViews),
+    uniques: countOf(row.uniq?.uniques),
+    threats: countOf(row.sum?.threats),
+    bytes: countOf(row.sum?.bytes),
   };
 }
 
@@ -55,6 +55,7 @@ export async function fetchTraffic(client, zoneTag, from, to) {
   const failed = [];
   const loaded = [];
   let invalidRows = 0;
+  let unreadableRows = 0;
   for (let index = 0; index < windows.length; index++) {
     const window = windows[index];
     try {
@@ -66,6 +67,7 @@ export async function fetchTraffic(client, zoneTag, from, to) {
       const all = zone.httpRequests1dGroups ?? [];
       const rows = all.filter((row) => validDay(row.dimensions?.date));
       invalidRows += all.length - rows.length;
+      unreadableRows += rows.filter(hasUnreadableNumber).length;
       days.push(...rows.map(toDay));
       loaded.push({ ...window, rowCount: rows.length });
     } catch (error) {
@@ -78,7 +80,7 @@ export async function fetchTraffic(client, zoneTag, from, to) {
     }
   }
   days.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-  return { windows, days, loaded, failed, invalidRows };
+  return { windows, days, loaded, failed, invalidRows, unreadableRows };
 }
 
 export const TRAFFIC_FIELDS = ["requests", "cachedRequests", "pageViews", "uniques", "threats", "bytes"];

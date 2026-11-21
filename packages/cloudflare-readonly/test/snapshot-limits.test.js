@@ -20,7 +20,7 @@ import {
 } from "./helpers.js";
 
 function makeContext(route, options = {}) {
-  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, ...options.features } });
+  return baseMakeContext(route, { ...options, features: { ...ALL_FEATURES, r2: options.accountId !== undefined && options.accountId !== null, ...options.features } });
 }
 
 const LIMIT = 10000;

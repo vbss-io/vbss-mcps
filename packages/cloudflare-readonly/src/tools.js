@@ -58,6 +58,7 @@ export function registerTools(server, { client, config, now = () => new Date() }
           notes: [
             ...traffic.failed.map((window) => `analytics query failed for ${window.key}: ${window.message}`),
             ...(traffic.invalidRows > 0 ? [`${traffic.invalidRows} rows with an invalid date were dropped`] : []),
+            ...(traffic.unreadableRows > 0 ? [`${traffic.unreadableRows} rows with unreadable numbers, those values are unknown`] : []),
           ],
         });
       } catch (error) {

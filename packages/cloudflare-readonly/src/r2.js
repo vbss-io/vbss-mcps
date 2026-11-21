@@ -1,7 +1,7 @@
 import { CloudflareApiError } from "./client.js";
 import { projectForBucket } from "./config.js";
 import { addDays, classifyError, dailyPoints, eachDay, monthWindows, sumNullable } from "./util.js";
-import { bucketName, dayOfInstant } from "./validate.js";
+import { bucketName, countOf, dayOfInstant, isBadNumber } from "./validate.js";
 
 export const R2_PRICING = {
   source: "https://developers.cloudflare.com/r2/pricing/",
@@ -162,9 +162,6 @@ function bucketOf(row) {
   return bucketName(row.dimensions?.bucketName);
 }
 
-function numberOrNull(value) {
-  return Number.isFinite(value) ? value : null;
-}
 
 function maxNullable(current, value) {
   if (current === null || value === null) return null;
@@ -179,6 +176,7 @@ export function indexMonth(month) {
   const unclassified = new Set();
   const buckets = new Set();
   let dropped = 0;
+  let unreadable = 0;
   for (const row of month.datasets.storage.rows ?? []) {
     const day = dayOf(row);
     if (day === null) {
@@ -188,10 +186,11 @@ export function indexMonth(month) {
     const bucket = bucketOf(row);
     buckets.add(bucket);
     storageDays.add(day);
+    if ([row.max?.payloadSize, row.max?.objectCount].some(isBadNumber)) unreadable += 1;
     const key = `${bucket}|${day}`;
     const current = storage.get(key) ?? { payload: 0, objects: 0 };
-    current.payload = maxNullable(current.payload, numberOrNull(row.max?.payloadSize));
-    current.objects = maxNullable(current.objects, numberOrNull(row.max?.objectCount));
+    current.payload = maxNullable(current.payload, countOf(row.max?.payloadSize));
+    current.objects = maxNullable(current.objects, countOf(row.max?.objectCount));
     storage.set(key, current);
   }
   for (const row of month.datasets.operations.rows ?? []) {
@@ -202,8 +201,9 @@ export function indexMonth(month) {
     }
     const bucket = bucketOf(row);
     buckets.add(bucket);
+    if (isBadNumber(row.sum?.requests)) unreadable += 1;
     const action = String(row.dimensions?.actionType ?? "");
-    const requests = numberOrNull(row.sum?.requests);
+    const requests = countOf(row.sum?.requests);
     const key = `${bucket}|${day}`;
     const current = operations.get(key) ?? { a: [], b: [] };
     if (CLASS_A_ACTIONS.has(action)) current.a.push(requests);
@@ -219,13 +219,14 @@ export function indexMonth(month) {
     }
     const bucket = bucketOf(row);
     buckets.add(bucket);
+    if ([row.sum?.bytesUpload, row.sum?.bytesDownload].some(isBadNumber)) unreadable += 1;
     const key = `${bucket}|${day}`;
     const current = bandwidth.get(key) ?? { up: [], down: [] };
-    current.up.push(numberOrNull(row.sum?.bytesUpload));
-    current.down.push(numberOrNull(row.sum?.bytesDownload));
+    current.up.push(countOf(row.sum?.bytesUpload));
+    current.down.push(countOf(row.sum?.bytesDownload));
     bandwidth.set(key, current);
   }
-  return { storage, storageDays, operations, bandwidth, unclassified, buckets, dropped };
+  return { storage, storageDays, operations, bandwidth, unclassified, buckets, dropped, unreadable };
 }
 
 function datasetState(month, dataset, index) {
@@ -249,11 +250,13 @@ export function bucketDay(indexes, bucket, day, kind) {
   if (kind === "classA" || kind === "classB") {
     if (datasetState(month, "operations", index) === "unknown") return null;
     const row = index.operations.get(key);
+    if (row === undefined && month.datasets.operations.truncatedDays.has(day)) return null;
     const values = row === undefined ? [] : kind === "classA" ? row.a : row.b;
     return { value: sumNullable(values), partial: index.unclassified.size > 0 || month.datasets.operations.truncatedDays.has(day) };
   }
   if (datasetState(month, "bandwidth", index) === "unknown") return null;
   const row = index.bandwidth.get(key);
+  if (row === undefined && month.datasets.bandwidth.truncatedDays.has(day)) return null;
   const values = row === undefined ? [] : kind === "downloaded" ? row.down : row.up;
   return { value: sumNullable(values), partial: month.datasets.bandwidth.truncatedDays.has(day) };
 }
@@ -292,10 +295,11 @@ export function estimateMonth({ entry, today, iaDetected }) {
   const list = [...usages.values()];
   if (list.some((usage) => usage.gbMonth === null || usage.a === null || usage.b === null)) return null;
   const total = {
-    gbMonth: list.reduce((sum, usage) => sum + usage.gbMonth, 0),
-    a: list.reduce((sum, usage) => sum + usage.a, 0),
-    b: list.reduce((sum, usage) => sum + usage.b, 0),
+    gbMonth: sumNullable(list.map((usage) => usage.gbMonth)),
+    a: sumNullable(list.map((usage) => usage.a)),
+    b: sumNullable(list.map((usage) => usage.b)),
   };
+  if (Object.values(total).some((value) => value === null)) return null;
   const cost = {
     storage: Math.max(0, total.gbMonth - R2_PRICING.storageFreeGbMonth) * R2_PRICING.storageUsdPerGbMonth,
     a: (Math.max(0, total.a - R2_PRICING.classAFreeOperations) / 1000000) * R2_PRICING.classAUsdPerMillion,
@@ -332,10 +336,12 @@ export function buildR2Series({ range, today, bucketConfig, r2 }) {
   const buckets = new Set();
   const unclassified = new Set();
   let droppedRows = 0;
+  let unreadableRows = 0;
   for (const { index } of indexes.values()) {
     for (const bucket of index.buckets) buckets.add(bucket);
     for (const name of index.unclassified) unclassified.add(name);
     droppedRows += index.dropped;
+    unreadableRows += index.unreadable;
   }
   const hasProblem = [...r2.months.values()].some((month) => Object.values(month.datasets).some((state) => state.problem !== null));
   if (buckets.size === 0 && hasProblem) {
@@ -371,5 +377,5 @@ export function buildR2Series({ range, today, bucketConfig, r2 }) {
     series.push(monthly("r2_storage_gb_month", "gb-month", (value) => value.gbMonth));
     series.push(monthly("r2_cost_estimate_usd", "usd", (value) => value.costUsd));
   }
-  return { series, estimates, unclassifiedCount: unclassified.size, droppedRows, buckets: [...buckets].sort() };
+  return { series, estimates, unclassifiedCount: unclassified.size, droppedRows, unreadableRows, buckets: [...buckets].sort() };
 }
