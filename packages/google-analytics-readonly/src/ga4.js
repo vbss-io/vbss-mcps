@@ -1,4 +1,4 @@
-import { isSafeEventName, MAX_PATH_SEGMENTS, REDACTED_LABEL, sanitizeEnum, sanitizeLabel, sanitizeLandingPage } from "./breakdowns.js";
+import { isSafeEventName, MAX_PATH_SEGMENTS, REDACTED_LABEL, sanitizeAudience, sanitizeChannel, sanitizeCountry, sanitizeDevice, sanitizeLabel, sanitizeLandingPage } from "./breakdowns.js";
 import { formatDay, parseRange } from "./dates.js";
 import { InputError } from "./util.js";
 
@@ -45,11 +45,11 @@ const FREE_TEXT_DIMENSIONS = {
   sessionSource: sanitizeLabel,
   sessionMedium: sanitizeLabel,
   sessionSourceMedium: sanitizeLabel,
-  firstUserDefaultChannelGroup: sanitizeEnum,
-  sessionDefaultChannelGroup: sanitizeEnum,
-  deviceCategory: sanitizeEnum,
-  country: sanitizeEnum,
-  newVsReturning: sanitizeEnum,
+  firstUserDefaultChannelGroup: sanitizeChannel,
+  sessionDefaultChannelGroup: sanitizeChannel,
+  deviceCategory: sanitizeDevice,
+  country: sanitizeCountry,
+  newVsReturning: sanitizeAudience,
   eventName: (value) => (isSafeEventName(value) ? value : REDACTED_LABEL),
   landingPage: (value) => sanitizeLandingPage(value, MAX_PATH_SEGMENTS),
   pagePath: (value) => sanitizeLandingPage(value, MAX_PATH_SEGMENTS),

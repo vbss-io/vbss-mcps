@@ -1,6 +1,8 @@
 export const OTHER_LABEL = "(other)";
 export const NOT_SET_LABEL = "(not set)";
 export const REDACTED_LABEL = "(redacted)";
+export const OTHER_VALUE = "other";
+export const MAX_COUNTRY_WORDS = 4;
 export const TOP_N = 10;
 export const MAX_LANDING_SEGMENTS = 2;
 export const MAX_PATH_SEGMENTS = 6;
@@ -11,7 +13,33 @@ export const EVENT_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
 
 const KNOWN_TOKENS = new Set(["(direct)", "(none)", "(not set)", "(other)", "(data not available)"]);
 const SOURCE_SIDE = /^[a-z0-9][a-z0-9._-]{0,48}$/;
-const ENUM_VALUE = /^\p{L}[\p{L} .()'’&-]{0,48}$/u;
+const COUNTRY_VALUE = /^\p{L}[\p{L} ()'\u2019&-]{0,48}$/u;
+
+const DEVICES = ["desktop", "mobile", "tablet", "smart tv", "(not set)"];
+const AUDIENCES = ["new", "returning", "(not set)"];
+const CHANNELS = [
+  "Direct",
+  "Organic Search",
+  "Paid Search",
+  "Organic Social",
+  "Paid Social",
+  "Email",
+  "Affiliates",
+  "Referral",
+  "Display",
+  "Organic Video",
+  "Paid Video",
+  "Organic Shopping",
+  "Paid Shopping",
+  "Cross-network",
+  "Audio",
+  "SMS",
+  "Mobile Push Notifications",
+  "Paid Other",
+  "Unassigned",
+  "(other)",
+  "(not set)",
+];
 const PATH_SEGMENT = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const ID_LIKE_SEGMENT = [/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i, /^[0-9a-f]{12,}$/i];
 
@@ -59,13 +87,29 @@ export function sanitizeLabel(value) {
   return sides.join(" / ");
 }
 
-export function sanitizeEnum(value) {
+function fixedList(allowed) {
+  const canonical = new Map(allowed.map((item) => [item.toLowerCase(), item]));
+  return (value) => {
+    const text = normalizeInput(value);
+    if (text === null) return OTHER_VALUE;
+    const trimmed = text.trim();
+    if (!trimmed) return NOT_SET_LABEL;
+    return canonical.get(trimmed.toLowerCase()) ?? OTHER_VALUE;
+  };
+}
+
+export const sanitizeDevice = fixedList(DEVICES);
+export const sanitizeAudience = fixedList(AUDIENCES);
+export const sanitizeChannel = fixedList(CHANNELS);
+
+export function sanitizeCountry(value) {
   const text = normalizeInput(value);
   if (text === null) return REDACTED_LABEL;
   const trimmed = text.trim();
   if (!trimmed) return NOT_SET_LABEL;
-  if (KNOWN_TOKENS.has(trimmed.toLowerCase())) return trimmed.toLowerCase();
-  return ENUM_VALUE.test(trimmed) && !isTokenLike(trimmed) ? trimmed : REDACTED_LABEL;
+  if (trimmed.toLowerCase() === NOT_SET_LABEL) return NOT_SET_LABEL;
+  const words = trimmed.split(/\s+/).length;
+  return COUNTRY_VALUE.test(trimmed) && words <= MAX_COUNTRY_WORDS && !isTokenLike(trimmed) ? trimmed : REDACTED_LABEL;
 }
 
 function sanitizeSegment(segment) {
@@ -95,7 +139,7 @@ export const BREAKDOWNS = {
     dimension: "sessionDefaultChannelGroup",
     metrics: null,
     topN: null,
-    normalize: sanitizeEnum,
+    normalize: sanitizeChannel,
   },
   first_user_channel: {
     label: "first_user_channel",
@@ -103,7 +147,7 @@ export const BREAKDOWNS = {
     dimension: "firstUserDefaultChannelGroup",
     metrics: ["newUsers"],
     topN: null,
-    normalize: sanitizeEnum,
+    normalize: sanitizeChannel,
   },
   source_medium: {
     label: "source_medium",
@@ -119,7 +163,7 @@ export const BREAKDOWNS = {
     dimension: "deviceCategory",
     metrics: ["sessions"],
     topN: TOP_N,
-    normalize: sanitizeEnum,
+    normalize: sanitizeDevice,
   },
   country: {
     label: "country",
@@ -127,7 +171,7 @@ export const BREAKDOWNS = {
     dimension: "country",
     metrics: ["sessions"],
     topN: TOP_N,
-    normalize: sanitizeEnum,
+    normalize: sanitizeCountry,
   },
   landing_page: {
     label: "landing_page",
@@ -143,7 +187,7 @@ export const BREAKDOWNS = {
     dimension: "newVsReturning",
     metrics: ["activeUsers", "sessions"],
     topN: null,
-    normalize: sanitizeEnum,
+    normalize: sanitizeAudience,
   },
 };
 

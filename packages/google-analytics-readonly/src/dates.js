@@ -31,6 +31,33 @@ export function todayIn(now, timeZone) {
   return `${pick("year")}-${pick("month")}-${pick("day")}`;
 }
 
+function zoneOffsetMs(instant, timeZone) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(instant);
+  const pick = (type) => Number(parts.find((part) => part.type === type).value);
+  const local = Date.UTC(pick("year"), pick("month") - 1, pick("day"), pick("hour"), pick("minute"), pick("second"));
+  return local - Math.floor(instant.getTime() / 1000) * 1000;
+}
+
+export function zonedDayStart(day, timeZone) {
+  const guess = parseDay(day, "day").getTime();
+  const first = guess - zoneOffsetMs(new Date(guess), timeZone);
+  return new Date(guess - zoneOffsetMs(new Date(first), timeZone));
+}
+
+export function zonedDayEnd(day, timeZone) {
+  const next = formatDay(addDays(parseDay(day, "day"), 1));
+  return new Date(zonedDayStart(next, timeZone).getTime() - 1000);
+}
+
 export function addDays(date, days) {
   return new Date(date.getTime() + days * DAY_MS);
 }

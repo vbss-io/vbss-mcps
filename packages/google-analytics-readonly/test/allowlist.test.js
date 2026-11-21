@@ -6,7 +6,10 @@ import {
   MAX_LABEL_LENGTH,
   MAX_PATH_SEGMENTS,
   REDACTED_LABEL,
-  sanitizeEnum,
+  sanitizeAudience,
+  sanitizeChannel,
+  sanitizeCountry,
+  sanitizeDevice,
   sanitizeLabel,
   sanitizeLandingPage,
 } from "../src/breakdowns.js";
@@ -88,15 +91,40 @@ test("sanitizeLabel is an allowlist: only strict source and medium shapes surviv
   assert.equal(sanitizeLabel("%E0%A4%A / x"), REDACTED_LABEL);
 });
 
-test("sanitizeEnum passes GA enumerations and redacts everything else", () => {
-  for (const value of ["Organic Search", "Direct", "Paid Social", "Cross-network", "Brazil", "Bosnia & Herzegovina", "desktop", "new", "returning", "São Tomé & Príncipe", "(not set)"]) {
-    assert.equal(sanitizeEnum(value), value);
+test("device, audience and channel values come from fixed lists, anything else is other", () => {
+  assert.equal(sanitizeDevice("Desktop"), "desktop");
+  assert.equal(sanitizeDevice("smart tv"), "smart tv");
+  assert.equal(sanitizeDevice("(not set)"), "(not set)");
+  assert.equal(sanitizeDevice(""), "(not set)");
+  assert.equal(sanitizeDevice("joao@gmail.com"), "other");
+  assert.equal(sanitizeDevice("joao%2540gmail.com"), "other");
+  assert.equal(sanitizeDevice("%E0%A4%A"), "other");
+  assert.equal(sanitizeDevice("wearable"), "other");
+  assert.equal(sanitizeAudience("NEW"), "new");
+  assert.equal(sanitizeAudience("returning"), "returning");
+  assert.equal(sanitizeAudience("(not set)"), "(not set)");
+  assert.equal(sanitizeAudience("maria silva"), "other");
+  const channels = [
+    "Direct", "Organic Search", "Paid Search", "Organic Social", "Paid Social", "Email", "Affiliates", "Referral", "Display",
+    "Organic Video", "Paid Video", "Organic Shopping", "Paid Shopping", "Cross-network", "Audio", "SMS",
+    "Mobile Push Notifications", "Paid Other", "Unassigned", "(other)", "(not set)",
+  ];
+  for (const channel of channels) assert.equal(sanitizeChannel(channel), channel);
+  assert.equal(sanitizeChannel("organic search"), "Organic Search");
+  assert.equal(sanitizeChannel("Newsletter Maria"), "other");
+  assert.equal(sanitizeChannel("joao@gmail.com"), "other");
+  assert.equal(sanitizeChannel(undefined), "(not set)");
+});
+
+test("country allows at most four words without dots, anything else is redacted", () => {
+  for (const value of ["Brazil", "Bosnia & Herzegovina", "S\u00E3o Tom\u00E9 & Pr\u00EDncipe", "United Arab Emirates", "(not set)", "Cote d'Ivoire"]) {
+    assert.equal(sanitizeCountry(value), value);
   }
-  for (const value of ["+55 11 98765-4321", "joao@gmail.com", "joao＠gmail.com", "joao%2540gmail.com", "Brazil 2026", "a1", "OrganicSearchChannelGroupX", "x".repeat(60), "john%40x.com"]) {
-    assert.equal(sanitizeEnum(value), REDACTED_LABEL, value);
+  for (const value of ["St. Barth", "one two three four five", "+55 11 98765-4321", "joao@gmail.com", "joao%2540gmail.com", "Brazil 2026", "x".repeat(60), "%E0%A4%A", "OrganicSearchChannelX"]) {
+    assert.equal(sanitizeCountry(value), REDACTED_LABEL, value);
   }
-  assert.equal(sanitizeEnum(""), "(not set)");
-  assert.equal(sanitizeEnum("(DIRECT)"), "(direct)");
+  assert.equal(sanitizeCountry(""), "(not set)");
+  assert.equal(sanitizeCountry("(NOT SET)"), "(not set)");
 });
 
 test("sanitizeLandingPage keeps only slug-like segments and replaces the rest with :id", () => {
@@ -159,7 +187,7 @@ test("snapshot dimension values never carry hostile free text", async () => {
   const snapshot = await collectSourceSnapshot(env.ctx, RANGE);
   assert.deepEqual(values(find(snapshot, "sessions", { project: "acme-site", source_medium: "google / organic" })), [null, 100, null]);
   assert.deepEqual(values(find(snapshot, "sessions", { project: "acme-site", source_medium: REDACTED_LABEL })), [null, 9, null]);
-  assert.ok(find(snapshot, "newUsers", { project: "acme-site", first_user_channel: REDACTED_LABEL }));
+  assert.ok(find(snapshot, "newUsers", { project: "acme-site", first_user_channel: "other" }));
   assert.ok(find(snapshot, "sessions", { project: "acme-site", country: REDACTED_LABEL }));
   assert.ok(find(snapshot, "sessions", { project: "acme-site", landing_page: "/u/:id" }));
   const text = JSON.stringify(snapshot);
@@ -181,7 +209,7 @@ test("collapsed labels give null for non additive metrics and sums for additive 
     }),
   });
   const snapshot = await collectSourceSnapshot(env.ctx, RANGE);
-  const dims = { project: "acme-site", channel: REDACTED_LABEL };
+  const dims = { project: "acme-site", channel: "other" };
   assert.deepEqual(values(find(snapshot, "sessions", dims)), [null, 22, null]);
   assert.deepEqual(values(find(snapshot, "activeUsers", dims)), [null, null, null]);
   assert.deepEqual(values(find(snapshot, "engagementRate", dims)), [null, null, null]);

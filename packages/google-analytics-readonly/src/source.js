@@ -1,7 +1,7 @@
 import { listAdminResource, probeAdminApi } from "./admin.js";
 import { BREAKDOWNS, BREAKDOWN_KEYS, isSafeEventName, OTHER_LABEL, sanitizeLabel } from "./breakdowns.js";
 import { DEFAULT_KEY_EVENTS_TOP } from "./config.js";
-import { addDays, dayWindows, formatDay, isPartialWindow, monthWindows, parseRange, todayIn } from "./dates.js";
+import { addDays, dayWindows, formatDay, isPartialWindow, monthWindows, parseRange, todayIn, zonedDayEnd, zonedDayStart } from "./dates.js";
 import { fetchRealtimeActiveUsers, fetchReportRows, REALTIME_WINDOW_MINUTES } from "./ga4.js";
 import { classifyError, compareStrings, describeTokenFailure, InputError, sha256 } from "./util.js";
 
@@ -193,7 +193,7 @@ function groupByPeriod(rows, keyOf) {
 }
 
 function degradedBy(report) {
-  return report.flags.thresholded || report.flags.sampled || report.flags.otherRow;
+  return report.flags.thresholded || report.flags.sampled || report.flags.otherRow || report.truncated;
 }
 
 function canZeroFill(report, skipped) {
@@ -495,7 +495,10 @@ export async function collectSourceSnapshot(ctx, { from, to }) {
     notes.push("Funnel series are a proxy: distinct active users per event, not a sequential funnel; users are not additive across periods");
   }
   series.sort((a, b) => compareStrings(seriesKey(a), seriesKey(b)));
-  const period = { from: `${fromDay}T00:00:00.000Z`, to: `${toDay}T23:59:59.000Z` };
+  const period = {
+    from: zonedDayStart(fromDay, ctx.config.timezone).toISOString(),
+    to: zonedDayEnd(toDay, ctx.config.timezone).toISOString(),
+  };
   return {
     contractVersion: CONTRACT_VERSION,
     revision: sha256(JSON.stringify({ period, series })),
