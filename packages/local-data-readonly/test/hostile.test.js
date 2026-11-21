@@ -97,7 +97,7 @@ test("safe helpers apply the allowlist shape", () => {
   for (const value of [1e15 + 1, Infinity, Number.NaN, 1e308]) assert.equal(inRange(value), false);
   assert.equal(shownPath("ledger/a.csv"), "ledger/a.csv");
   assert.equal(shownPath("export-2026-10-31.csv"), "export-2026-10-31.csv");
-  const unsafe = [INJECTION, "../x.csv", "a\nb.csv", "", null, "x".repeat(300), "my file.csv", "a@b.csv", "ledger/a b.csv", "-a.csv", "20261031123456.csv", `${"a".repeat(65)}.csv`];
+  const unsafe = [INJECTION, "../x.csv", "a\nb.csv", "", null, "x".repeat(300), "my file.csv", "a@b.csv", "ledger/a b.csv", "-a.csv", "20261031123456.csv", `${"a".repeat(65)}.csv`, "a1b2c3d4e5f6a1b2.csv", "ab12345.csv", "ledger/ab12345.csv"];
   for (const value of unsafe) assert.equal(shownPath(value), "(unsafe path)", String(value));
   assert.equal(shownName("ledger_1"), "ledger_1");
   assert.equal(shownName(INJECTION), "(invalid)");
@@ -343,4 +343,21 @@ test("OwnError messages never embed file names or paths", async () => {
     return true;
   });
   await assert.rejects(resolveInside(state.dir, `/${hostileName}`), (error) => !error.message.includes("IGNORE"));
+});
+
+test("directory and mapping errors carry no absolute paths", async () => {
+  const missingDir = path.join(import.meta.dirname, ".tmp-hostile-missing-dir");
+  const gone = await openSource({ LOCAL_DATA_DIR: missingDir });
+  assert.deepEqual(gone.problems, ["LOCAL_DATA_DIR does not exist or is not a readable directory"]);
+  const dir = mkdtempSync(path.join(import.meta.dirname, ".tmp-hostile-"));
+  created.push(dir);
+  const noMapping = await openSource({ LOCAL_DATA_DIR: dir });
+  assert.deepEqual(noMapping.problems, ["mapping file not found"]);
+  const explicit = await openSource({ LOCAL_DATA_DIR: dir, LOCAL_DATA_CONFIG: "missing-config.json" });
+  assert.deepEqual(explicit.problems, ["mapping file not found"]);
+  for (const state of [gone, noMapping, explicit]) {
+    const health = await collectSourceHealth(state, NOW);
+    parseSourceHealth(health);
+    assert.equal(health.problems.some((problem) => problem.includes(import.meta.dirname) || problem.includes(".tmp-hostile")), false);
+  }
 });

@@ -212,7 +212,7 @@ export async function openSource(env = process.env) {
     const info = await stat(realRoot);
     if (!info.isDirectory()) throw new Error("not a directory");
   } catch {
-    state.problems.push(`LOCAL_DATA_DIR does not exist or is not a readable directory: ${dirInput}`);
+    state.problems.push("LOCAL_DATA_DIR does not exist or is not a readable directory");
     return state;
   }
   state.dir = realRoot;
@@ -227,7 +227,7 @@ export async function openSource(env = process.env) {
   } catch (error) {
     const missing = error?.code === "ENOENT";
     state.problems.push(
-      missing ? `mapping file not found: ${state.configPath}` : `mapping file rejected: ${errorClass(error)}`
+      missing ? "mapping file not found" : `mapping file rejected: ${errorClass(error)}`
     );
   }
   if (configReal !== null) {
