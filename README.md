@@ -19,6 +19,8 @@ Public, reusable MCP (Model Context Protocol) servers by VBSS. Each server is pu
 | [`@vbss-ai/mcp-instagram-readonly`](packages/instagram-readonly) | Read-only Instagram professional account insights | 22+ |
 | [`@vbss-ai/mcp-tiktok-readonly`](packages/tiktok-readonly) | Read-only TikTok account and video stats | 22+ |
 | [`@vbss-ai/mcp-clarity-readonly`](packages/clarity-readonly) | Read-only Microsoft Clarity behaviour insights | 22+ |
+| [`@vbss-ai/mcp-http-health-readonly`](packages/http-health-readonly) | Read-only uptime, latency and TLS checks of public endpoints | 22+ |
+| [`@vbss-ai/mcp-github-readonly`](packages/github-readonly) | Read-only GitHub CI, security alerts and activity | 22+ |
 
 ## Usage
 
