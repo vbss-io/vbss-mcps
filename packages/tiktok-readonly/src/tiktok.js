@@ -1,4 +1,4 @@
-import { RESOURCES, SCOPES, TokenResponse, unrecognizedScopeCount, UserInfoResponse, VideoPageResponse, EpochSeconds, FUTURE_SLACK_SECONDS, VideoId, countOrNull, parseBody } from "./schemas.js";
+import { Lifetime, RESOURCES, SCOPES, TokenResponse, TokenString, scopeOf, shapeError, unrecognizedScopeCount, UserInfoResponse, VideoPageResponse, EpochSeconds, FUTURE_SLACK_SECONDS, VideoId, countOrNull, parseBody } from "./schemas.js";
 import { SafeError } from "./util.js";
 
 export const USER_FIELDS = ["follower_count", "following_count", "likes_count", "video_count"];
@@ -30,6 +30,23 @@ export function tokenRecord(response, nowMs, previous = {}) {
   };
 }
 
+export function refreshRecord(response, nowMs, previous) {
+  if (TokenResponse.safeParse(response).success) return { record: tokenRecord(response, nowMs, previous), degraded: false };
+  const refreshToken = TokenString.safeParse(response?.refresh_token);
+  if (!refreshToken.success) throw shapeError(RESOURCES.token);
+  const lifetime = Lifetime.safeParse(response.refresh_expires_in);
+  return {
+    degraded: true,
+    record: {
+      accessToken: null,
+      accessExpiresAt: null,
+      refreshToken: refreshToken.data,
+      refreshExpiresAt: response.refresh_expires_in === undefined ? (previous.refreshExpiresAt ?? null) : lifetime.success ? isoAfter(nowMs, lifetime.data) : null,
+      scope: scopeOf(response.scope) ?? previous.scope ?? null,
+    },
+  };
+}
+
 export function exchangeAuthorizationCode(client, config, { code, codeVerifier = null }) {
   const form = {
     client_key: config.clientKey,
@@ -52,7 +69,7 @@ export function refreshAccessToken(client, config, refreshToken) {
     grant_type: "refresh_token",
     refresh_token: refreshToken,
   };
-  return client.request("POST", TOKEN_PATH, { form, retry: false }).then((payload) => parseBody(TokenResponse, payload, RESOURCES.token));
+  return client.request("POST", TOKEN_PATH, { form, retry: false });
 }
 
 function normalizeVideo(raw, maxEpoch) {
@@ -94,7 +111,7 @@ export function createTiktokApi({ config, tokens, client, now = () => new Date()
     });
   }
 
-  async function fetchVideos(key, { limit = MAX_PAGE_SIZE, cursor = null, maxPages = 1, stopBeforeMs = null } = {}, session = null) {
+  async function fetchVideos(key, { limit = MAX_PAGE_SIZE, cursor = null, maxPages = 1 } = {}, session = null) {
     const run = runner(key, session);
     const pageSize = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
     const pageLimit = Math.min(Math.max(1, maxPages), MAX_PAGES);
@@ -106,7 +123,8 @@ export function createTiktokApi({ config, tokens, client, now = () => new Date()
     let pages = 0;
     let skipped = 0;
     let degraded = 0;
-    let boundReached = false;
+    let duplicates = 0;
+    const seen = new Set();
     let ordered = true;
     let previousOldest = Infinity;
     while (pages < pageLimit) {
@@ -125,7 +143,11 @@ export function createTiktokApi({ config, tokens, client, now = () => new Date()
       for (const item of data.videos) {
         const video = normalizeVideo(item, maxEpoch);
         if (video === null) skipped += 1;
-        else page.push(video);
+        else if (seen.has(video.id)) duplicates += 1;
+        else {
+          seen.add(video.id);
+          page.push(video);
+        }
       }
       degraded += page.filter((video) => COUNT_FIELDS.some((field) => video[field] === null)).length;
       videos.push(...page);
@@ -146,13 +168,8 @@ export function createTiktokApi({ config, tokens, client, now = () => new Date()
       }
       next = returned;
       nextCursor = returned;
-      const newest = page.reduce((max, video) => Math.max(max, Date.parse(video.create_time)), -Infinity);
-      if (stopBeforeMs !== null && ordered && page.length > 0 && newest < stopBeforeMs) {
-        boundReached = true;
-        break;
-      }
     }
-    return { videos, nextCursor, hasMore, pages, skipped, degraded, boundReached, ordered };
+    return { videos, nextCursor, hasMore, pages, skipped, degraded, duplicates, ordered };
   }
 
   return { fetchUserStats, fetchVideos, accountOf };

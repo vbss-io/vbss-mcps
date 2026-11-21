@@ -595,14 +595,72 @@ test("the CredentialError and RefreshPendingError messages never expose tokens",
   void ROTATED;
 });
 
-test("a chain whose top file is unreadable is damaged and terminal, never missing", async () => {
-  const ctx = makeContext(() => tokenOk(), { files: { [at("tokens", "retro", "000001.json")]: '{"refreshToken":' } });
+test("a chain whose top file is unparseable is pending for 30 seconds, then damaged and terminal, never missing", async () => {
+  const top = at("tokens", "retro", "000001.json");
+  const ctx = makeContext(() => tokenOk(), { files: { [top]: '{"refreshToken":' } });
+  const pending = await ctx.tokens.readCurrent("retro");
+  assert.equal(pending.pending, true);
+  assert.equal(pending.seq, 1);
+  assert.deepEqual(await ctx.tokens.inspect(account), { state: "unknown", expiresAt: null, pendingSeq: 1 });
+  await assert.rejects(
+    ctx.tokens.withToken(account, async () => "never"),
+    (error) => error instanceof RefreshPendingError && /not readable yet/.test(error.message) && !/auth helper/.test(error.message)
+  );
+  assert.equal(ctx.calls.length, 0);
+  assert.deepEqual(viewOf(ctx).refresh, []);
+  ctx.fs.mtimes.set(top, ctx.clock.ms - 30001);
   const current = await ctx.tokens.readCurrent("retro");
   assert.equal(current.damaged, true);
   assert.equal(current.seq, 1);
   assert.deepEqual(await ctx.tokens.inspect(account), { state: "expired", expiresAt: NOW.toISOString(), damagedSeq: 1 });
   await assert.rejects(ctx.tokens.withToken(account, async () => "never"), (error) => error instanceof CredentialError && /token chain damaged at seq 1: run the auth helper/.test(error.message));
   assert.equal(ctx.calls.length, 0);
+  const complete = makeContext(() => tokenOk(), { files: { [top]: "[]" } });
+  assert.equal((await complete.tokens.readCurrent("retro")).damaged, true);
+});
+
+test("a seed is never adopted above a pending or damaged top file, and the marker is not consumed", async () => {
+  const seed = "rft.above-above-above-0001";
+  const accounts = [{ ...ACCOUNTS[0], seedRefreshToken: seed }];
+  for (const [content, ageMs, expectedState] of [['{"refreshToken":', 0, "unknown"], ["", 29000, "unknown"], ['{"refreshToken":', 31000, "expired"], ["[]", 0, "expired"]]) {
+    const files = defaultFiles(chain("retro", row({ refreshExpiresAt: iso(NOW_MS - 1000) })));
+    files[at("tokens", "retro", "000002.json")] = content;
+    const ctx = makeContext(() => tokenOk(), { files, accounts });
+    ctx.fs.mtimes.set(at("tokens", "retro", "000002.json"), ctx.clock.ms - ageMs);
+    const credential = await ctx.tokens.inspect(accounts[0]);
+    assert.equal(credential.state, expectedState);
+    await ctx.tokens.inspect(accounts[0]);
+    assert.ok(!ctx.fs.files.has(at("tokens", "retro", "000003.json")), content);
+    assert.deepEqual(viewOf(ctx).seeds, []);
+    assert.equal(ctx.calls.length, 0);
+  }
+});
+
+test("a slow auth helper write of 1.6 seconds never lets a seed or a refresh overwrite it, and its row ends up current", async () => {
+  const seed = "rft.slow-slow-slow-0001";
+  const accounts = [{ ...ACCOUNTS[0], seedRefreshToken: seed }];
+  const helperRow = row({ refreshToken: "rft.helper-helper-0001", refreshHash: sha("rft.helper-helper-0001"), accessExpiresAt: iso(NOW_MS + DAY) });
+  const top = at("tokens", "retro", "000001.json");
+  const ctx = makeContext(() => tokenOk(), { files: { [top]: "" }, accounts, advanceOnSleep: true });
+  ctx.fs.mtimes.set(top, ctx.clock.ms);
+  for (let elapsed = 0; elapsed <= 1600; elapsed += 200) {
+    const state = await ctx.tokens.inspect(accounts[0]);
+    assert.equal(state.state, "unknown", `at ${elapsed} ms`);
+    assert.equal(state.pendingSeq, 1);
+    ctx.clock.ms += 200;
+    assert.ok(!ctx.fs.files.has(at("tokens", "retro", "000002.json")));
+  }
+  ctx.fs.files.set(top, JSON.stringify(helperRow));
+  const done = await ctx.tokens.inspect(accounts[0]);
+  assert.equal(done.state, "valid");
+  const current = await ctx.tokens.readCurrent("retro");
+  assert.equal(current.seq, 1);
+  assert.equal(current.refreshToken, "rft.helper-helper-0001");
+  assert.equal(viewOf(ctx).tokens.length, 1);
+  assert.equal(ctx.calls.length, 0);
+  assert.deepEqual(viewOf(ctx).refresh, []);
+  await ctx.tokens.inspect(accounts[0]);
+  assert.equal(viewOf(ctx).tokens.length, 1);
 });
 
 test("seed adoption creates exactly the observed highest seq plus one with wx: on EEXIST it abandons, frees its marker and re-evaluates on the next call", async () => {
@@ -611,8 +669,10 @@ test("seed adoption creates exactly the observed highest seq plus one with wx: o
   const ctx = makeContext(() => tokenOk(), { files: {}, accounts });
   const readdir = ctx.fs.readdir.bind(ctx.fs);
   let stale = true;
+  let listings = 0;
   ctx.fs.readdir = async (target) => {
-    if (stale && target === at("tokens", "retro")) {
+    if (target === at("tokens", "retro")) listings += 1;
+    if (stale && listings === 2 && target === at("tokens", "retro")) {
       stale = false;
       ctx.fs.files.set(at("tokens", "retro", "000001.json"), JSON.stringify(row({ source: "auth" })));
       return [];
@@ -629,17 +689,6 @@ test("seed adoption creates exactly the observed highest seq plus one with wx: o
   assert.deepEqual(viewOf(ctx).seeds, [sha(seed)]);
   assert.equal(JSON.parse(ctx.fs.files.get(at("seeds", "retro", sha(seed)))).seq, null);
   assert.equal(viewOf(ctx).tokens.length, 1);
-});
-
-test("a seed lands on exactly highest plus one, even above an unreadable top file", async () => {
-  const seed = "rft.above-above-above-0001";
-  const accounts = [{ ...ACCOUNTS[0], seedRefreshToken: seed }];
-  const files = defaultFiles(chain("retro", row({ refreshExpiresAt: iso(NOW_MS - 1000) })));
-  files[at("tokens", "retro", "000002.json")] = '{"refreshToken":';
-  const ctx = makeContext(() => tokenOk(), { files, accounts });
-  await ctx.tokens.inspect(accounts[0]);
-  assert.ok(ctx.fs.files.has(at("tokens", "retro", "000003.json")));
-  assert.equal(JSON.parse(ctx.fs.files.get(at("tokens", "retro", "000003.json"))).source, "seed");
 });
 
 test("a delayed winner whose answer arrives when N+1 already exists discards it without marking anything", async () => {

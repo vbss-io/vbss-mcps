@@ -215,8 +215,7 @@ test("a truncated list at the page cap never turns into silently lower sums", as
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-08-01", to: "2026-11-18" }, NOW);
   assertSnapshotRules(snapshot);
   const published = findSeries(snapshot, "retro", "videos_published").points;
-  assert.equal(published[0].value, null);
-  assert.equal(published.at(-1).completeness, "partial");
+  assert.ok(published.every((point) => point.value === null && point.completeness === "unknown"));
   assert.ok(snapshot.notes.some((note) => note.includes("truncated")));
 });
 
@@ -244,7 +243,7 @@ function dueState(extra = {}) {
 }
 
 for (const [name, body] of HOSTILE_TOKEN_BODIES) {
-  test(`hostile token response (${name}) never becomes the current token and is never echoed`, async () => {
+  test(`hostile token response (${name}) is never echoed and never becomes a usable access token`, async () => {
     const ctx = makeContext(routeWith({ token: json(body) }), { accounts: ONE, files: dueState() });
     const health = await collectSourceHealth(ctx, NOW);
     assertHealthRules(health);
@@ -252,11 +251,19 @@ for (const [name, body] of HOSTILE_TOKEN_BODIES) {
     assert.equal(health.details["account.retro.reachable"], false);
     assert.equal(health.credential.state, "unknown");
     const view = viewOf(ctx);
-    assert.equal(view.tokens.length, 1);
-    assert.equal(view.current.refreshToken, REFRESH);
+    const rotates = typeof body?.refresh_token === "string" && /^[A-Za-z0-9._~*!+/=-]{8,2048}$/.test(body.refresh_token);
+    if (rotates) {
+      assert.equal(view.tokens.length, 2);
+      assert.equal(view.current.refreshToken, ROTATED);
+      assert.equal(view.current.accessToken, null);
+      assert.equal(JSON.parse(ctx.fs.files.get(at("refresh", "retro", "2.failed"))).error, "unrecognized response shape (oauth token)");
+    } else {
+      assert.equal(view.tokens.length, 1);
+      assert.equal(view.current.refreshToken, REFRESH);
+      const failed = ctx.fs.files.get(at("refresh", "retro", "1.failed"));
+      assert.match(JSON.parse(failed).error, /^(unrecognized response shape|unexpected response) \(oauth token\)$/);
+    }
     assert.ok(![...ctx.fs.files.values()].some((content) => /IGNORE PREVIOUS|bob@example|EVIL-LINE/.test(String(content))));
-    const failed = ctx.fs.files.get(at("refresh", "retro", "1.failed"));
-    assert.match(JSON.parse(failed).error, /^(unrecognized response shape|unexpected response) \(oauth token\)$/);
     const snapshot = await collectSourceSnapshot(makeContext(routeWith({ token: json(body) }), { accounts: ONE, files: dueState() }), RANGE, NOW);
     assertSnapshotRules(snapshot);
     assertNothingEchoed(snapshot);
@@ -369,19 +376,60 @@ for (const [name, patch] of TOLERANT_TOKEN_ROWS) {
   });
 }
 
-test("token files that are not objects or not JSON on top of the chain make it damaged, with or without an older valid seq", async () => {
-  for (const content of ["not json", "[]", '"text"', "123", "null", "", JSON.stringify({ refreshToken: [EVIL] })]) {
+function topFile(content, { withOlder, ageMs = 0 }) {
+  const files = withOlder ? twoSeqs({}) : defaultFiles({});
+  const top = withOlder ? 2 : 1;
+  files[at("tokens", "retro", `00000${top}.json`)] = content;
+  if (!withOlder) delete files[at("tokens", "retro", "000002.json")];
+  const ctx = makeContext(routeWith({}), { accounts: ONE, files });
+  ctx.fs.mtimes.set(at("tokens", "retro", `00000${top}.json`), ctx.clock.ms - ageMs);
+  return { ctx, top };
+}
+
+test("a top token file that parses as JSON but is not a valid row makes the chain damaged at once", async () => {
+  for (const content of ["[]", '"text"', "123", "null", "true", JSON.stringify({ refreshToken: [EVIL] }), JSON.stringify({ refreshToken: EVIL })]) {
     for (const withOlder of [false, true]) {
-      const files = withOlder ? twoSeqs({}) : defaultFiles({});
-      const top = withOlder ? 2 : 1;
-      files[at("tokens", "retro", `00000${top}.json`)] = content;
-      if (!withOlder) delete files[at("tokens", "retro", "000002.json")];
-      const ctx = makeContext(routeWith({}), { accounts: ONE, files });
+      const { ctx, top } = topFile(content, { withOlder });
       const health = await collectSourceHealth(ctx, NOW);
       assertHealthRules(health);
       assertNothingEchoed(health);
-      assert.equal(health.credential.state, "expired");
+      assert.equal(health.credential.state, "expired", content);
       assert.ok(health.problems.some((problem) => problem.includes(`token chain damaged at seq ${top}`)));
+      assert.equal(ctx.calls.length, 0);
+    }
+  }
+});
+
+test("a top token file that is empty or not parseable is pending for 30 seconds: unknown, temporary problem, no sends, no claims", async () => {
+  for (const content of ["", "   ", "not json", '{"refreshToken":']) {
+    for (const withOlder of [false, true]) {
+      const { ctx, top } = topFile(content, { withOlder, ageMs: 29000 });
+      const health = await collectSourceHealth(ctx, NOW);
+      assertHealthRules(health);
+      assertNothingEchoed(health);
+      assert.equal(health.credential.state, "unknown");
+      assert.equal(health.ok, false);
+      assert.equal(health.details["account.retro.credential"], "unknown");
+      assert.ok(health.problems.some((problem) => problem.includes(`token file at seq ${top} is not readable yet, try again later`)));
+      assert.ok(health.problems.every((problem) => !problem.includes("auth helper")));
+      assert.equal(ctx.calls.length, 0);
+      assert.deepEqual(viewOf(ctx).refresh, []);
+      const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
+      assertSnapshotRules(snapshot);
+      assert.equal(ctx.calls.length, 0);
+      assert.ok(snapshot.notes.every((note) => !note.includes("auth helper")));
+    }
+  }
+});
+
+test("after 30 seconds an empty or unparseable top token file is damaged, and terminal", async () => {
+  for (const content of ["", "not json", '{"refreshToken":']) {
+    for (const withOlder of [false, true]) {
+      const { ctx, top } = topFile(content, { withOlder, ageMs: 31000 });
+      const health = await collectSourceHealth(ctx, NOW);
+      assertHealthRules(health);
+      assert.equal(health.credential.state, "expired");
+      assert.ok(health.problems.some((problem) => problem.includes(`token chain damaged at seq ${top}: run the auth helper`)));
       assert.equal(ctx.calls.length, 0);
     }
   }

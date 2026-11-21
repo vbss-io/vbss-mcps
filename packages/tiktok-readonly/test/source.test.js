@@ -304,7 +304,7 @@ test("a counter missing from a video makes that month's sum unknown instead of 0
   assert.equal(findSeries(snapshot, "retro", "video_views").points[0].value, 200);
 });
 
-test("a truncated video list makes older months unknown and the cut month partial", async () => {
+test("a truncated video list makes the month of the oldest video read and older months unknown", async () => {
   const days = [10, 7, 4, 1].map((day) => `2026-11-${String(day).padStart(2, "0")}T10:00:00Z`).concat(["2026-10-29", "2026-10-26", "2026-10-23", "2026-10-20", "2026-10-17", "2026-10-14"].map((day) => `${day}T10:00:00Z`));
   const pages = days.map((iso, index) => ({ videos: [video(iso)], cursor: index + 1, has_more: true }));
   const ctx = makeContext(route({ pages }), { accounts: ONE });
@@ -314,7 +314,7 @@ test("a truncated video list makes older months unknown and the cut month partia
   assert.deepEqual(published.map((point) => [point.value, point.completeness]), [
     [null, "unknown"],
     [null, "unknown"],
-    [6, "partial"],
+    [null, "unknown"],
     [4, "partial"],
   ]);
   assert.ok(snapshot.notes.some((note) => note.includes("video list truncated after 10 pages")));
@@ -328,7 +328,7 @@ test("a truncated list with no readable video leaves every month unknown", async
   assert.ok(snapshot.notes.some((note) => note.includes("1 videos with an unrecognized id or creation time")));
 });
 
-test("the list stops paging once it passed the start of the range and stays complete", async () => {
+test("the list is read to the end even after it passed the start of the range, and stays complete", async () => {
   const pages = [
     { videos: [video("2026-11-10T10:00:00Z")], cursor: 1, has_more: true },
     { videos: [video("2026-10-10T10:00:00Z")], cursor: 2, has_more: true },
@@ -336,7 +336,7 @@ test("the list stops paging once it passed the start of the range and stays comp
   ];
   const ctx = makeContext(route({ pages }), { accounts: ONE });
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-01", to: "2026-11-18" }, NOW);
-  assert.equal(ctx.calls.filter((call) => call.path === "/v2/video/list/").length, 2);
+  assert.equal(ctx.calls.filter((call) => call.path === "/v2/video/list/").length, 3);
   assert.deepEqual(findSeries(snapshot, "retro", "videos_published").points.map((point) => point.value), [1]);
   assert.ok(!snapshot.notes.some((note) => note.includes("truncated")));
 });

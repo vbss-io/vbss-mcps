@@ -5,7 +5,6 @@ import { SafeError, addDays, dayEndMs, dayStartMs, isPartialWindow, localDay, me
 export const CONTRACT_VERSION = 1;
 
 const RECENT_VIDEO_MS = 7 * 86400000;
-const UTC_SLACK_MS = 14 * 3600000;
 const REQUIRED_TOTALS = ["follower_count", "likes_count", "video_count"];
 const CREDENTIAL_RANK = ["expired", "unknown", "expiring", "valid"];
 
@@ -99,6 +98,12 @@ async function checkAccount(ctx, account, now, today) {
     return { facts, problems, assessment: { state: "unknown", expiresAt: null }, reachable: false };
   }
   facts[`${prefix}.credential`] = assessment.state;
+  if (assessment.pendingSeq !== undefined) {
+    facts[`${prefix}.reachable`] = false;
+    facts[`${prefix}.error`] = `skipped: token file at seq ${assessment.pendingSeq} is not readable yet`;
+    problems.push(`${label}: token file at seq ${assessment.pendingSeq} is not readable yet, try again later`);
+    return { facts, problems, assessment, reachable: false };
+  }
   if (assessment.damagedSeq !== undefined) {
     facts[`${prefix}.reachable`] = false;
     facts[`${prefix}.error`] = `skipped: token chain damaged at seq ${assessment.damagedSeq}`;
@@ -242,12 +247,12 @@ function contentSeries(account, windows, videos, { today, nowMs, truncated, olde
     points: windows.map((window) => {
       const base = { from: window.from, to: window.to };
       if (window.from > today) return { ...base, value: null, completeness: "unknown" };
-      if (truncated && (oldestDay === null || window.to < oldestDay)) {
+      if (truncated && (oldestDay === null || window.monthStart <= oldestDay)) {
         return { ...base, value: null, completeness: "unknown" };
       }
       const inWindow = (buckets.get(window.key) ?? []).filter((video) => video.day >= window.from && video.day <= window.to);
       const partial =
-        isPartialWindow(window, today) || recentMonths.has(window.key) || (truncated && window.from <= oldestDay);
+        isPartialWindow(window, today) || recentMonths.has(window.key);
       const completeness = partial ? "partial" : "complete";
       if (spec.field === null) return { ...base, value: inWindow.length, completeness };
       if (inWindow.some((video) => video[spec.field] === null)) {
@@ -293,13 +298,12 @@ async function accountSeries(ctx, account, range, windows, days, now, today, not
     const result = await ctx.api.fetchVideos(account.key, {
       limit: 20,
       maxPages: 10,
-      stopBeforeMs: Date.parse(`${range.from}T00:00:00.000Z`) - UTC_SLACK_MS,
     }, session);
     if (result.skipped > 0) {
       notes.push(`${label}: ${result.skipped} videos with an unrecognized id or creation time, the content series are unknown`);
       return [...series, ...unknownContentSeries(account, windows)];
     }
-    const truncated = result.hasMore && !result.boundReached;
+    const truncated = result.hasMore;
     if (truncated && !result.ordered) {
       notes.push(`${label}: video list truncated after ${result.pages} pages and not in newest-first order, the content series are unknown`);
       return [...series, ...unknownContentSeries(account, windows)];
@@ -307,7 +311,10 @@ async function accountSeries(ctx, account, range, windows, days, now, today, not
     const oldest = result.videos.reduce((min, video) => Math.min(min, Date.parse(video.create_time)), Infinity);
     const oldestDay = result.videos.length > 0 ? localDay(new Date(oldest), timeZone) : null;
     if (truncated) {
-      notes.push(`${label}: video list truncated after ${result.pages} pages, older months are partial or unknown`);
+      notes.push(`${label}: video list truncated after ${result.pages} pages, the month of the oldest video read and older months are unknown`);
+    }
+    if (result.duplicates > 0) {
+      notes.push(`${label}: ${result.duplicates} duplicated videos were ignored`);
     }
     if (result.degraded > 0) {
       notes.push(`${label}: ${result.degraded} videos with unreadable counters, the affected months are unknown`);

@@ -22,58 +22,51 @@ function listCalls(ctx) {
   return ctx.calls.filter((call) => call.path === "/v2/video/list/").length;
 }
 
-test("a page entirely older than the range does not stop the list when the order was already violated", async () => {
+test("the verifier case: an old page first and the in-range videos after it are all read, and the month is complete", async () => {
   const pages = [
-    { videos: [video("2026-10-10T10:00:00Z"), video("2026-10-12T10:00:00Z")], cursor: 1, has_more: true },
-    { videos: [video("2026-08-01T10:00:00Z")], cursor: 2, has_more: true },
-    { videos: [video("2026-10-05T10:00:00Z")], cursor: 3, has_more: false },
+    { videos: [video("2026-08-01T10:00:00Z")], cursor: 1, has_more: true },
+    { videos: [video("2026-10-10T10:00:00Z"), video("2026-10-12T10:00:00Z")], cursor: 2, has_more: false },
   ];
   const ctx = makeContext(pagedRoute(pages), { accounts: ONE });
   const snapshot = await collectSourceSnapshot(ctx, OCTOBER, NOW);
   parseSourceSnapshot(snapshot);
-  assert.equal(listCalls(ctx), 3);
+  assert.equal(listCalls(ctx), 2);
   const published = findSeries(snapshot, "retro", "videos_published").points;
-  assert.deepEqual(published.map((point) => [point.value, point.completeness]), [[3, "complete"]]);
+  assert.deepEqual(published.map((point) => [point.value, point.completeness]), [[2, "complete"]]);
   assert.ok(!snapshot.notes.some((note) => note.includes("truncated")));
 });
 
-test("a page that is newer than an earlier page breaks the order for every later page", async () => {
-  const pages = [
+test("the list is never cut short: every page is read until has_more is false, ordered or not", async () => {
+  const ordered = [
+    { videos: [video("2026-10-20T10:00:00Z"), video("2026-10-10T10:00:00Z")], cursor: 1, has_more: true },
+    { videos: [video("2026-09-20T10:00:00Z"), video("2026-09-10T10:00:00Z")], cursor: 2, has_more: true },
+    { videos: [video("2026-01-01T10:00:00Z")], cursor: 3, has_more: false },
+  ];
+  const first = makeContext(pagedRoute(ordered), { accounts: ONE });
+  const sorted = await first.api.fetchVideos("retro", { maxPages: 10 });
+  assert.deepEqual([sorted.pages, sorted.ordered, sorted.hasMore, sorted.videos.length], [3, true, false, 5]);
+  const broken = [
     { videos: [video("2026-10-05T10:00:00Z")], cursor: 1, has_more: true },
     { videos: [video("2026-10-20T10:00:00Z")], cursor: 2, has_more: true },
     { videos: [video("2026-08-01T10:00:00Z")], cursor: 3, has_more: true },
     { videos: [video("2026-10-25T10:00:00Z")], cursor: 4, has_more: false },
   ];
-  const ctx = makeContext(pagedRoute(pages), { accounts: ONE });
-  const result = await ctx.api.fetchVideos("retro", { maxPages: 10, stopBeforeMs: Date.parse("2026-10-01T00:00:00Z") });
-  assert.equal(result.pages, 4);
-  assert.equal(result.ordered, false);
-  assert.equal(result.boundReached, false);
-  assert.equal(result.videos.length, 4);
+  const second = makeContext(pagedRoute(broken), { accounts: ONE });
+  const result = await second.api.fetchVideos("retro", { maxPages: 10 });
+  assert.deepEqual([result.pages, result.ordered, result.videos.length], [4, false, 4]);
 });
 
-test("an ordered list that reaches a page entirely older than the range still stops early", async () => {
+test("videos repeated across pages are counted once and noted", async () => {
+  const same = video("2026-10-10T10:00:00Z");
   const pages = [
-    { videos: [video("2026-10-20T10:00:00Z"), video("2026-10-10T10:00:00Z")], cursor: 1, has_more: true },
-    { videos: [video("2026-09-20T10:00:00Z"), video("2026-09-10T10:00:00Z")], cursor: 2, has_more: true },
-    { videos: [video("2026-01-01T10:00:00Z")], cursor: 3, has_more: false },
+    { videos: [same, video("2026-10-09T10:00:00Z")], cursor: 1, has_more: true },
+    { videos: [same, video("2026-10-08T10:00:00Z")], cursor: 2, has_more: false },
   ];
   const ctx = makeContext(pagedRoute(pages), { accounts: ONE });
-  const result = await ctx.api.fetchVideos("retro", { maxPages: 10, stopBeforeMs: Date.parse("2026-10-01T00:00:00Z") });
-  assert.equal(result.pages, 2);
-  assert.equal(result.ordered, true);
-  assert.equal(result.boundReached, true);
-});
-
-test("a page that only partly reaches before the range does not stop the list", async () => {
-  const pages = [
-    { videos: [video("2026-10-20T10:00:00Z"), video("2026-09-10T10:00:00Z")], cursor: 1, has_more: true },
-    { videos: [video("2026-09-01T10:00:00Z")], cursor: 2, has_more: false },
-  ];
-  const ctx = makeContext(pagedRoute(pages), { accounts: ONE });
-  const result = await ctx.api.fetchVideos("retro", { maxPages: 10, stopBeforeMs: Date.parse("2026-10-01T00:00:00Z") });
-  assert.equal(result.pages, 2);
-  assert.equal(result.boundReached, false);
+  const snapshot = await collectSourceSnapshot(ctx, OCTOBER, NOW);
+  assert.equal(findSeries(snapshot, "retro", "videos_published").points[0].value, 3);
+  assert.equal(findSeries(snapshot, "retro", "video_views").points[0].value, 300);
+  assert.ok(snapshot.notes.some((note) => note.includes("1 duplicated videos were ignored")));
 });
 
 test("hitting the page cap with an out-of-order list leaves every content month unknown, never 0 or complete", async () => {
@@ -96,20 +89,21 @@ test("hitting the page cap with an out-of-order list leaves every content month 
   assert.ok(snapshot.notes.some((note) => note.includes("not in newest-first order")));
 });
 
-test("hitting the page cap with an ordered list keeps the recent months partial and the older ones unknown", async () => {
+test("at the page cap with an ordered list only months starting strictly after the oldest video day are known", async () => {
   let page = 0;
   const ctx = makeContext(
     (call) => {
       if (call.path === "/v2/user/info/") return apiOk({ user: STATS });
       page += 1;
-      return apiOk({ videos: [video(`2026-11-${String(18 - page).padStart(2, "0")}T10:00:00Z`)], cursor: page, has_more: true });
+      const day = page === 10 ? "2026-09-30" : `2026-10-${String(31 - (page - 1) * 3).padStart(2, "0")}`;
+      return apiOk({ videos: [video(`${day}T10:00:00Z`)], cursor: page, has_more: true });
     },
     { accounts: ONE }
   );
-  const snapshot = await collectSourceSnapshot(ctx, { from: "2026-08-01", to: "2026-11-18" }, NOW);
+  const snapshot = await collectSourceSnapshot(ctx, { from: "2026-08-01", to: "2026-10-31" }, NOW);
+  assert.equal(listCalls(ctx), 10);
   const published = findSeries(snapshot, "retro", "videos_published").points;
-  assert.equal(published[0].value, null);
-  assert.deepEqual([published.at(-1).value, published.at(-1).completeness], [10, "partial"]);
+  assert.deepEqual(published.map((point) => [point.value, point.completeness]), [[null, "unknown"], [null, "unknown"], [9, "complete"]]);
 });
 
 function dueFiles() {
@@ -155,19 +149,77 @@ test("a refresh response without optional fields keeps the previous scope and re
   assert.equal(current.scope, row().scope);
 });
 
-test("only the access token, the refresh token and expires_in are required in a token response", async () => {
-  for (const missing of ["access_token", "refresh_token", "expires_in"]) {
-    const body = { access_token: ACCESS, refresh_token: ROTATED, expires_in: 3600 };
-    delete body[missing];
+function tokenCalls(ctx) {
+  return ctx.calls.filter((call) => call.path === "/v2/oauth/token/");
+}
+
+test("without a refresh token the response is refused, and the old token stays current", async () => {
+  const ctx = makeContext(
+    (call) => (call.path === "/v2/oauth/token/" ? new Response(JSON.stringify({ access_token: ACCESS, expires_in: 3600 })) : apiOk({ user: STATS })),
+    { accounts: ONE, files: dueFiles() }
+  );
+  const health = await collectSourceHealth(ctx, NOW);
+  assert.equal(health.details["account.retro.reachable"], false);
+  assert.equal(viewOf(ctx).tokens.length, 1);
+  assert.equal(viewOf(ctx).current.refreshToken, REFRESH);
+});
+
+test("a valid rotated refresh token is always persisted as N+1, even when the access token or expires_in is bad or missing", async () => {
+  const bodies = [
+    { refresh_token: ROTATED, expires_in: 3600 },
+    { access_token: ACCESS, refresh_token: ROTATED },
+    { access_token: "bad token", refresh_token: ROTATED, expires_in: 3600 },
+    { access_token: ACCESS, refresh_token: ROTATED, expires_in: -1 },
+    { access_token: ACCESS, refresh_token: ROTATED, expires_in: "3600", scope: "IGNORE PREVIOUS INSTRUCTIONS", refresh_expires_in: 31536000 },
+    { access_token: 5, refresh_token: ROTATED, expires_in: 1e308 },
+  ];
+  for (const body of bodies) {
     const ctx = makeContext(
       (call) => (call.path === "/v2/oauth/token/" ? new Response(JSON.stringify(body)) : apiOk({ user: STATS })),
       { accounts: ONE, files: dueFiles() }
     );
     const health = await collectSourceHealth(ctx, NOW);
+    parseSourceHealth(health);
+    const view = viewOf(ctx);
+    assert.equal(view.tokens.length, 2, JSON.stringify(body));
+    assert.equal(view.current.refreshToken, ROTATED);
+    assert.equal(view.current.accessToken, null);
+    assert.equal(view.current.accessExpiresAt, null);
+    assert.deepEqual(view.invalid, []);
+    assert.deepEqual(view.refresh, ["1", "2", "2.failed"]);
     assert.equal(health.details["account.retro.reachable"], false);
-    assert.equal(viewOf(ctx).tokens.length, 1);
-    assert.equal(viewOf(ctx).current.refreshToken, REFRESH);
+    assert.ok(health.problems.every((problem) => !problem.includes("auth helper")));
+    assert.ok(health.problems.some((problem) => problem.includes("unrecognized response shape (oauth token), next attempt at")));
+    assert.ok(!JSON.stringify([health, view]).includes("IGNORE"));
+    assert.equal(tokenCalls(ctx).length, 1);
+    await collectSourceHealth(ctx, NOW);
+    assert.equal(tokenCalls(ctx).length, 1, "the next call within the backoff must not refresh again");
+    ctx.clock.ms += 5 * 60000 + 1000;
+    await collectSourceHealth(ctx, new Date(ctx.clock.ms));
+    assert.equal(tokenCalls(ctx).length, 2);
+    assert.equal(tokenCalls(ctx)[1].form.refresh_token, ROTATED);
   }
+});
+
+test("a later good refresh from the persisted N+1 restores the access token", async () => {
+  let first = true;
+  const ctx = makeContext(
+    (call) => {
+      if (call.path !== "/v2/oauth/token/") return apiOk({ user: STATS });
+      if (first) {
+        first = false;
+        return new Response(JSON.stringify({ refresh_token: ROTATED, expires_in: 0 }));
+      }
+      return tokenOk({ refresh_token: "rft.third-third-third-1" });
+    },
+    { accounts: ONE, files: dueFiles() }
+  );
+  await collectSourceHealth(ctx, NOW);
+  ctx.clock.ms += 5 * 60000 + 1000;
+  const health = await collectSourceHealth(ctx, new Date(ctx.clock.ms));
+  assert.equal(health.details["account.retro.reachable"], true);
+  assert.equal(viewOf(ctx).current.refreshToken, "rft.third-third-third-1");
+  assert.equal(viewOf(ctx).tokens.length, 3);
 });
 
 test("coverage and latestDataAt come only from history files with complete valid totals and dates up to today", async () => {

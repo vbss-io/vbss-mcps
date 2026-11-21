@@ -128,19 +128,26 @@ test("video list stops when the cursor does not advance, and skips videos withou
   assert.equal(parsed.videos[1].id, "99999");
 });
 
-test("video list stops early once a page reaches before the requested bound", async () => {
+test("video list never stops early: it reads until has_more is false and deduplicates by id", async () => {
   const pages = [
     { videos: [video("2026-11-10T10:00:00Z")], cursor: 1, has_more: true },
     { videos: [video("2026-09-01T10:00:00Z")], cursor: 2, has_more: true },
     { videos: [video("2026-01-01T10:00:00Z")], cursor: 3, has_more: false },
   ];
   const ctx = makeContext((call, index) => apiOk(pages[index - 1]));
-  const result = await ctx.api.fetchVideos("retro", { maxPages: 10, stopBeforeMs: Date.parse("2026-10-01T00:00:00Z") });
-  assert.equal(result.pages, 2);
-  assert.equal(result.boundReached, true);
-  assert.equal(result.hasMore, true);
+  const result = await ctx.api.fetchVideos("retro", { maxPages: 10 });
+  assert.equal(result.pages, 3);
+  assert.equal(result.hasMore, false);
+  assert.equal(result.ordered, true);
+  assert.equal(result.videos.length, 3);
+  const dup = video("2026-11-10T10:00:00Z");
+  const again = makeContext((call, index) => apiOk([{ videos: [dup, video("2026-11-09T10:00:00Z")], cursor: 1, has_more: true }, { videos: [dup, video("2026-11-08T10:00:00Z")], cursor: 2, has_more: false }][index - 1]));
+  const deduped = await again.api.fetchVideos("retro", { maxPages: 10 });
+  assert.equal(deduped.videos.length, 3);
+  assert.equal(deduped.duplicates, 1);
+  assert.equal(deduped.ordered, true);
   const empty = makeContext(() => apiOk({ videos: [], cursor: 9, has_more: true }));
-  assert.equal((await empty.api.fetchVideos("retro", { maxPages: 2, stopBeforeMs: 1 })).pages, 2);
+  assert.equal((await empty.api.fetchVideos("retro", { maxPages: 2 })).pages, 2);
 });
 
 test("the code exchange sends the redirect uri, and the verifier only when PKCE is used, without retries", async () => {

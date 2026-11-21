@@ -58,6 +58,7 @@ export function registerTools(server, { api, store, tokens, config, now = () => 
           hasMore: result.hasMore,
           nextCursor: result.nextCursor,
           skipped: result.skipped,
+          duplicates: result.duplicates,
           degraded: result.degraded,
           videos: result.videos,
         });

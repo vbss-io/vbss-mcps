@@ -1,6 +1,6 @@
 import { TiktokApiError, isExpiredCredential } from "./client.js";
 import { ORPHAN_MS, seqName } from "./store.js";
-import { refreshAccessToken, tokenRecord } from "./tiktok.js";
+import { refreshAccessToken, refreshRecord, tokenRecord } from "./tiktok.js";
 import { INVALID_MARKER, SafeError, errorClassOf, messageOf, parseInstant, sha256 } from "./util.js";
 
 const MINUTE_MS = 60000;
@@ -13,6 +13,7 @@ export const CLAIM_OWN_MS = 2 * MINUTE_MS;
 export const BACKOFF_MS = [5 * MINUTE_MS, 15 * MINUTE_MS, 60 * MINUTE_MS];
 export const REFRESH_WAIT_MS = 10000;
 export const SEED_RETRIES = 5;
+const DEGRADED_ERROR = "unrecognized response shape (oauth token)";
 
 export function backoffFor(attempt) {
   return BACKOFF_MS[Math.min(Math.max(0, Number(attempt) || 0), BACKOFF_MS.length - 1)];
@@ -42,6 +43,7 @@ export class RefreshPendingError extends TiktokApiError {
 
 export function credentialOf(row, nowMs) {
   if (row === null) return { state: "unknown", expiresAt: null };
+  if (row.pending === true) return { state: "unknown", expiresAt: null, pendingSeq: row.seq };
   if (row.damaged === true) return { state: "expired", expiresAt: new Date(nowMs).toISOString(), damagedSeq: row.seq };
   const expiresAt = parseInstant(row.refreshExpiresAt);
   const parsed = expiresAt === null ? Number.NaN : Date.parse(expiresAt);
@@ -103,6 +105,8 @@ export function createTokenManager({ store, client, config, now = () => new Date
 
   async function adoptSeed(account) {
     if (account.seedRefreshToken === null || seedDone.has(account.key)) return;
+    const top = await readCurrent(account.key);
+    if (top !== null && (top.pending === true || top.damaged === true)) return;
     const hash = sha256(account.seedRefreshToken);
     const marker = `seeds/${account.key}/${hash}`;
     const nowIso = now().toISOString();
@@ -111,6 +115,10 @@ export function createTokenManager({ store, client, config, now = () => new Date
       const seqs = await store.listSeqs(account.key);
       const observed = seqs[0] ?? 0;
       const current = await readCurrent(account.key, seqs);
+      if (current !== null && (current.pending === true || current.damaged === true)) {
+        await store.remove(marker);
+        return;
+      }
       const beaten = current !== null && credentialOf(current, now().getTime()).state !== "expired";
       let seq = await findByHash(account.key, hash);
       if (seq === null && !beaten) {
@@ -144,14 +152,14 @@ export function createTokenManager({ store, client, config, now = () => new Date
     let seqs = observed ?? (await store.listSeqs(key));
     for (let round = 0; seqs.length > 0; round++) {
       const seq = seqs[0];
-      const row = await store.readToken(key, seq);
-      if (row) {
+      const state = await store.inspectToken(key, seq);
+      if (state.status === "ok") {
         const invalid = await markers(`invalid/${key}`);
         const rejected = await markers(`rejected/${key}`);
-        return { ...row, seq, invalid: invalid.has(seq), rejected: rejected.has(seq) };
+        return { ...state.row, seq, invalid: invalid.has(seq), rejected: rejected.has(seq) };
       }
-      const present = (await store.ageMs(`tokens/${key}/${seqName(seq)}.json`)) !== null;
-      if (present || round >= 3) return { damaged: true, seq, refreshToken: null, accessToken: null, invalid: true, rejected: false };
+      if (state.status === "pending") return { pending: true, seq, refreshToken: null, accessToken: null, invalid: false, rejected: false };
+      if (state.status === "damaged" || round >= 3) return { damaged: true, seq, refreshToken: null, accessToken: null, invalid: true, rejected: false };
       seqs = await store.listSeqs(key);
     }
     return null;
@@ -224,15 +232,19 @@ export function createTokenManager({ store, client, config, now = () => new Date
     }
     try {
       const response = await refreshAccessToken(client, config, current.refreshToken);
-      const record = tokenRecord(response, now().getTime(), current);
+      const { record, degraded } = refreshRecord(response, now().getTime(), current);
       const created = await store.createTokenAt(account.key, current.seq + 1, {
         ...record,
-        refreshHash: sha256(record.refreshToken ?? current.refreshToken),
+        refreshHash: sha256(record.refreshToken),
         obtainedAt: nowIso,
         source: "refresh",
         fromSeq: current.seq,
       });
-      return { refreshed: created, discarded: !created, error: null, called: true, nextAttemptAt: null };
+      if (!created || !degraded) return { refreshed: created, discarded: !created, error: null, called: true, nextAttemptAt: null };
+      const next = current.seq + 1;
+      await store.exclusive(`refresh/${account.key}/${next}`, { at: nowIso }).catch(() => {});
+      await store.writeJson(`refresh/${account.key}/${next}.failed`, { attempt: 0, at: nowIso, error: DEGRADED_ERROR }).catch(() => {});
+      return { refreshed: true, discarded: false, error: DEGRADED_ERROR, called: true, nextAttemptAt: new Date(now().getTime() + backoffFor(0)).toISOString() };
     } catch (error) {
       const newer = await readCurrent(account.key).catch(() => null);
       if (newer && newer.seq > current.seq) {
@@ -295,6 +307,9 @@ export function createTokenManager({ store, client, config, now = () => new Date
     events.set(account.key, event);
     if (current === null) return { accessToken: null, seq: null, credential: credentialOf(null, 0), pending: null };
     let credential = credentialOf(current, now().getTime());
+    if (current.pending === true) {
+      return { accessToken: null, seq: current.seq, credential, pending: { detail: `token file at seq ${current.seq} is not readable yet`, called: false } };
+    }
     if (credential.state !== "expired" && !accessValidFor(current, now().getTime(), REFRESH_MARGIN_MS)) {
       const canUseCurrent = accessValidFor(current, now().getTime(), STILL_VALID_MS);
       const result = await refreshIfDue(account, current, canUseCurrent);
