@@ -219,8 +219,8 @@ test("daily cache keeps one file per metric per day and prunes the oldest days",
 test("media cache stores rows per media, skips unsafe ids and drops the oldest beyond the cap", async () => {
   const { store, fs, clock } = make();
   const row = (value) => ({ fetchedAt: "2026-11-18T00:00:00.000Z", publishedAt: "2026-10-01T00:00:00.000Z", values: { reach: value, views: null, total_interactions: 1 } });
-  await store.writeMediaCache("acc", { m1: row(1), "../evil": row(2), "a/b": row(3) });
-  assert.deepEqual(Object.keys(await store.readMediaCache("acc", ["m1", "../evil", "m2"])), ["m1"]);
+  await store.writeMediaCache("acc", { 17900000001: row(1), "../evil": row(2), "a/b": row(3) });
+  assert.deepEqual(Object.keys(await store.readMediaCache("acc", ["17900000001", "../evil", "17900000002"])), ["17900000001"]);
   fs.files.set(at("cache", "acc", "media", "bad.json"), JSON.stringify({ fetchedAt: 1 }));
   assert.deepEqual(await store.readMediaCache("acc", ["bad"]), {});
   for (let index = 0; index < MEDIA_CACHE_CAP + 2; index++) {
@@ -231,10 +231,10 @@ test("media cache stores rows per media, skips unsafe ids and drops the oldest b
     if (target.endsWith("x0.json")) throw new Error("gone");
     return { mtimeMs: fs.mtimes.get(target) ?? 0 };
   };
-  await store.writeMediaCache("cap", { fresh: row(9) });
+  await store.writeMediaCache("cap", { 17900000999: row(9) });
   const names = await fs.readdir(at("cache", "cap", "media"));
   assert.equal(names.length, MEDIA_CACHE_CAP);
-  assert.ok(names.includes("fresh.json"));
+  assert.ok(names.includes("17900000999.json"));
   assert.ok(!names.includes("x0.json"));
 });
 

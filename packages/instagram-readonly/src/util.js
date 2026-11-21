@@ -2,6 +2,14 @@ import { createHash } from "node:crypto";
 
 export const REDACTED = "[REDACTED]";
 
+export class OwnError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "OwnError";
+    this.safe = true;
+  }
+}
+
 export function textResult(data) {
   return {
     content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
@@ -42,7 +50,8 @@ export function redact(text, secrets = []) {
 }
 
 export function messageOf(error, secrets = []) {
-  return redact(error?.message ? error.message : String(error), secrets);
+  if (error?.safe === true && typeof error.message === "string") return redact(error.message, secrets);
+  return "unexpected error";
 }
 
 export function sha256(value) {
@@ -52,7 +61,7 @@ export function sha256(value) {
 export function pathSegment(value) {
   const text = String(value);
   if (text === "" || text === "." || text === "..") {
-    throw new Error(`Invalid path segment "${text}"`);
+    throw new OwnError("Invalid path segment");
   }
   return encodeURIComponent(text);
 }
@@ -89,13 +98,13 @@ const DAY_MS = 86400000;
 
 export function normalizeDay(value, label) {
   if (typeof value !== "string" || value.trim() === "") {
-    throw new Error(`${label} is required (ISO date)`);
+    throw new OwnError(`${label} is required (ISO date)`);
   }
   const text = value.trim();
   const day = DAY_PATTERN.test(text) ? text : text.slice(0, 10);
   const parsed = new Date(`${day}T00:00:00Z`);
   if (!DAY_PATTERN.test(day) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) {
-    throw new Error(`Invalid ${label}: "${value}"`);
+    throw new OwnError(`Invalid ${label}: "${text.slice(0, 40)}"`);
   }
   return day;
 }
@@ -120,11 +129,11 @@ export function parseRange(from, to) {
   const fromDay = normalizeDay(from, "from");
   const toDay = normalizeDay(to, "to");
   if (toDay < fromDay) {
-    throw new Error(`Invalid date range: to (${to}) is before from (${from})`);
+    throw new OwnError(`Invalid date range: to (${toDay}) is before from (${fromDay})`);
   }
   const span = spanDays(fromDay, toDay);
   if (span > MAX_RANGE_DAYS) {
-    throw new Error(`Date range spans ${span} days, the maximum is ${MAX_RANGE_DAYS}`);
+    throw new OwnError(`Date range spans ${span} days, the maximum is ${MAX_RANGE_DAYS}`);
   }
   return { from: fromDay, to: toDay };
 }
@@ -161,7 +170,7 @@ export function validateTimezone(timeZone) {
   try {
     new Intl.DateTimeFormat("en-US", { timeZone });
   } catch {
-    throw new Error("INSTAGRAM_TIMEZONE is not a valid IANA timezone");
+    throw new OwnError("INSTAGRAM_TIMEZONE is not a valid IANA timezone");
   }
   return timeZone;
 }
@@ -207,7 +216,40 @@ export function toEpochSeconds(ms) {
   return Math.floor(ms / 1000);
 }
 
+export const MIN_YEAR = 2000;
+export const MAX_YEAR = 2100;
+
+const GRAPH_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(Z|[+-]\d{2}:?\d{2})$/;
+const DAY_SHAPE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function isCalendarDay(year, month, day) {
+  if (month < 1 || month > 12 || day < 1) return false;
+  return new Date(Date.UTC(year, month - 1, day)).getUTCDate() === day;
+}
+
+export function isPlausibleDay(value) {
+  if (typeof value !== "string") return false;
+  const match = DAY_SHAPE.exec(value);
+  if (!match) return false;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  return year >= MIN_YEAR && year <= MAX_YEAR && isCalendarDay(year, month, day);
+}
+
 export function parseGraphTime(value) {
   if (typeof value !== "string") return NaN;
-  return Date.parse(value.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+  const match = GRAPH_TIME.exec(value);
+  if (!match) return NaN;
+  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number);
+  if (!isCalendarDay(year, month, day) || hour > 23 || minute > 59 || second > 59) return NaN;
+  if (match[7] !== "Z" && (Number(match[7].slice(1, 3)) > 14 || Number(match[7].slice(-2)) > 59)) return NaN;
+  const ms = Date.parse(value.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+  if (Number.isNaN(ms)) return NaN;
+  const utcYear = new Date(ms).getUTCFullYear();
+  if (year < MIN_YEAR || year > MAX_YEAR || utcYear < MIN_YEAR || utcYear > MAX_YEAR) return NaN;
+  return ms;
+}
+
+export function canonicalInstant(value) {
+  const ms = parseGraphTime(value);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
 }

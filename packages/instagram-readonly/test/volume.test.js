@@ -21,6 +21,7 @@ import {
   validState,
   viewOf,
   withRoute,
+  mid,
 } from "./helpers.js";
 
 const MEDIA_PATH = `/v27.0/${USER_ID}/media`;
@@ -30,7 +31,7 @@ const RANGE = { from: "2026-10-15", to: "2026-11-18" };
 function posts(count, { start = 1, kind = {} } = {}) {
   const items = [];
   for (let index = 0; index < count; index++) {
-    items.push(mediaItem(`m${start + index}`, `${addDays("2026-11-18", -(start + index))}T10:00:00+0000`, kind));
+    items.push(mediaItem(mid(start + index), `${addDays("2026-11-18", -(start + index))}T10:00:00+0000`, kind));
   }
   return items;
 }
@@ -40,7 +41,7 @@ function mediaRoute(items) {
 }
 
 function postInsightCalls(ctx) {
-  return ctx.calls.filter((call) => /^\/v27\.0\/m\d+\/insights$/.test(call.path));
+  return ctx.calls.filter((call) => /^\/v27\.0\/179\d+\/insights$/.test(call.path));
 }
 
 test("a daily snapshot over 35 days with 30 posts stays far below 100 calls and gets cheaper once posts are cached", async () => {
@@ -52,8 +53,8 @@ test("a daily snapshot over 35 days with 30 posts stays far below 100 calls and 
   assert.equal(coldCalls, 1 + 5 + 1 + 30);
   const cache = viewOf(ctx).media;
   assert.equal(Object.keys(cache).length, 24);
-  assert.ok(!("m1" in cache));
-  assert.ok("m7" in cache);
+  assert.ok(!(mid(1) in cache));
+  assert.ok(mid(7) in cache);
   const before = ctx.calls.length;
   const warm = await collectSourceSnapshot(ctx, RANGE, NOW);
   const warmCalls = ctx.calls.length - before;
@@ -70,35 +71,35 @@ test("cached post insights are refreshed at most weekly", async () => {
   const mark = ctx.calls.length;
   ctx.clock.now = new Date(NOW.getTime() + 6 * DAY);
   await collectSourceSnapshot(ctx, RANGE, ctx.clock.now);
-  assert.equal(ctx.calls.slice(mark).filter((call) => /\/m\d+\/insights$/.test(call.path)).length, 0);
+  assert.equal(ctx.calls.slice(mark).filter((call) => /\/179\d+\/insights$/.test(call.path)).length, 0);
   const second = ctx.calls.length;
   ctx.clock.now = new Date(NOW.getTime() + 8 * DAY);
   await collectSourceSnapshot(ctx, RANGE, ctx.clock.now);
-  assert.equal(ctx.calls.slice(second).filter((call) => /\/m\d+\/insights$/.test(call.path)).length, 10);
+  assert.equal(ctx.calls.slice(second).filter((call) => /\/179\d+\/insights$/.test(call.path)).length, 10);
 });
 
 test("posts newer than a week are never served from the cache", async () => {
   const stale = { fetchedAt: new Date(NOW.getTime() - DAY).toISOString(), publishedAt: "2026-11-16T10:00:00.000Z", values: { reach: 1, views: 1, total_interactions: 1 } };
-  const ctx = makeContext(withRoute(mediaRoute([mediaItem("m1", "2026-11-16T10:00:00+0000")])), { files: validState({ media: { m1: stale } }) });
+  const ctx = makeContext(withRoute(mediaRoute([mediaItem(mid(1), "2026-11-16T10:00:00+0000")])), { files: validState({ media: { [mid(1)]: stale } }) });
   const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
   assert.equal(postInsightCalls(ctx).length, 1);
   assert.equal(findSeries(snapshot, "post_reach").points.at(-1).value, 100);
-  assert.equal(viewOf(ctx).media.m1.values.reach, 1);
+  assert.equal(viewOf(ctx).media[mid(1)].values.reach, 1);
 });
 
 test("only posts published inside the requested window get insight calls", async () => {
-  const items = [...posts(3, { start: 1 }), mediaItem("old1", "2026-08-01T10:00:00+0000"), mediaItem("old2", "2026-07-01T10:00:00+0000")];
+  const items = [...posts(3, { start: 1 }), mediaItem(mid(901), "2026-08-01T10:00:00+0000"), mediaItem(mid(902), "2026-07-01T10:00:00+0000")];
   const ctx = makeContext(withRoute(mediaRoute(items)), { files: validState() });
   await collectSourceSnapshot(ctx, RANGE, NOW);
   const ids = postInsightCalls(ctx).map((call) => call.path.split("/")[2]);
-  assert.deepEqual(ids.sort(), ["m1", "m2", "m3"]);
+  assert.deepEqual(ids.sort(), [mid(1), mid(2), mid(3)]);
   const mediaCall = ctx.calls.find((call) => call.path === MEDIA_PATH);
   assert.equal(Number(mediaCall.query.since), Date.parse("2026-10-15T00:00:00Z") / 1000);
 });
 
 test("once the combined call is refused for a media type the per-metric calls are used directly for the next posts of that type", async () => {
   const route = withRoute(mediaRoute(posts(6, { start: 1, kind: { media_type: "CAROUSEL_ALBUM" } })), (call) => {
-    if (!/^\/v27\.0\/m\d+\/insights$/.test(call.path)) return undefined;
+    if (!/^\/v27\.0\/179\d+\/insights$/.test(call.path)) return undefined;
     const metrics = call.query.metric.split(",");
     if (metrics.length > 1) return igFail(400, "combined metrics refused");
     return json(mediaInsightsBody(metrics, () => 3));
@@ -118,14 +119,14 @@ test("once the combined call is refused for a media type the per-metric calls ar
 
 test("a media type that does not need the split keeps using the combined call", async () => {
   const route = withRoute(mediaRoute([...posts(2, { start: 1, kind: { media_type: "CAROUSEL_ALBUM" } }), ...posts(2, { start: 3 })]), (call) => {
-    if (!/^\/v27\.0\/m[12]\/insights$/.test(call.path)) return undefined;
+    if (!/^\/v27\.0\/1790000000[12]\/insights$/.test(call.path)) return undefined;
     const metrics = call.query.metric.split(",");
     return metrics.length > 1 ? igFail(400, "refused") : json(mediaInsightsBody(metrics, () => 1));
   });
   const ctx = makeContext(route, { files: validState() });
   await collectSourceSnapshot(ctx, RANGE, NOW);
   const combined = postInsightCalls(ctx).filter((call) => call.query.metric.includes(","));
-  assert.deepEqual(combined.map((call) => call.path.split("/")[2]).sort(), ["m1", "m3", "m4"]);
+  assert.deepEqual(combined.map((call) => call.path.split("/")[2]).sort(), [mid(1), mid(3), mid(4)]);
 });
 
 test("health: a seed seen less than 24 hours ago has an unknown expiry and no problem", async () => {
@@ -147,7 +148,7 @@ test("health: a failed first refresh leaves the credential unknown with a proble
   assertHealthShape(first);
   assert.equal(first.ok, false);
   assert.deepEqual(first.credential, { state: "unknown", expiresAt: null });
-  assert.match(first.problems[0], /token refresh failed: HTTP 500/);
+  assert.match(first.problems[0], /token refresh failed: instagram error 500/);
   assert.ok(!JSON.stringify(first).includes(SEED));
   const refreshes = () => ctx.calls.filter((call) => call.path === "/refresh_access_token").length;
   assert.equal(refreshes(), 1);

@@ -24,6 +24,7 @@ import {
   USER_ID,
   validState,
   withRoute,
+  mid,
 } from "./helpers.js";
 
 const MEDIA_PATH = `/v27.0/${USER_ID}/media`;
@@ -108,7 +109,7 @@ test("source_health flags a token close to expiry and a failed refresh", async (
   const health = await collectSourceHealth(ctx, NOW);
   assert.equal(health.credential.state, "expiring");
   assert.equal(health.ok, false);
-  assert.match(health.problems[0], /token refresh failed: HTTP 500/);
+  assert.match(health.problems[0], /token refresh failed: instagram error 500/);
   assert.equal(typeof health.details["account.ridgeline.token.refreshError"], "string");
 });
 
@@ -156,7 +157,7 @@ test("source_health surfaces a generic account failure without a token", async (
   const health = await collectSourceHealth(ctx, NOW);
   assert.equal(health.ok, false);
   assert.equal(health.credential.state, "valid");
-  assert.match(health.details["account.ridgeline.error"], /HTTP 502/);
+  assert.match(health.details["account.ridgeline.error"], /instagram error 502/);
 });
 
 test("a media failure with an expired token inside health marks the credential expired", async () => {
@@ -240,10 +241,10 @@ test("source_snapshot over a long window marks days outside the API range unknow
 
 test("source_snapshot monthly content: closed months are complete, the open month and recent posts are partial", async () => {
   const items = [
-    mediaItem("m1", "2026-11-16T10:00:00+0000"),
-    mediaItem("m2", "2026-10-20T10:00:00+0000"),
-    mediaItem("m3", "2026-10-02T10:00:00+0000"),
-    mediaItem("m4", "2026-09-30T23:30:00+0000"),
+    mediaItem(mid(1), "2026-11-16T10:00:00+0000"),
+    mediaItem(mid(2), "2026-10-20T10:00:00+0000"),
+    mediaItem(mid(3), "2026-10-02T10:00:00+0000"),
+    mediaItem(mid(4), "2026-09-30T23:30:00+0000"),
   ];
   const ctx = makeContext(withRoute(mediaRoute(items)), { files: validState() });
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-09-01", to: "2026-11-18" }, NOW);
@@ -257,7 +258,7 @@ test("source_snapshot monthly content: closed months are complete, the open mont
 });
 
 test("source_snapshot: a month of recent posts is partial and a month without posts is zero", async () => {
-  const items = [mediaItem("m1", "2026-10-30T10:00:00+0000")];
+  const items = [mediaItem(mid(1), "2026-10-30T10:00:00+0000")];
   const ctx = makeContext(withRoute(mediaRoute(items)), { files: validState(), now: new Date("2026-11-04T12:00:00Z") });
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-09-01", to: "2026-10-31" }, ctx.clock.now);
   const points = findSeries(snapshot, "post_views").points;
@@ -267,7 +268,7 @@ test("source_snapshot: a month of recent posts is partial and a month without po
 
 test("source_snapshot: unsupported media metrics become unknown for that metric only", async () => {
   const route = withRoute((call) => {
-    if (/^\/v27\.0\/m\d+\/insights$/.test(call.path)) {
+    if (/^\/v27\.0\/179\d+\/insights$/.test(call.path)) {
       const metrics = call.query.metric.split(",");
       if (metrics.includes("views")) {
         if (metrics.length > 1) return igFail(400, "views not supported");
@@ -286,8 +287,8 @@ test("source_snapshot: unsupported media metrics become unknown for that metric 
 });
 
 test("source_snapshot: a post whose insights fail is counted but left out of the sums with a note", async () => {
-  const items = [mediaItem("m1", "2026-10-10T10:00:00+0000"), mediaItem("m2", "2026-10-11T10:00:00+0000")];
-  const route = withRoute(mediaRoute(items), (call) => (call.path === "/v27.0/m2/insights" ? new Response("boom", { status: 500 }) : undefined));
+  const items = [mediaItem(mid(1), "2026-10-10T10:00:00+0000"), mediaItem(mid(2), "2026-10-11T10:00:00+0000")];
+  const route = withRoute(mediaRoute(items), (call) => (call.path === `/v27.0/${mid(2)}/insights` ? new Response("boom", { status: 500 }) : undefined));
   const ctx = makeContext(route, { files: validState() });
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-10-01", to: "2026-10-31" }, NOW);
   assert.equal(findSeries(snapshot, "posts_published").points[0].value, 2);
@@ -374,7 +375,7 @@ test("source_snapshot: a media listing token error marks the token expired", asy
 });
 
 test("source_snapshot: an insights token error on a post marks the token expired", async () => {
-  const ctx = makeContext(withRoute((call) => (call.path === "/v27.0/m1/insights" ? igFail(400, "Session has expired", { code: 190 }) : undefined)), { files: validState() });
+  const ctx = makeContext(withRoute((call) => (call.path === `/v27.0/${mid(1)}/insights` ? igFail(400, "Session has expired", { code: 190 }) : undefined)), { files: validState() });
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-01", to: "2026-11-18" }, NOW);
   assert.ok(snapshot.notes.some((note) => /expired or invalid/.test(note)));
 });
@@ -410,7 +411,7 @@ test("source_snapshot truncates the media listing, marking the cut month partial
   const page = (index) => {
     const items = [];
     for (let offset = 0; offset < 50; offset++) {
-      items.push(mediaItem(`m${index * 50 + offset}`, `${addDays("2026-11-18", -(index * 50 + offset))}T10:00:00+0000`));
+      items.push(mediaItem(mid(index * 50 + offset), `${addDays("2026-11-18", -(index * 50 + offset))}T10:00:00+0000`));
     }
     return items;
   };

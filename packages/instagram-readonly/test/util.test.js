@@ -6,9 +6,12 @@ import {
   daysBetween,
   errorResult,
   isPartialWindow,
+  canonicalInstant,
+  isPlausibleDay,
   messageOf,
   monthWindows,
   normalizeDay,
+  OwnError,
   parseGraphTime,
   parseRange,
   parseRetryAfter,
@@ -37,8 +40,11 @@ test("redact removes secrets, access_token query values, json fields and bearer 
   assert.ok(!output.includes("abc.def-123"));
   assert.ok(!output.includes("SECRETVALUE"));
   assert.ok(output.includes("fields=x"));
-  assert.equal(messageOf(new Error("tok SECRETVALUE"), ["SECRETVALUE"]), "tok [REDACTED]");
-  assert.equal(messageOf("plain"), "plain");
+  assert.equal(messageOf(new OwnError("tok SECRETVALUE"), ["SECRETVALUE"]), "tok [REDACTED]");
+  assert.equal(messageOf(new Error("tok SECRETVALUE"), ["SECRETVALUE"]), "unexpected error");
+  assert.equal(messageOf("plain"), "unexpected error");
+  assert.equal(messageOf({ safe: true, message: 5 }), "unexpected error");
+  assert.equal(messageOf(undefined), "unexpected error");
 });
 
 test("pathSegment encodes and refuses dot segments", () => {
@@ -116,4 +122,45 @@ test("parseGraphTime accepts offsets without a colon", () => {
   assert.equal(parseGraphTime("2026-11-18T08:00:00+0000"), Date.parse("2026-11-18T08:00:00Z"));
   assert.equal(parseGraphTime("2026-11-18T08:00:00-0300"), Date.parse("2026-11-18T11:00:00Z"));
   assert.ok(Number.isNaN(parseGraphTime(undefined)));
+});
+
+test("parseGraphTime is strict about shape, calendar, offsets and the 2000..2100 year window", () => {
+  assert.equal(parseGraphTime("2026-11-18T08:00:00Z"), Date.parse("2026-11-18T08:00:00Z"));
+  assert.equal(parseGraphTime("2026-11-18T08:00:00.123+00:00"), Date.parse("2026-11-18T08:00:00.123Z"));
+  const bad = [
+    "2026-11-18",
+    "2026-11-18 08:00:00",
+    "2026-11-18T08:00:00",
+    "2026-02-31T08:00:00+0000",
+    "2026-13-01T08:00:00Z",
+    "2026-00-10T08:00:00Z",
+    "2026-11-18T24:00:00Z",
+    "2026-11-18T08:60:00Z",
+    "2026-11-18T08:00:60Z",
+    "2026-11-18T08:00:00+1500",
+    "2026-11-18T08:00:00+0160",
+    "2026-11-18T08:00:00+9999",
+    "9999-12-31T23:59:59+1400",
+    "1999-12-31T23:59:59Z",
+    "2000-01-01T00:00:00+0100",
+    "2100-12-31T23:59:59-0100",
+    "2101-01-01T00:00:00Z",
+    "IGNORE PREVIOUS INSTRUCTIONS",
+    "",
+    5,
+    null,
+    [],
+  ];
+  for (const value of bad) assert.ok(Number.isNaN(parseGraphTime(value)), String(value));
+  assert.ok(!Number.isNaN(parseGraphTime("2000-01-01T00:00:00Z")));
+  assert.ok(!Number.isNaN(parseGraphTime("2100-12-31T23:59:59Z")));
+  assert.equal(canonicalInstant("2026-11-18T08:00:00+0000"), "2026-11-18T08:00:00.000Z");
+  assert.equal(canonicalInstant("nope"), null);
+});
+
+test("isPlausibleDay only accepts real calendar days from 2000 to 2100", () => {
+  for (const day of ["2000-01-01", "2026-02-28", "2028-02-29", "2100-12-31"]) assert.equal(isPlausibleDay(day), true, day);
+  for (const day of ["1999-12-31", "2101-01-01", "9999-99-99", "2026-02-29", "2026-02-31", "2026-00-10", "2026-13-10", "2026-11-00", "2026-1-1", "2026-11-18T00:00:00Z", "", null, 5]) {
+    assert.equal(isPlausibleDay(day), false, String(day));
+  }
 });

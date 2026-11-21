@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import fsPromises from "node:fs/promises";
-import { defaultSleep } from "./util.js";
+import { countOrNull, parseCachedMedia, parseHistoryRow } from "./schemas.js";
+import { defaultSleep, isPlausibleDay, OwnError } from "./util.js";
 
 export const HISTORY_CAP_DAYS = 1000;
 export const DAILY_CACHE_CAP_DAYS = 120;
@@ -13,10 +14,11 @@ export const TRANSIENT_ATTEMPTS = 6;
 
 const TRANSIENT_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const DAY_FILE = /^(\d{4}-\d{2}-\d{2})\.json$/;
-const SEGMENT = /^[A-Za-z0-9_.-]+$/;
+const SEGMENT = /^\d{5,25}$/;
+const ERROR_CODE = /^[A-Z][A-Z0-9_]{1,24}$/;
 
 function codeOf(error) {
-  return error?.code ?? "unknown error";
+  return typeof error?.code === "string" && ERROR_CODE.test(error.code) ? error.code : "unknown error";
 }
 
 function isObject(value) {
@@ -45,7 +47,7 @@ export function createStore({
     try {
       await fs.mkdir(target);
     } catch (error) {
-      if (error?.code !== "EEXIST") throw new Error(`state directory could not be used: ${codeOf(error)}`);
+      if (error?.code !== "EEXIST") throw new OwnError(`state directory could not be used: ${codeOf(error)}`);
     }
     made.add(target);
   }
@@ -78,14 +80,14 @@ export function createStore({
       handle = await retryTransient(() => fs.open(abs(rel), "wx", 0o600));
     } catch (error) {
       if (error?.code === "EEXIST") return false;
-      throw new Error(`state file could not be created: ${codeOf(error)}`);
+      throw new OwnError(`state file could not be created: ${codeOf(error)}`);
     }
     try {
       await handle.writeFile(JSON.stringify(data));
     } catch (error) {
       await handle.close().catch(() => {});
       await fs.rm(abs(rel), { force: true }).catch(() => {});
-      throw new Error(`state file could not be created: ${codeOf(error)}`);
+      throw new OwnError(`state file could not be created: ${codeOf(error)}`);
     }
     await handle.close().catch(() => {});
     return true;
@@ -100,7 +102,7 @@ export function createStore({
       await retryTransient(() => fs.rename(temp, target));
     } catch (error) {
       await fs.rm(temp, { force: true }).catch(() => {});
-      throw new Error(`state file could not be written: ${codeOf(error)}`);
+      throw new OwnError(`state file could not be written: ${codeOf(error)}`);
     }
   }
 
@@ -111,7 +113,7 @@ export function createStore({
     } catch (error) {
       if (error?.code === "ENOENT") return null;
       if (TRANSIENT_CODES.has(error?.code)) return null;
-      throw new Error(`state file could not be read: ${codeOf(error)}`);
+      throw new OwnError(`state file could not be read: ${codeOf(error)}`);
     }
     try {
       return JSON.parse(raw);
@@ -125,7 +127,7 @@ export function createStore({
       return await fs.readdir(abs(rel));
     } catch (error) {
       if (error?.code === "ENOENT") return [];
-      throw new Error(`state directory could not be read: ${codeOf(error)}`);
+      throw new OwnError(`state directory could not be read: ${codeOf(error)}`);
     }
   }
 
@@ -134,7 +136,7 @@ export function createStore({
       return Math.max(0, now() - (await fs.stat(abs(rel))).mtimeMs);
     } catch (error) {
       if (error?.code === "ENOENT") return null;
-      throw new Error(`state file could not be read: ${codeOf(error)}`);
+      throw new OwnError(`state file could not be read: ${codeOf(error)}`);
     }
   }
 
@@ -147,7 +149,7 @@ export function createStore({
       const next = Math.max(0, ...seqs) + 1;
       if (await exclusiveRaw(`tokens/${key}/${seqName(next)}.json`, fields)) return next;
     }
-    throw new Error("state file could not be created: token sequence is busy");
+    throw new OwnError("state file could not be created: token sequence is busy");
   }
 
   async function createTokenAtRaw(key, seq, fields) {
@@ -233,7 +235,7 @@ export function createStore({
   const historyDays = guarded(async (key) =>
     (await listRaw(`history/${key}`))
       .map((name) => DAY_FILE.exec(name)?.[1])
-      .filter(Boolean)
+      .filter((day) => day !== undefined && isPlausibleDay(day))
       .sort()
   );
 
@@ -241,14 +243,16 @@ export function createStore({
     const history = {};
     for (const day of days) {
       const row = await readJsonRaw(`history/${key}/${day}.json`);
-      if (isObject(row)) history[day] = { followers: row.followers ?? null, follows: row.follows ?? null, mediaCount: row.mediaCount ?? null };
+      const parsed = parseHistoryRow(row);
+      if (parsed !== null) history[day] = parsed;
     }
     return history;
   });
 
   const readDailyValue = guarded(async (key, metric, day) => {
     const row = await readJsonRaw(`cache/${key}/daily/${day}.${metric}.json`);
-    return isObject(row) && Number.isFinite(row.value) ? row.value : undefined;
+    const value = isObject(row) ? countOrNull(row.value) : null;
+    return value === null ? undefined : value;
   });
 
   const writeDailyValue = guarded(async (key, metric, day, value) => {
@@ -262,7 +266,8 @@ export function createStore({
     for (const id of ids) {
       if (!SEGMENT.test(id)) continue;
       const row = await readJsonRaw(`cache/${key}/media/${id}.json`);
-      if (isObject(row) && typeof row.fetchedAt === "string" && isObject(row.values)) cache[id] = row;
+      const parsed = parseCachedMedia(row);
+      if (parsed !== null) cache[id] = parsed;
     }
     return cache;
   });

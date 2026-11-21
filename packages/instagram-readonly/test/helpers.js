@@ -13,6 +13,10 @@ export const STATE_TOKEN = "IGAAstate-token-1234567890abcdef";
 export const NOW = new Date("2026-11-18T12:00:00Z");
 export const STATE_DIR = path.resolve("/ig-test/state");
 export const USER_ID = "17841400000000001";
+
+export function mid(n) {
+  return String(17900000000 + n);
+}
 export const ACCOUNTS = [
   { key: "ridgeline", project: "proj-retro", envName: "INSTAGRAM_RIDGELINE_TOKEN", seedToken: SEED },
 ];
@@ -277,7 +281,7 @@ export function mediaItem(id, timestamp, extra = {}) {
     media_type: "IMAGE",
     media_product_type: "FEED",
     timestamp,
-    permalink: `https://www.instagram.com/p/${id}/`,
+    permalink: `https://www.instagram.com/p/C${id}/`,
     like_count: 10,
     comments_count: 2,
     ...extra,
@@ -305,9 +309,9 @@ export function healthyRoute(call) {
     return json(seriesBody(call.query.metric, daysOfQuery(call)));
   }
   if (call.path === `/v27.0/${USER_ID}/media`) {
-    return json(mediaBody([mediaItem("m1", "2026-11-16T10:00:00+0000"), mediaItem("m2", "2026-10-20T10:00:00+0000")]));
+    return json(mediaBody([mediaItem(mid(1), "2026-11-16T10:00:00+0000"), mediaItem(mid(2), "2026-10-20T10:00:00+0000")]));
   }
-  if (/^\/v27\.0\/m\d+\/insights$/.test(call.path)) {
+  if (/^\/v27\.0\/179\d+\/insights$/.test(call.path)) {
     return json(mediaInsightsBody(call.query.metric.split(",")));
   }
   throw new Error(`unexpected ${call.method} ${call.path}`);

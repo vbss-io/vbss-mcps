@@ -11,7 +11,7 @@ import {
   resolveInsightsWindow,
 } from "./instagram.js";
 import { collectSourceHealth, collectSourceSnapshot } from "./source.js";
-import { dayInZone, errorResult, messageOf, normalizeDay, sha256, textResult, toEpochSeconds, truncatedResult, zonedDayStartMs } from "./util.js";
+import { dayInZone, errorResult, messageOf, normalizeDay, OwnError, sha256, textResult, toEpochSeconds, truncatedResult, zonedDayStartMs } from "./util.js";
 
 const DEFAULT_MEDIA_METRICS = ["reach", "views", "saved", "shares", "total_interactions"];
 
@@ -22,15 +22,15 @@ function resolveAccount(config, name) {
   if (byLabel.length === 1) return byLabel[0];
   const configured = config.accounts.map((item) => item.key).join(", ");
   if (byLabel.length > 1) {
-    throw new Error(`Project label "${name}" matches several accounts, use one of: ${configured}`);
+    throw new OwnError(`Project label "${String(name).slice(0, 40)}" matches several accounts, use one of: ${configured}`);
   }
-  throw new Error(`Account "${name}" is not configured. Configured: ${configured}`);
+  throw new OwnError(`Account "${String(name).slice(0, 40)}" is not configured. Configured: ${configured}`);
 }
 
 function validateMetrics(metrics, allowed, removed = {}) {
   for (const metric of metrics) {
-    if (metric in removed) throw new Error(`Metric "${metric}" is not available: ${removed[metric]}`);
-    if (!allowed.includes(metric)) throw new Error(`Unknown metric "${metric}". Valid: ${allowed.join(", ")}`);
+    if (metric in removed) throw new OwnError(`Metric "${String(metric).slice(0, 40)}" is not available: ${removed[metric]}`);
+    if (!allowed.includes(metric)) throw new OwnError(`Unknown metric "${String(metric).slice(0, 40)}". Valid: ${allowed.join(", ")}`);
   }
   return [...new Set(metrics)];
 }
@@ -91,7 +91,7 @@ export function registerTools(server, { ctx, now = () => new Date() }) {
                 { token, userId: profile.userId, metric: window.metric, from: window.from, to: window.to, timeZone: config.timezone, today }
               );
               const points = [...result.days.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([day, value]) => ({ day, value }));
-              results.push({ metric: window.metric, since: window.from, until: window.to, source: result.source, points, notes: window.notes });
+              results.push({ metric: window.metric, since: window.from, until: window.to, source: result.source, points, invalid_rows: result.invalid, notes: window.notes });
             } catch (error) {
               if (error?.expiredToken === true) throw error;
               results.push({ metric: window.metric, since: window.from, until: window.to, error: messageOf(error, secrets), notes: window.notes });
@@ -141,6 +141,7 @@ export function registerTools(server, { ctx, now = () => new Date() }) {
                 if (result.split) await ctx.store.setFlag(entry.key, flag);
                 row.insights = result.values;
                 row.unsupported_insights = result.unsupported;
+                row.invalid_insights = result.invalid;
               } catch (error) {
                 if (error?.expiredToken === true) throw error;
                 row.insights_error = messageOf(error, secrets);
@@ -148,9 +149,9 @@ export function registerTools(server, { ctx, now = () => new Date() }) {
             }
             items.push(row);
           }
-          return { items, moreAvailable: page.nextAfter !== null };
+          return { items, invalidRows: page.invalid, moreAvailable: page.nextAfter !== null || page.brokenPaging };
         });
-        return truncatedResult({ account: entry.key, project: entry.project, count: media.items.length, moreAvailable: media.moreAvailable, media: media.items });
+        return truncatedResult({ account: entry.key, project: entry.project, count: media.items.length, moreAvailable: media.moreAvailable, invalid_rows: media.invalidRows, media: media.items });
       } catch (error) {
         return failure(error);
       }
