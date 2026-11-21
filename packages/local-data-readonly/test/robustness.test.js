@@ -396,12 +396,12 @@ test("folders deeper than the limit, rejected paths and a truncated listing are 
     const folder = `d0/d1/d2/d3/d4/d5/d6/d7/d8`;
     assert.deepEqual(state.depthSkipped, [folder]);
     const health = await collectSourceHealth(state, NOW);
-    assert.ok(health.problems.includes(`${folder}: folder not read, deeper than ${MAX_DEPTH} levels`));
+    assert.ok(health.problems.includes(`(unsafe path): folder not read, deeper than ${MAX_DEPTH} levels`));
     assert.ok(health.problems.includes("escape: resolves outside the data directory"));
     assert.equal(health.details.unreadFolders, 1);
     assert.equal(health.ok, false);
     const snapshot = await collectSourceSnapshot(state, { from: "2026-08-01", to: "2026-08-31" }, NOW);
-    assert.ok(snapshot.notes.includes(`${folder}: folder not read, deeper than ${MAX_DEPTH} levels`));
+    assert.ok(snapshot.notes.includes(`(unsafe path): folder not read, deeper than ${MAX_DEPTH} levels`));
     assert.ok(snapshot.notes.includes("escape: resolves outside the data directory"));
     assert.deepEqual(monthsOf(snapshot, { category: "x" }), [["2026-08", 1, "partial"]]);
   } finally {

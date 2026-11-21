@@ -99,6 +99,12 @@ test("safe helpers apply the allowlist shape", () => {
   assert.equal(shownPath("export-2026-10-31.csv"), "export-2026-10-31.csv");
   const unsafe = [INJECTION, "../x.csv", "a\nb.csv", "", null, "x".repeat(300), "my file.csv", "a@b.csv", "ledger/a b.csv", "-a.csv", "20261031123456.csv", `${"a".repeat(65)}.csv`, "a1b2c3d4e5f6a1b2.csv", "ab12345.csv", "ledger/ab12345.csv"];
   for (const value of unsafe) assert.equal(shownPath(value), "(unsafe path)", String(value));
+  assert.equal(shownPath("a/b/c/d.csv"), "a/b/c/d.csv");
+  assert.equal(shownPath("a/b/c/d/e.csv"), "(unsafe path)");
+  const eighty = `${"a".repeat(38)}/${"b".repeat(37)}.csv`;
+  assert.equal(eighty.length, 80);
+  assert.equal(shownPath(eighty), eighty);
+  assert.equal(shownPath(`${eighty}x`), "(unsafe path)");
   assert.equal(shownName("ledger_1"), "ledger_1");
   assert.equal(shownName(INJECTION), "(invalid)");
 });

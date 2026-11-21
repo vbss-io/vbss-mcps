@@ -4,7 +4,8 @@ const TOKEN_RUN = /[A-Za-z0-9]{16,}/g;
 const MAX_LENGTH = 48;
 const MAX_DIGITS = 8;
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const MAX_PATH_LENGTH = 200;
+const MAX_PATH_LENGTH = 80;
+const MAX_PATH_SEGMENTS = 4;
 export const MAX_MAGNITUDE = 1e15;
 export const OTHER_GROUP = "(other)";
 export const REAL_OTHER = "(other: value)";
@@ -41,7 +42,8 @@ function safeSegment(segment) {
 
 export function shownPath(value) {
   if (typeof value !== "string" || value.length > MAX_PATH_LENGTH) return UNSAFE_PATH;
-  return value.split("/").every(safeSegment) ? value : UNSAFE_PATH;
+  const segments = value.split("/");
+  return segments.length <= MAX_PATH_SEGMENTS && segments.every(safeSegment) ? value : UNSAFE_PATH;
 }
 
 export function shownName(value) {
