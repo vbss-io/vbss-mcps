@@ -410,9 +410,6 @@ test("source tools default to the system clock", async () => {
 
 const FULL = { from: "2026-09-01", to: "2026-10-31" };
 const NO_DATA = "orders: no publishable data for this period";
-const UNSAFE_NOTE = (count) =>
-  `orders: ${count} groups had dimension values outside the allowed shape; they were folded into (other)`;
-
 async function snapshotWith({ metrics, rows, orgKey = "demo", range = FULL, maxDocs = 1000 }) {
   const { manager } = makeManager([org(orgKey, "shop", { metrics })], {
     aggregateResult: result({ rows }),
@@ -499,7 +496,7 @@ test("source_snapshot never applies the cap to metrics without dimensions", asyn
   assert.equal(snapshot.series.length, 1);
 });
 
-test("source_snapshot converts allowed dimension values to strings and folds longer ones into (other)", async () => {
+test("source_snapshot converts allowed dimension values to strings and publishes longer ones as (redacted)", async () => {
   const long = "x".repeat(200);
   const rows = [
     { _id: { period: "2026-10", d0: long }, value: 1 },
@@ -510,7 +507,7 @@ test("source_snapshot converts allowed dimension values to strings and folds lon
   ];
   const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
   const values = snapshot.series.map((series) => series.dimensions.plan).sort();
-  assert.deepEqual(values, ["(other)", "42", "true", "unknown"]);
+  assert.deepEqual(values, ["(redacted)", "42", "true", "unknown"]);
   assert.equal(values.every((value) => typeof value === "string" && value.length <= 64), true);
   assert.equal(JSON.stringify(snapshot).includes("x".repeat(65)), false);
   assert.equal(JSON.stringify(snapshot).includes("x".repeat(64)), false);
@@ -526,10 +523,10 @@ test("source_snapshot merges values that collide after truncation instead of exp
   assert.equal(snapshot.series[0].points.find((point) => point.from === "2026-10-01").value, 3);
 });
 
-test("source_snapshot folds values with astral characters into (other) instead of cutting them", async () => {
+test("source_snapshot publishes values with astral characters as (redacted) instead of cutting them", async () => {
   const rows = [{ _id: { period: "2026-10", d0: `${"a".repeat(63)}\u{1F600}` }, value: 1 }];
   const snapshot = await snapshotWith({ metrics: define(), rows: { orders: rows } });
-  assert.equal(snapshot.series[0].dimensions.plan, "(other)");
+  assert.equal(snapshot.series[0].dimensions.plan, "(redacted)");
   assert.equal(JSON.stringify(snapshot).includes("\u{1F600}"), false);
 });
 
@@ -746,7 +743,7 @@ test("source_snapshot suppresses arrays, objects and dates used as dimension val
   assert.equal(text.includes("2026-10-02T"), false);
   assert.deepEqual(snapshot.series.map((series) => series.dimensions.plan), ["(other)", "pro"]);
   assert.equal(snapshot.series[0].points.find((point) => point.from === "2026-10-01").value, 12);
-  assert.deepEqual(snapshot.notes, [UNSAFE_NOTE(3), NO_DATA]);
+  assert.deepEqual(snapshot.notes, [NO_DATA]);
 
   const alone = await snapshotWith({
     metrics: define({ minGroupSize: 1 }),
@@ -754,7 +751,7 @@ test("source_snapshot suppresses arrays, objects and dates used as dimension val
   });
   assert.equal(allText(alone).includes("1,2"), false);
   assert.equal(alone.series[0].dimensions.plan, "(other)");
-  assert.deepEqual(alone.notes, [UNSAFE_NOTE(1), NO_DATA]);
+  assert.deepEqual(alone.notes, [NO_DATA]);
 });
 
 test("source_snapshot keeps scalar dimension values: strings, numbers, booleans and null", async () => {

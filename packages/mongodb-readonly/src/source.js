@@ -22,6 +22,7 @@ const MIN_YEAR = 2000;
 const MAX_YEAR = 2100;
 const MAX_ERROR_CODE = 99999;
 const OTHER_GROUP = "(other)";
+const REDACTED = "(redacted)";
 const REAL_OTHER = "(other: value)";
 const WITHHELD_NOTE = "current month withheld until it closes";
 const PERIOD_SHAPE = /^\d{4}-\d{2}(?:-\d{2})?$/;
@@ -30,12 +31,14 @@ const NO_DATA_NOTE = "no publishable data for this period";
 const AUTH_FAILURE_PATTERN = /authentication failed|AuthenticationFailed/i;
 const TIMEOUT_PATTERN = /timed out|timeout|MaxTimeMSExpired/i;
 const ERROR_CLASSES = [
-  [(error) => error.code === 50 || TIMEOUT_PATTERN.test(`${error.codeName} ${error.name}`), "timeout"],
-  [(error) => error.code === 13 || error.codeName === "Unauthorized", "not authorized"],
-  [(error) => error.code === 18 || error.codeName === "AuthenticationFailed", "authentication failed"],
-  [(error) => error.code === 241 || error.codeName === "ConversionFailure", "conversion failed"],
-  [(error) => /Network|ServerSelection/.test(String(error.name)), "connection failed"],
+  [(view) => view.code === 50 || TIMEOUT_PATTERN.test(`${view.codeName} ${view.name}`), "timeout"],
+  [(view) => view.code === 13 || view.codeName === "Unauthorized", "not authorized"],
+  [(view) => view.code === 18 || view.codeName === "AuthenticationFailed", "authentication failed"],
+  [(view) => view.code === 241 || view.codeName === "ConversionFailure", "conversion failed"],
+  [(view) => /Network|ServerSelection/.test(view.name), "connection failed"],
 ];
+const NAME_SHAPE = /^[A-Za-z]{1,40}$/;
+const GENERIC_FAILURE = "aggregation failed";
 
 class GuardError extends Error {}
 
@@ -47,13 +50,36 @@ function guard(config, metric, pipeline) {
   }
 }
 
+function readProperty(error, name) {
+  try {
+    return error[name];
+  } catch {
+    return undefined;
+  }
+}
+
+function errorView(error) {
+  const code = readProperty(error, "code");
+  const codeName = readProperty(error, "codeName");
+  const name = readProperty(error, "name");
+  return {
+    code: Number.isInteger(code) && code >= 0 && code <= MAX_ERROR_CODE ? code : null,
+    codeName: typeof codeName === "string" && NAME_SHAPE.test(codeName) ? codeName : "",
+    name: typeof name === "string" && NAME_SHAPE.test(name) ? name : "",
+  };
+}
+
 function describeError(error) {
-  if (error instanceof GuardError) return error.message;
-  if (typeof error !== "object" || error === null) return "aggregation failed";
-  const matched = ERROR_CLASSES.find(([matches]) => matches(error));
-  if (matched) return matched[1];
-  const coded = Number.isInteger(error.code) && error.code >= 0 && error.code <= MAX_ERROR_CODE;
-  return coded ? `aggregation failed (code ${error.code})` : "aggregation failed";
+  try {
+    if (error instanceof GuardError) return error.message;
+    if (typeof error !== "object" || error === null) return GENERIC_FAILURE;
+    const view = errorView(error);
+    const matched = ERROR_CLASSES.find(([matches]) => matches(view));
+    if (matched) return matched[1];
+    return view.code === null ? GENERIC_FAILURE : `${GENERIC_FAILURE} (code ${view.code})`;
+  } catch {
+    return GENERIC_FAILURE;
+  }
 }
 
 function connectionClass(message) {
@@ -236,10 +262,15 @@ function dimensionsOf(metric, tuple) {
   return dimensions;
 }
 
-function scalarDimension(raw) {
-  if (raw === undefined || raw === null) return "unknown";
-  if (raw === OTHER_GROUP) return REAL_OTHER;
-  return safeDimensionText(raw);
+function dimensionOf(raw) {
+  if (raw === undefined || raw === null) return { label: "unknown", key: "unknown", redacted: false };
+  if (raw === OTHER_GROUP) return { label: REAL_OTHER, key: REAL_OTHER, redacted: false };
+  const text = safeDimensionText(raw);
+  if (text !== null) return { label: text, key: text, redacted: false };
+  if (typeof raw === "string" || typeof raw === "number") {
+    return { label: REDACTED, key: { type: typeof raw, value: String(raw) }, redacted: true };
+  }
+  return { label: null, key: { other: stableForm(raw) }, redacted: false };
 }
 
 function tooGranular(metric, rows) {
@@ -247,11 +278,11 @@ function tooGranular(metric, rows) {
   return new Set(rows.map((row) => row.key)).size > metric.maxDistinct;
 }
 
-function textForm(item) {
+function stableForm(item) {
   try {
-    return String(item);
+    return JSON.stringify(item) ?? typeof item;
   } catch {
-    return "?";
+    return typeof item;
   }
 }
 
@@ -285,10 +316,12 @@ function readRows(metric, documents, windows, maxRows, notes) {
       continue;
     }
     const raw = metric.dimensions.map((_, index) => doc._id[`d${index}`]);
-    const tuple = raw.map(scalarDimension);
+    const dimensions = raw.map(dimensionOf);
+    const tuple = dimensions.map((item) => item.label);
     const scalar = tuple.every((item) => item !== null);
-    const identity = raw.map((item, index) => (tuple[index] === null ? { raw: textForm(item) } : tuple[index]));
-    rows.push({ period, tuple, scalar, key: JSON.stringify(identity), value, count });
+    const redacted = dimensions.some((item) => item.redacted);
+    const key = JSON.stringify(dimensions.map((item) => item.key));
+    rows.push({ period, tuple, scalar, redacted, key, value, count });
   }
   if (unreadable) notes.push(`${label}: some groups could not be read; the affected periods are unknown`);
   return { rows, poison };
@@ -320,14 +353,14 @@ function settle(values, tally, poison) {
 }
 
 function seriesFor(metric, rows, view, poison) {
-  const tally = { unknown: 0, unsafe: 0 };
+  const tally = { unknown: 0, redacted: 0 };
   if (rows.length === 0) return { series: [failedSeries(metric, view)], emitted: [], tally };
   const minSize = metric.minGroupSize;
   const kept = new Map();
   const others = new Map();
   for (const group of mergeRows(rows)) {
-    if (!group.scalar && group.count >= minSize) tally.unsafe += 1;
     if (group.scalar && group.count >= minSize) {
+      if (group.redacted) tally.redacted += 1;
       const id = JSON.stringify(group.tuple);
       if (!kept.has(id)) kept.set(id, { tuple: group.tuple, values: new Map() });
       const values = kept.get(id).values;
@@ -448,9 +481,9 @@ export async function collectSourceSnapshot(
         }
         const built = seriesFor(metric, rows, view, poison);
         series.push(...built.series);
-        if (built.tally.unsafe > 0) {
+        if (built.tally.redacted > 0) {
           notes.push(
-            `${metricKey(metric)}: ${built.tally.unsafe} groups had dimension values outside the allowed shape; they were folded into ${OTHER_GROUP}`
+            `${metricKey(metric)}: ${built.tally.redacted} groups had dimension values outside the allowed shape; they were published as ${REDACTED}`
           );
         }
         if (built.tally.unknown > 0) {

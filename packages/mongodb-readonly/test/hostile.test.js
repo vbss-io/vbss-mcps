@@ -86,7 +86,7 @@ const HOSTILE_VALUES = [
 ];
 
 test("safeDimensionText applies the allowlist shape", () => {
-  const accepted = ["pro", "pro-plan", "a.b_c", "tpl:welcome.v2", "x-y-z", "a".repeat(48), "abcd1234", "ab12.cd34", "123456", 7, 0, 999999, true, false];
+  const accepted = ["pro", "pro-plan", "a.b_c", "tpl:welcome.v2", "x-y-z", "a".repeat(48), "abcd1234", "ab12.cd34", "1234", 7, 0, 9999, true, false];
   for (const value of accepted) assert.equal(safeDimensionText(value), String(value), String(value));
   const rejected = [
     "",
@@ -101,6 +101,8 @@ test("safeDimensionText applies the allowlist shape", () => {
     "a--b",
     "a..b",
     "a".repeat(49),
+    "12345",
+    "123456",
     "1234567",
     "ab12345",
     "ab1234.cd1234.ef12",
@@ -113,6 +115,8 @@ test("safeDimensionText applies the allowlist shape", () => {
     "a;b",
     -3,
     1.5,
+    12345,
+    999999,
     1234567,
     Infinity,
     Number.NaN,
@@ -145,17 +149,20 @@ test("readNumber is strict about types and range", () => {
   for (const value of outOfRange) assert.equal(Number.isNaN(readNumber(value)), true);
 });
 
-test("hostile dimension values are folded into (other), counted and never echoed", async () => {
+test("hostile scalar values are published as (redacted), other types follow (other), nothing is echoed", async () => {
   const rows = [row("pro", 5, 10), ...HOSTILE_VALUES.map((value) => row(value, 1, 10))];
   const snapshot = await snapshotOf(rows, define({ maxDistinct: 50 }));
   parseSourceSnapshot(snapshot);
   assertNoLeak(snapshot, ["script", ACCENTED, "tab", "carriage", "1234567", "abcdefghij0123456789abcdefghij"]);
   const labels = snapshot.series.map((series) => series.dimensions.plan).sort();
-  assert.deepEqual(labels, ["(other)", "pro"]);
+  assert.deepEqual(labels, ["(other)", "(redacted)", "pro"]);
+  const scalars = HOSTILE_VALUES.filter((value) => typeof value === "string" || typeof value === "number");
+  const redacted = snapshot.series.find((series) => series.dimensions.plan === "(redacted)");
+  assert.equal(redacted.points[0].value, scalars.length);
   const other = snapshot.series.find((series) => series.dimensions.plan === "(other)");
-  assert.equal(other.points[0].value, HOSTILE_VALUES.length);
+  assert.equal(other.points[0].value, HOSTILE_VALUES.length - scalars.length);
   const note = snapshot.notes.find((entry) => entry.includes("outside the allowed shape"));
-  assert.match(note, /^orders: \d+ groups had dimension values outside the allowed shape; they were folded into \(other\)$/);
+  assert.equal(note, `orders: ${scalars.length} groups had dimension values outside the allowed shape; they were published as (redacted)`);
 });
 
 function withheldPair(overrides, period) {
@@ -181,11 +188,61 @@ test("an unsafe group below minGroupSize leaves no trace: day metric", async () 
   assert.equal(withheld.revision, clean.revision);
 });
 
-test("an unsafe group at minGroupSize is published inside (other) and counted", async () => {
+test("an out-of-shape group at minGroupSize is published as (redacted), separate from (other)", async () => {
   const snapshot = await snapshotOf([row("pro", 50, 10), row(INJECTION, 7, 5)], define({ maxDistinct: 50 }));
   assertNoLeak(snapshot);
-  assert.deepEqual(snapshot.series.map((series) => series.dimensions.plan), ["(other)", "pro"]);
+  assert.deepEqual(snapshot.series.map((series) => series.dimensions.plan), ["(redacted)", "pro"]);
+  assert.equal(snapshot.series[0].points[0].value, 7);
   assert.equal(snapshot.notes.some((entry) => entry.includes("1 groups had dimension values outside the allowed shape")), true);
+});
+
+test("verifier scenario: with and without a withheld vip group the output is identical", async () => {
+  const metrics = define({ maxDistinct: 50 });
+  const base = [row("pro", 10, 10), row("Cartao de Credito", 7, 7)];
+  const clean = await snapshotOf(base, metrics);
+  const withVip = await snapshotOf([...base, row("vip", 1, 1)], metrics);
+  assert.equal(JSON.stringify(withVip), JSON.stringify(clean));
+  assert.equal(withVip.revision, clean.revision);
+  const redacted = withVip.series.find((series) => series.dimensions.plan === "(redacted)");
+  assert.equal(redacted.points[0].value, 7);
+  assert.equal(withVip.series.some((series) => series.dimensions.plan === "(other)"), false);
+  assertNoLeak(withVip, ["Cartao", "Credito"]);
+  const unsafeVip = await snapshotOf([...base, row("VIP Client", 1, 1)], metrics);
+  assert.equal(JSON.stringify(unsafeVip), JSON.stringify(clean));
+});
+
+test("(redacted) sums groups that met minGroupSize alone and never absorbs withheld ones", async () => {
+  const metrics = define({ maxDistinct: 50 });
+  const snapshot = await snapshotOf([row("pro", 10, 10), row("Card A", 7, 6), row("Card B", 4, 5), row("Card C", 1, 4)], metrics);
+  const redacted = snapshot.series.find((series) => series.dimensions.plan === "(redacted)");
+  assert.equal(redacted.points[0].value, 11);
+  assert.equal(snapshot.series.some((series) => series.dimensions.plan === "(other)"), false);
+});
+
+test("(other) is the same as on main whether or not withheld groups have safe values", async () => {
+  const metrics = define({ maxDistinct: 50 });
+  const safe = await snapshotOf([row("pro", 10, 10), row("s1", 1, 2), row("s2", 2, 2), row("s3", 4, 2)], metrics);
+  const mixed = await snapshotOf([row("pro", 10, 10), row("s1", 1, 2), row("s2", 2, 2), row("Credit Card", 4, 2)], metrics);
+  assert.equal(JSON.stringify(mixed), JSON.stringify(safe));
+  const other = mixed.series.find((series) => series.dimensions.plan === "(other)");
+  assert.equal(other.points[0].value, 7);
+  assert.equal(mixed.series.some((series) => series.dimensions.plan === "(redacted)"), false);
+  assert.equal(mixed.notes.some((entry) => entry.includes("outside the allowed shape")), false);
+});
+
+test("object-valued groups keep going to (other) and never produce the out-of-shape note", async () => {
+  const metrics = define({ maxDistinct: 50 });
+  const big = await snapshotOf([row("pro", 10, 10), row({ a: 1 }, 3, 10), row({ b: 2 }, 4, 10)], metrics);
+  assert.equal(big.series.find((series) => series.dimensions.plan === "(other)").points[0].value, 7);
+  assert.equal(big.notes.some((entry) => entry.includes("outside the allowed shape")), false);
+  const circular = {};
+  circular.self = circular;
+  const exotic = await snapshotOf([row("pro", 10, 10), row(10n, 3, 6), row(circular, 4, 6)], metrics);
+  assert.equal(exotic.series.find((series) => series.dimensions.plan === "(other)").points[0].value, 7);
+  assert.equal(exotic.notes.some((entry) => entry.includes("outside the allowed shape")), false);
+  const small = await snapshotOf([row("pro", 10, 10), row({ a: 1 }, 3, 1)], metrics);
+  assert.equal(small.notes.some((entry) => entry.includes("outside the allowed shape")), false);
+  assert.deepEqual(small.series.map((series) => series.dimensions.plan), ["pro"]);
 });
 
 test("allowed dimension values pass through unchanged", async () => {
@@ -293,6 +350,40 @@ test("hostile period and _id shapes never echo; an unplaceable period makes ever
     "text",
   ];
   for (const entry of bad) assertPeriodUnknown(await snapshotOf([entry, row("pro", 8, 10)]));
+});
+
+test("describing a hostile error never throws", async () => {
+  const proxy = new Proxy({}, {
+    get() {
+      throw new Error(INJECTION);
+    },
+    getPrototypeOf() {
+      throw new Error(INJECTION);
+    },
+  });
+  const getters = {
+    get code() {
+      throw new Error(INJECTION);
+    },
+    get codeName() {
+      throw new Error(INJECTION);
+    },
+    get name() {
+      throw new Error(INJECTION);
+    },
+  };
+  const failures = [proxy, getters, { code: 50, codeName: Symbol("x"), name: Symbol("y") }, { codeName: `${INJECTION} Unauthorized` }, { name: "Network error bob@example.com" }, { codeName: "MaxTimeMSExpired" }, { codeName: "ConversionFailure" }];
+  const expected = ["aggregation failed", "aggregation failed", "timeout", "aggregation failed", "aggregation failed", "timeout", "conversion failed"];
+  for (const [index, failure] of failures.entries()) {
+    const { manager } = makeManager([org("demo", "shop", { metrics: define() })], {
+      aggregateResult: groupRows([]),
+      aggregateError: (pipeline) => (pipeline.some((stage) => "$group" in stage) ? failure : null),
+    });
+    const snapshot = await collectSourceSnapshot(manager, RANGE, { now: NOW });
+    parseSourceSnapshot(snapshot);
+    assertNoLeak(snapshot);
+    assert.equal(snapshot.notes.includes(`demo/orders: ${expected[index]}`), true, String(index));
+  }
 });
 
 test("a hostile aggregation error becomes a class, never the message", async () => {
