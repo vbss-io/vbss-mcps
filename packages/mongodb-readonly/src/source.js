@@ -1,5 +1,5 @@
 import { buildDistinctPipeline, buildLatestPipeline, buildNonDatePipeline, NON_DATE_LIMIT, metricKey, overriddenDimensions, overriddenMatch } from "./metrics.js";
-import { addDays, todayIn } from "./period.js";
+import { addDays, parseRange, todayIn } from "./period.js";
 import { readNumber } from "./safe-values.js";
 import { harden } from "./harden.js";
 import { collectRawSnapshot } from "./raw-snapshot.js";
@@ -155,7 +155,13 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
 }
 
 export async function collectSourceSnapshot(clientManager, range, options = {}) {
-  const raw = await collectRawSnapshot(clientManager, range, options);
+  parseRange(range.from, range.to);
+  let raw;
+  try {
+    raw = await collectRawSnapshot(clientManager, range, options);
+  } catch {
+    throw new Error("source snapshot failed");
+  }
   const labels = metricOrgs(clientManager).flatMap(({ key, config }) => config.metrics.map((metric) => `${key}/${metricKey(metric)}`));
   return harden(raw, labels);
 }

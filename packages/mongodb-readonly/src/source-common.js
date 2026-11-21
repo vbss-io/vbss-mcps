@@ -73,3 +73,19 @@ export function granularNote(metric) {
   return `dimension too granular (more than ${metric.maxDistinct} distinct values of ${metric.dimensions.join(", ")}`;
 }
 
+
+const RAW_ERROR_CLASSES = [
+  [(error) => error.code === 50 || TIMEOUT_PATTERN.test(`${error.codeName} ${error.name}`), "timeout"],
+  [(error) => error.code === 13 || error.codeName === "Unauthorized", "not authorized"],
+  [(error) => error.code === 18 || error.codeName === "AuthenticationFailed", "authentication failed"],
+  [(error) => error.code === 241 || error.codeName === "ConversionFailure", "conversion failed"],
+  [(error) => /Network|ServerSelection/.test(String(error.name)), "connection failed"],
+];
+
+export function describeErrorRaw(error) {
+  if (error instanceof GuardError) return error.message;
+  if (typeof error !== "object" || error === null) return "aggregation failed";
+  const known = RAW_ERROR_CLASSES.find(([matches]) => matches(error));
+  if (known) return known[1];
+  return Number.isInteger(error.code) ? `aggregation failed (code ${error.code})` : "aggregation failed";
+}

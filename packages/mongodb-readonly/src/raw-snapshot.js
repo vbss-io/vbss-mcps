@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { buildMetricPipeline, metricKey } from "./metrics.js";
 import { addDays, buildWindows, isPartial, monthEnd, monthStart, parseRange, todayIn } from "./period.js";
-import { CONTRACT_VERSION, describeError, granularNote, guard, metricOrgs, runAggregate } from "./source-common.js";
+import { CONTRACT_VERSION, describeErrorRaw as describeError, granularNote, guard, metricOrgs, runAggregate } from "./source-common.js";
 
 const DIMENSION_TEXT_LIMIT = 64;
 const OTHER_GROUP = "(other)";

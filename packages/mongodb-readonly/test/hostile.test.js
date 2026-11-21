@@ -8,7 +8,8 @@ import { collectSourceSnapshot as collectMainSnapshot } from "./fixtures/main-so
 import { parseMetricsDefinition } from "../src/metrics.js";
 import { safeDimensionText, readNumber } from "../src/safe-values.js";
 import { metricKey } from "../src/metrics.js";
-import { makeManager, org } from "./helpers.js";
+import { registerTools } from "../src/tools.js";
+import { makeFakeServer, makeManager, org } from "./helpers.js";
 import { parseSourceHealth, parseSourceSnapshot } from "./hub-contract.js";
 
 const NOW = new Date("2026-11-18T12:00:00Z");
@@ -234,17 +235,74 @@ test("harden turns non-finite and out-of-range published values into null with u
   parseSourceSnapshot(result);
 });
 
-test("harden recomputes the revision from the output only, ignoring time and completeness", () => {
+test("harden recomputes the revision from the final output: values, completeness, notes and labels", () => {
   const base = rawOf([series({ plan: "pro" }, [point("2026-10-01", 3, "complete")])]);
   const first = harden(base, ["demo/orders"]);
-  const later = harden({ ...base, generatedAt: "2027-01-01T00:00:00.000Z", series: [series({ plan: "pro" }, [point("2026-10-01", 3, "partial")])] }, ["demo/orders"]);
+  const later = harden({ ...base, generatedAt: "2027-01-01T00:00:00.000Z" }, ["demo/orders"]);
   assert.match(first.revision, /^[0-9a-f]{64}$/);
   assert.equal(first.revision, later.revision);
   assert.notEqual(first.revision, base.revision);
-  assert.notEqual(first.revision, harden(rawOf([series({ plan: "pro" }, [point("2026-10-01", 4, "complete")])]), ["demo/orders"]).revision);
+  const variant = (list, notes) => harden(rawOf(list, notes), ["demo/orders"]).revision;
+  const same = [series({ plan: "pro" }, [point("2026-10-01", 3, "complete")])];
+  assert.equal(first.revision, variant(same, ["existing note"]));
+  assert.notEqual(first.revision, variant([series({ plan: "pro" }, [point("2026-10-01", 4, "complete")])], ["existing note"]));
+  assert.notEqual(first.revision, variant([series({ plan: "pro" }, [point("2026-10-01", 3, "partial")])], ["existing note"]));
+  assert.notEqual(first.revision, variant(same, ["another note"]));
+  assert.notEqual(first.revision, variant(same, []));
   assert.notEqual(first.revision, harden(base, ["other/orders"]).revision);
-  assert.notEqual(first.revision, harden(rawOf([series({ plan: "pro" }, [point("2026-10-01", 3, "complete")], "orders", "BRL")]), ["demo/orders"]).revision);
-  assert.notEqual(first.revision, harden(rawOf([series({ plan: "pro" }, [point("2026-10-01", null, "unknown")])]), ["demo/orders"]).revision);
+  assert.notEqual(first.revision, variant([series({ plan: "pro" }, [point("2026-10-01", 3, "complete")], "orders", "BRL")], ["existing note"]));
+  const failed = (note) => harden(rawOf([series({ plan: "*" }, [point("2026-10-01", null, "unknown")])], [note]), ["demo/orders"]).revision;
+  const noData = failed("orders: no publishable data for this period");
+  const aggregation = failed("demo/orders: aggregation failed");
+  const granular = failed("demo/orders: dimension too granular (more than 3 distinct values of plan in the window, maxDistinct is 3); no dimension values emitted");
+  assert.equal(new Set([noData, aggregation, granular]).size, 3);
+  assert.notEqual(failed("demo/orders: aggregation failed (code 1000000000)"), failed("demo/orders: aggregation failed (code 2000000000)"));
+  assert.equal(harden(rawOf([], ["demo/orders: aggregation failed (code 1000000000)"]), ["demo/orders"]).notes[0], "demo/orders: aggregation failed");
+});
+
+test("harden turns raw error notes into classes and keeps the known note shapes", () => {
+  const labels = ["demo/orders", "demo/orders_revenue@store"];
+  const notes = [
+    "demo/orders: timeout",
+    "demo/orders: aggregation failed (code 91)",
+    "demo/orders: aggregation failed (code 1000000)",
+    "demo/orders: aggregation failed (code -5)",
+    'demo/orders: Collection "shop.users" is not allowed by MONGO_DEMO_ALLOW',
+    `demo/orders: ${INJECTION}`,
+    `demo/orders_revenue@store: connection failed\nbob`,
+    "orders: no publishable data for this period",
+  ];
+  assert.deepEqual(harden(rawOf([], notes), labels).notes, [
+    "demo/orders: timeout",
+    "demo/orders: aggregation failed (code 91)",
+    "demo/orders: aggregation failed",
+    "demo/orders: aggregation failed",
+    'demo/orders: Collection "shop.users" is not allowed by MONGO_DEMO_ALLOW',
+    "demo/orders: aggregation failed",
+    "demo/orders_revenue@store: aggregation failed",
+    "orders: no publishable data for this period",
+  ]);
+  assert.deepEqual(harden(rawOf([], [42]), labels).notes, ["aggregation failed"]);
+});
+
+test("harden keeps series apart when only a joined key would collide", () => {
+  const raw = rawOf([
+    series({ plan: "pro" }, [point("2026-10-01", 1, "complete")], "a|b", "c"),
+    series({ plan: "pro" }, [point("2026-10-01", 2, "complete")], "a", "b|c"),
+    series({ "x|plan": "pro" }, [point("2026-10-01", 4, "complete")], "m", "u"),
+    series({ x: "plan|pro" }, [point("2026-10-01", 8, "complete")], "m", "u"),
+    series({ x: "a b", y: "c d" }, [point("2026-10-01", 16, "complete")], "m", "u"),
+    series({ y: "c d", x: "a b" }, [point("2026-10-01", 32, "complete")], "m", "u"),
+  ]);
+  const result = harden(raw, []);
+  assert.equal(result.series.length, 5);
+  assert.deepEqual(result.series.map((item) => item.points[0].value).sort((a, b) => a - b), [1, 2, 4, 8, 48]);
+});
+
+test("harden notes once when a published value is nulled for being out of range", () => {
+  const result = harden(rawOf([series({ plan: "pro" }, [point("2026-10-01", 1e308, "complete"), point("2026-11-01", Infinity, "complete")])]), []);
+  assert.deepEqual(result.notes, ["existing note", "some published values were not finite or out of range and are unknown"]);
+  assert.equal(harden(rawOf([series({ plan: "pro" }, [point("2026-10-01", 5, "complete")])]), []).notes.length, 1);
 });
 
 test("hostile rows through the whole pipeline: nothing is echoed and the output follows the Hub contract", async () => {
@@ -365,6 +423,9 @@ test("differential: rawSnapshot equals main, the result is harden(raw), and with
     const small = randomRow(random, dimensions, minGroupSize - 1);
     const b = await everything([...rowsA, small], metrics);
     assert.deepEqual(b.raw, b.main, `seed ${seed}: rawSnapshot with the extra group differs from main`);
+    if (JSON.stringify(a.main.notes) !== JSON.stringify(b.main.notes)) {
+      assert.notEqual(a.final.revision, b.final.revision, `seed ${seed}: different main notes, same final revision`);
+    }
     const mainSame = JSON.stringify(a.main) === JSON.stringify(b.main);
     if (mainSame) {
       applicable += 1;
@@ -375,7 +436,7 @@ test("differential: rawSnapshot equals main, the result is harden(raw), and with
   assert.equal(applicable >= 30, true, `only ${applicable} comparable iterations`);
 });
 
-test("describing a hostile error never throws", async () => {
+test("a hostile error either becomes a class or fails the snapshot with a fixed message", async () => {
   const proxy = new Proxy({}, {
     get() {
       throw new Error(INJECTION);
@@ -388,25 +449,40 @@ test("describing a hostile error never throws", async () => {
     get code() {
       throw new Error(INJECTION);
     },
-    get codeName() {
-      throw new Error(INJECTION);
-    },
-    get name() {
-      throw new Error(INJECTION);
-    },
   };
-  const failures = [proxy, getters, { code: 50, codeName: Symbol("x"), name: Symbol("y") }, { codeName: `${INJECTION} Unauthorized` }, { name: "Network error bob@example.com" }, { codeName: "MaxTimeMSExpired" }, { codeName: "ConversionFailure" }];
-  const expected = ["aggregation failed", "aggregation failed", "timeout", "aggregation failed", "aggregation failed", "timeout", "conversion failed"];
-  for (const [index, failure] of failures.entries()) {
-    const { manager } = makeManager([org("demo", "shop", { metrics: define() })], {
+  const cases = [
+    [{ code: 50 }, "timeout"],
+    [{ codeName: `${INJECTION} Unauthorized` }, "aggregation failed"],
+    [{ name: "Network error bob@example.com" }, "connection failed"],
+    [{ codeName: "MaxTimeMSExpired" }, "timeout"],
+    [{ codeName: "ConversionFailure" }, "conversion failed"],
+    [{ code: 91 }, "aggregation failed (code 91)"],
+    [{ code: 1e9 }, "aggregation failed"],
+    [INJECTION, "aggregation failed"],
+  ];
+  const managerFor = (failure) =>
+    makeManager([org("demo", "shop", { metrics: define() })], {
       aggregateResult: groupRows([]),
       aggregateError: (pipeline) => (pipeline.some((stage) => "$group" in stage) ? failure : null),
-    });
-    const snapshot = await collectSourceSnapshot(manager, RANGE, { now: NOW });
+    }).manager;
+  for (const [failure, expected] of cases) {
+    const snapshot = await collectSourceSnapshot(managerFor(failure), RANGE, { now: NOW });
     parseSourceSnapshot(snapshot);
     assertNoLeak(snapshot);
-    assert.equal(snapshot.notes.includes(`demo/orders: ${expected[index]}`), true, String(index));
+    assert.equal(snapshot.notes.includes(`demo/orders: ${expected}`), true, JSON.stringify(failure));
   }
+  const throwing = [proxy, getters, { codeName: Symbol("x"), name: Symbol("y") }];
+  for (const failure of throwing) {
+    await assert.rejects(collectSourceSnapshot(managerFor(failure), RANGE, { now: NOW }), (error) => error.message === "source snapshot failed");
+    await assert.rejects(collectRawSnapshot(managerFor(failure), RANGE, { now: NOW }));
+    await assert.rejects(collectMainSnapshot(managerFor(failure), RANGE, { now: NOW }));
+    const server = makeFakeServer();
+    registerTools(server, managerFor(failure), 1000, { now: () => NOW });
+    const result = await server.call("source_snapshot", RANGE);
+    assert.equal(result.isError, true);
+    assert.equal(result.content[0].text, "Error: source snapshot failed");
+  }
+  await assert.rejects(collectSourceSnapshot(managerFor(null), { from: "yesterday", to: "2026-10-31" }, { now: NOW }), /from must be an ISO date/);
 });
 
 test("a hostile aggregation error becomes a class, never the message", async () => {
@@ -495,4 +571,85 @@ test("health: a non-boolean connected flag and a non-string error are not truste
   assertNoLeak(health);
   assert.equal(health.details["demo.connected"], false);
   assert.deepEqual(health.problems, ["demo: connection failed (network error)"]);
+});
+
+test("differential on errors: rawSnapshot equals main, and different main notes give different final revisions", async () => {
+  const metrics = define({ maxDistinct: 50 });
+  const shapes = [
+    undefined,
+    { code: 50 },
+    { code: 13 },
+    { code: 18 },
+    { code: 241 },
+    { code: 91 },
+    { code: 92 },
+    { code: 1e9 },
+    { code: 2e9 },
+    { code: -5 },
+    { name: "MongoNetworkError" },
+    { codeName: "MaxTimeMSExpired" },
+    new Error("boom"),
+    INJECTION,
+    null,
+  ];
+  const runs = [];
+  for (const failure of shapes) {
+    const build = () =>
+      makeManager([org("demo", "shop", { metrics })], {
+        aggregateResult: groupRows([row("pro", 10, 10)]),
+        aggregateError: (pipeline) => (failure !== undefined && pipeline.some((stage) => "$group" in stage) ? failure : null),
+      }).manager;
+    const range = { from: "2026-10-01", to: "2026-10-31" };
+    const raw = await collectRawSnapshot(build(), range, { now: NOW });
+    const main = await collectMainSnapshot(build(), range, { now: NOW });
+    assert.deepEqual(raw, main, JSON.stringify(failure));
+    const final = await collectSourceSnapshot(build(), range, { now: NOW });
+    assert.deepEqual(final, harden(raw, ["demo/orders"]));
+    assertNoLeak(final);
+    runs.push({ main, final });
+  }
+  for (const [i, left] of runs.entries()) {
+    for (const right of runs.slice(i + 1)) {
+      if (JSON.stringify(left.main.notes) !== JSON.stringify(right.main.notes)) {
+        assert.notEqual(left.final.revision, right.final.revision);
+      }
+      if (JSON.stringify(left.main) === JSON.stringify(right.main)) assert.equal(JSON.stringify(left.final), JSON.stringify(right.final));
+    }
+  }
+});
+
+test("health: hostile errors become classes and describing them never throws", async () => {
+  const proxy = new Proxy({}, {
+    get() {
+      throw new Error(INJECTION);
+    },
+    getPrototypeOf() {
+      throw new Error(INJECTION);
+    },
+  });
+  const getters = {
+    get code() {
+      throw new Error(INJECTION);
+    },
+  };
+  const cases = [
+    [proxy, "aggregation failed"],
+    [getters, "aggregation failed"],
+    [{ codeName: Symbol("x"), name: Symbol("y") }, "aggregation failed"],
+    [{ code: 50 }, "timeout"],
+    [{ code: 91 }, "aggregation failed (code 91)"],
+    [{ code: 1e9, codeName: `${INJECTION} Unauthorized` }, "aggregation failed"],
+    [{ name: "MongoNetworkError" }, "connection failed"],
+    [INJECTION, "aggregation failed"],
+  ];
+  for (const [failure, expected] of cases) {
+    const { manager } = makeManager([org("demo", "shop", { metrics: define() })], {
+      aggregateResult: groupRows([]),
+      aggregateError: () => failure,
+    });
+    const health = await collectSourceHealth(manager, NOW);
+    parseSourceHealth(health);
+    assertNoLeak(health);
+    assert.equal(health.details["demo.orders.error"], expected);
+  }
 });
