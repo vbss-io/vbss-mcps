@@ -7,6 +7,16 @@ export function messageOf(error) {
   return error?.message ? String(error.message) : String(error);
 }
 
+export function classifyError(error, resource, service = "Google Analytics") {
+  const status = error?.status ?? null;
+  if (status === 401) return `unauthorized (${resource})`;
+  if (status === 403) return `permission denied (${resource})`;
+  if (status === 404) return `not found (${resource})`;
+  if (status === 429) return "rate limited";
+  if (status === null) return "network error";
+  return `${service} error ${status}`;
+}
+
 export function redactSecrets(text, known = []) {
   let output = String(text);
   for (const secret of known) {

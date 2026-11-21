@@ -3,7 +3,16 @@ import assert from "node:assert/strict";
 import { collectSourceHealth, collectSourceSnapshot, LAG_DAYS, MAX_SNAPSHOT_MONTHS } from "../src/source.js";
 import { createEnv, jsonResponse, reportRows, TEST_KEYS, TEST_TOKEN } from "./helpers.js";
 
-const SNAPSHOT_METRIC_ORDER = ["activeUsers", "sessions", "newUsers", "keyEvents"];
+const SNAPSHOT_METRIC_ORDER = [
+  "activeUsers",
+  "sessions",
+  "newUsers",
+  "keyEvents",
+  "engagedSessions",
+  "screenPageViews",
+  "engagementRate",
+  "averageSessionDuration",
+];
 
 function monthlyApi(call) {
   const property = call.url.match(/properties\/(\d+):/)[1];
@@ -12,9 +21,9 @@ function monthlyApi(call) {
   assert.deepEqual(call.body.metrics.map((metric) => metric.name), SNAPSHOT_METRIC_ORDER);
   if (names.length === 1) {
     return reportRows([
-      [["202609"], [100 * base, 200 * base, 50 * base, 5 * base]],
-      [["202610"], [110 * base, 210 * base, 55 * base, 6 * base]],
-      [["202611"], [30 * base, 60 * base, 10 * base, 1 * base]],
+      [["202609"], [100 * base, 200 * base, 50 * base, 5 * base, 150 * base, 400 * base, 0.5, 90]],
+      [["202610"], [110 * base, 210 * base, 55 * base, 6 * base, 160 * base, 420 * base, 0.6, 95]],
+      [["202611"], [30 * base, 60 * base, 10 * base, 1 * base, 40 * base, 100 * base, 0.4, 80]],
     ]);
   }
   return reportRows([
@@ -39,19 +48,21 @@ test("source_snapshot returns the contract v1 shape with monthly series per prop
   assert.deepEqual(snapshot.period, { from: "2026-09-01T00:00:00.000Z", to: "2026-11-18T23:59:59.000Z" });
   assert.equal(snapshot.rawRef, null);
   assert.match(snapshot.revision, /^[0-9a-f]{64}$/);
-  assert.equal(snapshot.series.length, 8);
+  assert.equal(snapshot.series.length, 16);
   assert.deepEqual(
     snapshot.series.map((series) => `${series.dimensions.project}:${series.metric}`),
-    [
-      "acme-site:activeUsers",
-      "acme-site:keyEvents",
-      "acme-site:newUsers",
-      "acme-site:sessions",
-      "globex-app:activeUsers",
-      "globex-app:keyEvents",
-      "globex-app:newUsers",
-      "globex-app:sessions",
-    ]
+    ["acme-site", "globex-app"].flatMap((project) =>
+      [
+        "activeUsers",
+        "averageSessionDuration",
+        "engagedSessions",
+        "engagementRate",
+        "keyEvents",
+        "newUsers",
+        "screenPageViews",
+        "sessions",
+      ].map((metric) => `${project}:${metric}`)
+    )
   );
   const active = pick(snapshot, "activeUsers", "acme-site");
   assert.equal(active.unit, "users");
@@ -65,6 +76,12 @@ test("source_snapshot returns the contract v1 shape with monthly series per prop
   assert.equal(pick(snapshot, "sessions", "acme-site").unit, "sessions");
   assert.equal(pick(snapshot, "newUsers", "acme-site").unit, "users");
   assert.equal(pick(snapshot, "keyEvents", "acme-site").unit, "events");
+  assert.equal(pick(snapshot, "engagedSessions", "acme-site").unit, "sessions");
+  assert.equal(pick(snapshot, "screenPageViews", "acme-site").unit, "views");
+  assert.equal(pick(snapshot, "engagementRate", "acme-site").unit, "ratio");
+  assert.equal(pick(snapshot, "averageSessionDuration", "acme-site").unit, "seconds");
+  assert.deepEqual(pick(snapshot, "engagementRate", "acme-site").points.map((point) => point.value), [0.5, 0.6, 0.4]);
+  assert.deepEqual(pick(snapshot, "engagedSessions", "globex-app").points.map((point) => point.value), [300, 320, 80]);
   assert.equal(env.apiCalls.length, 2);
   assert.equal(env.apiCalls[0].body.dimensions[0].name, "yearMonth");
   assert.deepEqual(env.apiCalls[0].body.dateRanges, [{ startDate: "2026-09-01", endDate: "2026-11-18" }]);
@@ -111,7 +128,7 @@ test("months without rows are null with unknown completeness, never zero", async
 test("a property with no rows at all adds a note and keeps null series", async () => {
   const env = createEnv({ properties: [{ id: "111111111", project: "acme-site" }], api: async () => ({}) });
   const snapshot = await collectSourceSnapshot(env.ctx, { from: "2026-10-01", to: "2026-10-31" });
-  assert.equal(snapshot.series.length, 4);
+  assert.equal(snapshot.series.length, 8);
   assert.ok(snapshot.notes.some((note) => /acme-site \(111111111\): no rows returned/.test(note)));
   assert.ok(snapshot.series.every((series) => series.points.every((point) => point.value === null)));
 });
@@ -145,7 +162,7 @@ test("a failing property gets null series and a redacted note while others still
         : monthlyApi(call),
   });
   const snapshot = await collectSourceSnapshot(env.ctx, { from: "2026-09-01", to: "2026-11-18" });
-  assert.equal(snapshot.series.length, 8);
+  assert.equal(snapshot.series.length, 16);
   assert.equal(pick(snapshot, "activeUsers", "acme-site").points[0].value, 100);
   assert.ok(pick(snapshot, "activeUsers", "globex-app").points.every((point) => point.value === null && point.completeness === "unknown"));
   const note = snapshot.notes.find((entry) => entry.startsWith("globex-app"));
@@ -155,7 +172,7 @@ test("a failing property gets null series and a redacted note while others still
 
 test("channel breakdown is off by default and adds channel series when enabled", async () => {
   const off = createEnv({ properties: [{ id: "111111111", project: "acme-site" }], api: async (call) => monthlyApi(call) });
-  assert.equal((await collectSourceSnapshot(off.ctx, { from: "2026-09-01", to: "2026-11-18" })).series.length, 4);
+  assert.equal((await collectSourceSnapshot(off.ctx, { from: "2026-09-01", to: "2026-11-18" })).series.length, 8);
   assert.equal(off.apiCalls.length, 1);
 
   const on = createEnv({
@@ -166,7 +183,7 @@ test("channel breakdown is off by default and adds channel series when enabled",
   const snapshot = await collectSourceSnapshot(on.ctx, { from: "2026-09-01", to: "2026-11-18" });
   assert.equal(on.apiCalls.length, 2);
   assert.deepEqual(on.apiCalls[1].body.dimensions.map((dimension) => dimension.name), ["yearMonth", "sessionDefaultChannelGroup"]);
-  assert.equal(snapshot.series.length, 12);
+  assert.equal(snapshot.series.length, 24);
   const direct = pick(snapshot, "sessions", "acme-site", "Direct");
   assert.deepEqual(direct.dimensions, { project: "acme-site", channel: "Direct" });
   assert.deepEqual(direct.points.map((point) => point.value), [null, 90, 12]);
@@ -189,7 +206,7 @@ test("an empty channel name is labelled and a channel failure keeps the base ser
     api: async (call) => (call.body.dimensions.length === 1 ? monthlyApi(call) : jsonResponse(400, { error: { message: "bad dimension" } })),
   });
   const partial = await collectSourceSnapshot(failing.ctx, { from: "2026-10-01", to: "2026-10-31" });
-  assert.equal(partial.series.length, 4);
+  assert.equal(partial.series.length, 8);
   assert.ok(partial.notes.some((note) => /channel breakdown failed \(400\)/.test(note)));
 });
 

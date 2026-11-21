@@ -85,6 +85,15 @@ export function monthWindows(fromDate, toDate) {
   return windows;
 }
 
+export function dayWindows(fromDate, toDate) {
+  const windows = [];
+  for (let day = fromDate; day <= toDate; day = addDays(day, 1)) {
+    const key = formatDay(day);
+    windows.push({ key, from: key, to: key, calendarStart: key, calendarEnd: key });
+  }
+  return windows;
+}
+
 export function isPartialWindow(window, today, lagDays) {
   if (window.from > window.calendarStart || window.to < window.calendarEnd) return true;
   const threshold = addDays(new Date(`${today}T00:00:00Z`), -lagDays);

@@ -55,8 +55,28 @@ export function parseJsonSafe(text) {
   }
 }
 
+const DATA_HOST = "analyticsdata.googleapis.com";
+const ALLOWED_HOSTS = [DATA_HOST, "analyticsadmin.googleapis.com"];
+const READ_ONLY_POST_PATHS = [/^\/v1beta\/properties\/\d+:runReport$/, /^\/v1beta\/properties\/\d+:runRealtimeReport$/];
+
+export function assertReadOnlyRequest(method, url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new GoogleApiError("Blocked request: invalid URL");
+  }
+  if (parsed.protocol !== "https:" || !ALLOWED_HOSTS.includes(parsed.hostname)) {
+    throw new GoogleApiError(`Blocked request: host ${parsed.hostname} is not a Google Analytics API`);
+  }
+  if (method === "GET") return;
+  if (method === "POST" && parsed.hostname === DATA_HOST && READ_ONLY_POST_PATHS.some((pattern) => pattern.test(parsed.pathname))) return;
+  throw new GoogleApiError(`Blocked request: ${method} ${parsed.pathname} is not a read-only endpoint`);
+}
+
 export function createGoogleClient({ auth, fetchImpl, sleep = defaultSleep, now = () => Date.now() }) {
   async function request(method, url, body) {
+    assertReadOnlyRequest(method, url);
     let refreshed = false;
     for (;;) {
       const token = await auth.getToken();

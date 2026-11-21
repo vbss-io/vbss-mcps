@@ -11,9 +11,9 @@ function setup(options) {
   return { env, server };
 }
 
-test("registers run_report, source_health and source_snapshot only", () => {
+test("registers the original three tools first and list_instrumentation after them", () => {
   const { server } = setup();
-  assert.deepEqual([...server.tools.keys()], ["run_report", "source_health", "source_snapshot"]);
+  assert.deepEqual([...server.tools.keys()], ["run_report", "source_health", "source_snapshot", "list_instrumentation"]);
   assert.match(server.tools.get("run_report").description, /111111111 \(acme-site\), 222222222 \(globex-app\)/);
 });
 
@@ -77,7 +77,7 @@ test("source_health and source_snapshot return contract documents", async () => 
   assert.equal(health.contractVersion, 1);
   const snapshot = parseText(await server.call("source_snapshot", { from: "2026-11-01", to: "2026-11-18" }));
   assert.equal(snapshot.contractVersion, 1);
-  assert.equal(snapshot.series.length, 8);
+  assert.equal(snapshot.series.length, 16);
 });
 
 test("source tools report failures as error results", async () => {

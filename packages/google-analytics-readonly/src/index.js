@@ -13,7 +13,7 @@ const client = createGoogleClient({ auth, fetchImpl: fetch, now: () => now().get
 
 const server = new McpServer({
   name: "Google Analytics Readonly MCP",
-  version: "1.0.0",
+  version: "1.1.0",
 });
 
 registerTools(server, { config, auth, client, now });
