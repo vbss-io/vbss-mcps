@@ -96,12 +96,40 @@ test("empty pages that keep carrying next cursors end as truncated, never as zer
   assert.ok(calls < MAX_MEDIA_PAGES);
 });
 
-test("an empty page with only a cursor and no next is treated as truncated", async () => {
-  const { route } = mediaPages([{ data: [], paging: { cursors: { after: "ABC" } } }]);
+test("a last page that carries cursors but no next is terminal: the listing is complete", async () => {
+  const lastCursors = { cursors: { before: "QVFIUjBF", after: "QVFIUkZB" } };
+  const pages = [
+    mediaBody([mediaItem(mid(1), "2026-11-16T10:00:00+0000"), mediaItem(mid(2), "2026-11-10T10:00:00+0000")], "QVFIUjAx"),
+    mediaBody([mediaItem(mid(3), "2026-11-02T10:00:00+0000"), mediaItem(mid(4), "2026-10-25T10:00:00+0000")], "QVFIUjAy"),
+    { data: [mediaItem(mid(5), "2026-10-22T10:00:00+0000")], paging: lastCursors },
+  ];
+  const { route, seen } = mediaPages(pages);
   const ctx = makeContext(withRoute(route), { files: validState() });
-  const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
-  allUnknown(snapshot);
-  assert.ok(snapshot.notes.some((note) => /media list truncated/.test(note)));
+  const snapshot = parseSourceSnapshot(await collectSourceSnapshot(ctx, RANGE, NOW));
+  assert.deepEqual(seen, [null, "QVFIUjAx", "QVFIUjAy"]);
+  assert.ok(!snapshot.notes.some((note) => /truncated/.test(note)));
+  assert.deepEqual(findSeries(snapshot, "posts_published").points.map((point) => point.value), [2, 3]);
+  const closed = await collectSourceSnapshot(ctx, { from: "2026-09-01", to: "2026-09-30" }, NOW);
+  assert.deepEqual(findSeries(closed, "posts_published").points.map((point) => [point.value, point.completeness]), [[0, "complete"]]);
+});
+
+test("an empty last page with cursors and no next is terminal, and so is a bare empty data list", async () => {
+  for (const body of [{ data: [], paging: { cursors: { after: "ABC" } } }, { data: [] }, { data: [], paging: {} }]) {
+    const { route, seen } = mediaPages([body]);
+    const ctx = makeContext(withRoute(route), { files: validState() });
+    const snapshot = await collectSourceSnapshot(ctx, { from: "2026-09-01", to: "2026-09-30" }, NOW);
+    assert.deepEqual(seen, [null]);
+    assert.ok(!snapshot.notes.some((note) => /truncated/.test(note)));
+    assert.deepEqual(findSeries(snapshot, "posts_published").points.map((point) => [point.value, point.completeness]), [[0, "complete"]]);
+  }
+});
+
+test("a next without a usable cursor is truncated", async () => {
+  for (const paging of [{ next: "https://graph.instagram.com/n" }, { next: "https://graph.instagram.com/n", cursors: { after: "bad cursor!" } }]) {
+    const { route } = mediaPages([{ data: [], paging }]);
+    const ctx = makeContext(withRoute(route), { files: validState() });
+    allUnknown(await collectSourceSnapshot(ctx, RANGE, NOW));
+  }
 });
 
 test("empty then terminal page ends complete", async () => {

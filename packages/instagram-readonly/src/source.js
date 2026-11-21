@@ -253,10 +253,7 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
       truncated = true;
       break;
     }
-    if (after === null) {
-      if (page.items.length === 0 && page.hasCursor) truncated = true;
-      break;
-    }
+    if (after === null) break;
     emptyWithNext = page.items.length === 0 ? emptyWithNext + 1 : 0;
     if (emptyWithNext >= 2 || seenCursors.has(after) || posts.length >= MAX_SNAPSHOT_MEDIA || pages >= MAX_MEDIA_PAGES) {
       truncated = true;

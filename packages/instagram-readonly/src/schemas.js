@@ -186,14 +186,13 @@ function parseMediaRow(entry) {
 }
 
 function parseCursor(paging) {
-  if (!present(paging)) return { nextAfter: null, brokenPaging: false, hasCursor: false };
+  if (!present(paging)) return { nextAfter: null, brokenPaging: false };
   const parsed = Paging.safeParse(paging);
-  if (!parsed.success) return { nextAfter: null, brokenPaging: true, hasCursor: false };
+  if (!parsed.success) return { nextAfter: null, brokenPaging: true };
+  if (!present(parsed.data.next) || parsed.data.next === "" || parsed.data.next === false) return { nextAfter: null, brokenPaging: false };
   const after = parsed.data.cursors?.after;
-  const hasCursor = typeof after === "string" && CURSOR_PATTERN.test(after);
-  if (!present(parsed.data.next) || parsed.data.next === "" || parsed.data.next === false) return { nextAfter: null, brokenPaging: false, hasCursor };
-  if (hasCursor) return { nextAfter: after, brokenPaging: false, hasCursor };
-  return { nextAfter: null, brokenPaging: true, hasCursor };
+  if (typeof after === "string" && CURSOR_PATTERN.test(after)) return { nextAfter: after, brokenPaging: false };
+  return { nextAfter: null, brokenPaging: true };
 }
 
 export function parseMediaPage(payload) {

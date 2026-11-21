@@ -273,7 +273,7 @@ test("fetchMediaPage retries without media_product_type when the field is reject
 
 test("fetchMediaPage handles an empty or odd payload", async () => {
   const args = { token: SEED, userId: USER_ID, limit: 5 };
-  assert.deepEqual(await fetchMediaPage(make(() => json({ data: [] })).client, args), { items: [], invalid: 0, nextAfter: null, brokenPaging: false, hasCursor: false });
+  assert.deepEqual(await fetchMediaPage(make(() => json({ data: [] })).client, args), { items: [], invalid: 0, nextAfter: null, brokenPaging: false });
   for (const body of [{}, [], "x", { data: {} }]) {
     await assert.rejects(fetchMediaPage(make(() => json(body)).client, args), /unrecognized response shape \(media\)/);
   }
