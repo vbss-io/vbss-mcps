@@ -1,0 +1,121 @@
+import { createHash } from "node:crypto";
+import { parseRange, zonedMidnight, addDays } from "./util.js";
+
+export const CONTRACT_VERSION = 1;
+export const SAMPLING_NOTE =
+  "uptime is a sample of the checks the collector triggered, not continuous monitoring; a day without checks is unknown";
+
+const EXPIRING_DAYS = 14;
+
+const METRICS = [
+  { metric: "checks", unit: "checks", field: "checks" },
+  { metric: "uptime_pct", unit: "percent", field: "uptime_pct" },
+  { metric: "latency_p50_ms", unit: "ms", field: "latency_p50_ms" },
+  { metric: "latency_p95_ms", unit: "ms", field: "latency_p95_ms" },
+  { metric: "failures", unit: "checks", field: "failures" },
+  { metric: "tls_days_to_expiry", unit: "days", field: "tls_days_to_expiry" },
+];
+
+function credentialOf(checks) {
+  const known = checks.filter((check) => typeof check.tlsDaysToExpiry === "number" && typeof check.tlsExpiresAt === "string");
+  if (known.length === 0) return { state: "unknown", expiresAt: null };
+  const soonest = known.reduce((min, check) => (check.tlsExpiresAt < min.tlsExpiresAt ? check : min));
+  if (soonest.tlsDaysToExpiry <= 0) return { state: "expired", expiresAt: soonest.tlsExpiresAt };
+  if (soonest.tlsDaysToExpiry <= EXPIRING_DAYS) return { state: "expiring", expiresAt: soonest.tlsExpiresAt };
+  return { state: "valid", expiresAt: soonest.tlsExpiresAt };
+}
+
+function targetProblems(target, check, recorded) {
+  const problems = [];
+  if (!check.ok) problems.push(`${target.name}/${target.project}: check failed (${check.errorClass ?? "unknown"})`);
+  if (typeof check.tlsDaysToExpiry === "number" && check.tlsDaysToExpiry <= EXPIRING_DAYS) {
+    problems.push(`${target.name}/${target.project}: certificate expires in ${check.tlsDaysToExpiry} days`);
+  }
+  if (!recorded) problems.push(`${target.name}/${target.project}: result could not be stored in the state directory`);
+  return problems;
+}
+
+export async function collectSourceHealth({ service, config }, now = new Date()) {
+  const results = await Promise.all(config.targets.map((target) => service.ensureFresh(target)));
+  const details = { targetCount: config.targets.length, timezone: config.timezone, timeoutMs: config.timeoutMs };
+  const problems = [];
+  let latestDataAt = null;
+  config.targets.forEach((target, index) => {
+    const { check, recorded, refreshed } = results[index];
+    const prefix = `target.${target.name}`;
+    details[`${prefix}.ok`] = check.ok === true;
+    details[`${prefix}.status`] = check.status ?? null;
+    details[`${prefix}.latencyMs`] = check.latencyMs ?? null;
+    details[`${prefix}.errorClass`] = check.errorClass ?? null;
+    details[`${prefix}.tlsDaysToExpiry`] = check.tlsDaysToExpiry ?? null;
+    details[`${prefix}.lastCheckAt`] = check.at;
+    details[`${prefix}.refreshed`] = refreshed;
+    problems.push(...targetProblems(target, check, recorded));
+    if (latestDataAt === null || check.at > latestDataAt) latestDataAt = check.at;
+  });
+  return {
+    contractVersion: CONTRACT_VERSION,
+    ok: problems.length === 0,
+    checkedAt: now.toISOString(),
+    credential: credentialOf(results.map((result) => result.check)),
+    coverage: { from: null, to: null },
+    latestDataAt,
+    details,
+    problems,
+  };
+}
+
+function pointFor(day, metric) {
+  const known = day.rollup !== null;
+  return {
+    from: day.from,
+    to: day.to,
+    value: known ? day.rollup[metric.field] : null,
+    completeness: known && day.rollup[metric.field] !== null ? (day.partial ? "partial" : "complete") : "unknown",
+  };
+}
+
+function seriesKey(series) {
+  return `${series.dimensions.project}|${series.dimensions.target}|${series.metric}`;
+}
+
+export async function collectSourceSnapshot({ service, config }, { from, to }, now = new Date()) {
+  const range = parseRange(from, to);
+  const series = [];
+  const notes = [];
+  for (const target of config.targets) {
+    const days = await service.dailyRollups(target, range.from, range.to);
+    if (days.every((day) => day.rollup === null)) {
+      notes.push(`${target.name}/${target.project}: no stored checks in the requested range, reported as unknown`);
+    }
+    for (const metric of METRICS) {
+      series.push({
+        metric: metric.metric,
+        unit: metric.unit,
+        dimensions: { project: target.project, target: target.name },
+        points: days.map((day) => pointFor(day, metric)),
+      });
+    }
+  }
+  notes.push(SAMPLING_NOTE);
+  series.sort((a, b) => {
+    const keyA = seriesKey(a);
+    const keyB = seriesKey(b);
+    if (keyA < keyB) return -1;
+    return keyA > keyB ? 1 : 0;
+  });
+  const period = {
+    from: new Date(zonedMidnight(range.from, config.timezone)).toISOString(),
+    to: new Date(zonedMidnight(addDays(range.to, 1), config.timezone)).toISOString(),
+  };
+  const revision = createHash("sha256").update(JSON.stringify({ period, series })).digest("hex");
+  return {
+    contractVersion: CONTRACT_VERSION,
+    revision,
+    period,
+    generatedAt: now.toISOString(),
+    series,
+    rawRef: null,
+    notes,
+  };
+}
