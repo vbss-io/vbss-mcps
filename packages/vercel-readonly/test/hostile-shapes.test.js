@@ -103,11 +103,18 @@ test("a deployment with an unknown state or target keeps the month count as part
   assert.equal(sep("failed_deployments").value, 0);
   assert.equal(sep("production_deployments").value, 1);
   assert.ok(snap.notes.some((note) => /2 deployments with an unrecognized state, failed counts/.test(note)));
-  assert.ok(snap.notes.some((note) => /2 deployments with an unrecognized target, production counts/.test(note)));
+  assert.ok(snap.notes.some((note) => /1 deployments with an unrecognized target, production counts/.test(note)));
 });
 
-test("an unknown target alone leaves failed counts intact, an unknown state alone leaves production intact", async () => {
-  const targetOnly = [deployment("2026-10-10T00:00:00Z", "ERROR", "production"), { ...deployment("2026-10-11T00:00:00Z", "READY"), target: undefined }];
+test("a missing or null target is a preview deployment, an out-of-enum target is unknown, and an unknown state alone leaves production intact", async () => {
+  const preview = [deployment("2026-10-10T00:00:00Z", "ERROR", "production"), { ...deployment("2026-10-11T00:00:00Z", "READY"), target: undefined }, deployment("2026-10-12T00:00:00Z", "READY", null)];
+  const known = await snapshot((call) => (isDeployments(call) ? deploymentsPage(preview) : undefined));
+  const octK = (name) => metric(known.snap, name).points.find((point) => point.from === "2026-10-01");
+  assert.equal(octK("production_deployments").value, 1);
+  assert.equal(octK("deployments").value, 3);
+  assert.equal(octK("deployments").completeness, "complete");
+  assert.equal(known.snap.notes.some((note) => /unrecognized target/.test(note)), false);
+  const targetOnly = [deployment("2026-10-10T00:00:00Z", "ERROR", "production"), { ...deployment("2026-10-11T00:00:00Z", "READY"), target: "mars" }];
   const a = await snapshot((call) => (isDeployments(call) ? deploymentsPage(targetOnly) : undefined));
   const octA = (name) => metric(a.snap, name).points.find((point) => point.from === "2026-10-01");
   assert.equal(octA("failed_deployments").value, 1);

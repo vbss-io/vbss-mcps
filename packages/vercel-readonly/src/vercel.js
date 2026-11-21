@@ -100,7 +100,7 @@ function knownState(value) {
 }
 
 function knownTarget(value) {
-  return value === null || (typeof value === "string" && DEPLOYMENT_TARGETS.has(value));
+  return value === undefined || value === null || (typeof value === "string" && DEPLOYMENT_TARGETS.has(value));
 }
 
 function timingState(item) {
