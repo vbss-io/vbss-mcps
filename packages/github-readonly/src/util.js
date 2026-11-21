@@ -47,6 +47,7 @@ export function messageOf(error, secrets = []) {
 export function errorClass(error, { permission = null } = {}) {
   if (error?.name !== "GithubApiError") return "internal error";
   if (error.kind === "shape") return "unexpected response";
+  if (error.kind === "refused") return "refused url";
   const status = error.status ?? null;
   if (status === null) return "network error";
   if (status === 401) return "credential rejected";
@@ -79,26 +80,8 @@ export function parseRetryAfter(value, nowMs = Date.now()) {
 
 export const MAX_RETRY_DELAY_MS = 60000;
 
-function isRetryable(error) {
-  const status = error?.status;
-  return error?.rateLimited === true || status === 429 || (status >= 500 && status <= 599);
-}
-
 export function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export async function withRetry(fn, { retries = 2, sleep = defaultSleep } = {}) {
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      return await fn();
-    } catch (error) {
-      if (!isRetryable(error) || attempt === retries) throw error;
-      const delay = error.retryAfterMs ?? 1000 * 2 ** attempt;
-      if (delay > MAX_RETRY_DELAY_MS) throw error;
-      await sleep(delay);
-    }
-  }
 }
 
 export function nextLink(header) {

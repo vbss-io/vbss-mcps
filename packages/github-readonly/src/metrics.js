@@ -41,7 +41,7 @@ export async function loadRunWindows(client, repo, windows, { today, timeZone })
   const loaded = [];
   for (const window of windows) {
     if (window.from > today) {
-      loaded.push({ window, state: "future", runs: [], truncated: false, error: null });
+      loaded.push({ window, state: "future", runs: [], truncated: false, totalCount: null, error: null });
       continue;
     }
     try {
@@ -49,9 +49,9 @@ export async function loadRunWindows(client, repo, windows, { today, timeZone })
         createdFrom: isoSeconds(dayStartMs(window.from, timeZone)),
         createdTo: isoSeconds(dayEndMs(window.to, timeZone)),
       });
-      loaded.push({ window, state: "ok", runs: result.runs, truncated: result.truncated, error: null });
+      loaded.push({ window, state: "ok", runs: result.runs, truncated: result.truncated, totalCount: result.totalCount, error: null });
     } catch (error) {
-      loaded.push({ window, state: "error", runs: [], truncated: false, error: errorClass(error, { permission: "actions" }) });
+      loaded.push({ window, state: "error", runs: [], truncated: false, totalCount: null, error: errorClass(error, { permission: "actions" }) });
     }
   }
   return loaded;
@@ -60,6 +60,14 @@ export async function loadRunWindows(client, repo, windows, { today, timeZone })
 export function runWindowCompleteness(entry, today) {
   if (entry.state !== "ok") return "unknown";
   return entry.truncated || isPartialWindow(entry.window, today) ? "partial" : "complete";
+}
+
+export function runCountCell(entry, summary, today) {
+  if (entry.state !== "ok") return { value: null, completeness: "unknown" };
+  if (entry.truncated && entry.totalCount !== null) {
+    return { value: entry.totalCount, completeness: isPartialWindow(entry.window, today) ? "partial" : "complete" };
+  }
+  return { value: summary.runs, completeness: runWindowCompleteness(entry, today) };
 }
 
 async function guarded(task, permission) {

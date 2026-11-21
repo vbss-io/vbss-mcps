@@ -7,6 +7,7 @@ import {
   dayEndMs,
   dayOf,
   dayStartMs,
+  defaultSleep,
   errorClass,
   errorResult,
   isPartialWindow,
@@ -25,7 +26,6 @@ import {
   redact,
   textResult,
   truncatedResult,
-  withRetry,
 } from "../src/util.js";
 
 test("results wrap data and errors", () => {
@@ -51,6 +51,7 @@ test("errorClass maps errors to classes without remote text", () => {
   assert.equal(errorClass(new Error("x")), "internal error");
   assert.equal(errorClass(new GithubApiError("m")), "network error");
   assert.equal(errorClass(new GithubApiError("m", { kind: "shape" })), "unexpected response");
+  assert.equal(errorClass(new GithubApiError("m", { kind: "refused" })), "refused url");
   assert.equal(errorClass(new GithubApiError("m", { status: 401 })), "credential rejected");
   assert.equal(errorClass(new GithubApiError("m", { status: 403, rateLimited: true })), "rate limited");
   assert.equal(errorClass(new GithubApiError("m", { status: 429 })), "rate limited");
@@ -76,43 +77,6 @@ test("parseRetryAfter handles seconds, dates and garbage", () => {
   assert.equal(parseRetryAfter("soon"), null);
   assert.equal(parseRetryAfter("Wed, 18 Nov 2026 12:00:10 GMT", Date.parse("2026-11-18T12:00:00Z")), 10000);
   assert.equal(parseRetryAfter("Wed, 18 Nov 2026 11:00:00 GMT", Date.parse("2026-11-18T12:00:00Z")), 0);
-});
-
-test("withRetry retries rate limits and 5xx with backoff and gives up", async () => {
-  const delays = [];
-  const sleep = async (ms) => delays.push(ms);
-  let calls = 0;
-  const result = await withRetry(
-    async () => {
-      calls += 1;
-      if (calls === 1) throw new GithubApiError("x", { status: 502 });
-      if (calls === 2) throw new GithubApiError("x", { status: 403, rateLimited: true, retryAfterMs: 7000 });
-      return "ok";
-    },
-    { sleep }
-  );
-  assert.equal(result, "ok");
-  assert.deepEqual(delays, [1000, 7000]);
-  await assert.rejects(withRetry(async () => { throw new GithubApiError("x", { status: 429 }); }, { sleep, retries: 1 }), { status: 429 });
-  await assert.rejects(withRetry(async () => { throw new GithubApiError("x", { status: 404 }); }, { sleep }), { status: 404 });
-  await assert.rejects(
-    withRetry(async () => { throw new GithubApiError("x", { status: 429, rateLimited: true, retryAfterMs: 3600000 }); }, { sleep }),
-    { status: 429 }
-  );
-  assert.deepEqual(delays, [1000, 7000, 1000]);
-  assert.equal(await withRetry(async () => "plain"), "plain");
-});
-
-test("default sleep resolves", async () => {
-  let calls = 0;
-  await withRetry(
-    async () => {
-      calls += 1;
-      if (calls === 1) throw new GithubApiError("x", { status: 500, retryAfterMs: 1 });
-      return calls;
-    }
-  );
-  assert.equal(calls, 2);
 });
 
 test("nextLink extracts the next relation", () => {
@@ -162,4 +126,8 @@ test("time zone helpers bucket by local midnight", () => {
   assert.equal(new Date(dayEndMs("2026-11-30", zone)).toISOString(), "2026-12-01T02:59:59.000Z");
   assert.equal(isoSeconds(Date.parse("2026-11-01T03:00:00.000Z")), "2026-11-01T03:00:00Z");
   assert.equal(dayOf(Date.parse("2026-11-18T12:00:00Z"), "UTC"), "2026-11-18");
+});
+
+test("defaultSleep resolves after the delay", async () => {
+  await defaultSleep(1);
 });

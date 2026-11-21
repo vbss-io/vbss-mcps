@@ -20,6 +20,7 @@ import {
   scanningAlert,
   seriesOf,
 } from "./helpers.js";
+import { parseSourceHealth, parseSourceSnapshot } from "./hub-contract.js";
 
 function runsFor(call) {
   const created = call.query.created ?? "";
@@ -137,6 +138,7 @@ test("health flags unreachable repositories and unavailable features with classe
   const health = await collectSourceHealth(makeContext(route), NOW);
   assertHealthShape(health);
   assert.equal(health.ok, false);
+  assert.ok(!health.problems.some((problem) => problem.includes("dependabot")));
   assert.equal(health.details["repo.acme/api.reachable"], false);
   assert.equal(health.details["repo.acme/api.error"], "not found");
   assert.equal(health.details["repo.acme/web.dependabot"], "unavailable: permission denied (dependabot alerts)");
@@ -277,13 +279,78 @@ test("a range ending before today leaves point in time series unknown", async ()
   assert.equal(seriesOf(snapshot, "workflow_runs").points[0].completeness, "complete");
 });
 
-test("runs over the API result ceiling make the month partial with a note", async () => {
+test("runs over the API result ceiling use the API total and sample the rest as partial", async () => {
   const route = dataRoute({
-    "actions/runs": (call) => (call.query.created?.startsWith("2026-10-01") ? json({ total_count: 1500, workflow_runs: [run("2026-10-02T10:00:00Z")] }) : undefined),
+    "actions/runs": (call) =>
+      call.query.created?.startsWith("2026-10-01")
+        ? json({ total_count: 1500, workflow_runs: [run("2026-10-02T10:00:00Z", "failure", { seconds: 50 }), run("2026-10-03T10:00:00Z", "success", { seconds: 70 })] })
+        : undefined,
   });
   const snapshot = await collectSourceSnapshot(makeContext(route, { repos: [REPOS[0]] }), RANGE, NOW);
-  assert.equal(seriesOf(snapshot, "workflow_runs").points[0].completeness, "partial");
-  assert.ok(snapshot.notes.some((note) => note.includes("2026-10 truncated by the API result limit")));
+  assert.deepEqual(seriesOf(snapshot, "workflow_runs").points[0], { from: "2026-10-01", to: "2026-10-31", value: 1500, completeness: "complete" });
+  assert.deepEqual(seriesOf(snapshot, "workflow_failures").points[0], { from: "2026-10-01", to: "2026-10-31", value: 1, completeness: "partial" });
+  assert.equal(seriesOf(snapshot, "workflow_success_rate").points[0].completeness, "partial");
+  assert.equal(seriesOf(snapshot, "workflow_duration_median_s").points[0].completeness, "partial");
+  assert.equal(seriesOf(snapshot, "workflow_runs").points[1].completeness, "partial");
+  assert.ok(snapshot.notes.some((note) => note.includes("2026-10 exceed the API result limit")));
+});
+
+test("a truncated open month keeps the API total partial", async () => {
+  const route = dataRoute({
+    "actions/runs": () => json({ total_count: 1200, workflow_runs: [run("2026-11-02T10:00:00Z")] }),
+  });
+  const snapshot = await collectSourceSnapshot(makeContext(route, { repos: [REPOS[0]] }), { from: "2026-11-01", to: "2026-11-18" }, NOW);
+  assert.deepEqual(seriesOf(snapshot, "workflow_runs").points[0], { from: "2026-11-01", to: "2026-11-18", value: 1200, completeness: "partial" });
+});
+
+test("a page cap without a total keeps the sampled count partial", async () => {
+  const endless = (call) => {
+    const page = Number(call.query.page ?? 1);
+    return json({ workflow_runs: [run("2026-10-02T10:00:00Z")] }, { headers: linkHeader(`https://api.github.com/repos/acme/web/actions/runs?page=${page + 1}`) });
+  };
+  const route = dataRoute({ "actions/runs": endless });
+  const snapshot = await collectSourceSnapshot(makeContext(route, { repos: [REPOS[0]] }), { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  assert.deepEqual(seriesOf(snapshot, "workflow_runs").points[0], { from: "2026-10-01", to: "2026-10-31", value: 10, completeness: "partial" });
+});
+
+test("a secondary limit on a 13 month two repository snapshot stops the whole run", async () => {
+  const ctx = makeContext(() => githubFail(403, "You have exceeded a secondary rate limit."));
+  const snapshot = await collectSourceSnapshot(ctx, { from: "2025-11-01", to: "2026-11-18" }, NOW);
+  assertSnapshotShape(snapshot);
+  parseSourceSnapshot(snapshot);
+  assert.ok(ctx.calls.length <= 3);
+  assert.ok(ctx.delays.reduce((total, ms) => total + ms, 0) <= 60000);
+  for (const series of snapshot.series) {
+    for (const point of series.points) {
+      assert.equal(point.value, null);
+      assert.equal(point.completeness, "unknown");
+    }
+  }
+  assert.ok(snapshot.notes.some((note) => note.startsWith("rate limit reached")));
+  assert.ok(snapshot.notes.some((note) => note.includes("rate limited")));
+});
+
+test("a secondary limit during health ends the run with a problem and no more calls", async () => {
+  const ctx = makeContext(() => githubFail(429, "slow"));
+  const health = await collectSourceHealth(ctx, NOW);
+  parseSourceHealth(health);
+  assert.equal(health.ok, false);
+  assert.ok(ctx.calls.length <= 2);
+  assert.ok(health.problems.includes("rate limit reached: some checks were skipped"));
+});
+
+test("health and snapshot outputs pass the Hub parser rules", async () => {
+  const route = dataRoute({ "settings/billing/usage": () => json({ usageItems: [{ product: "Actions", unitType: "Minutes", quantity: 12 }] }) });
+  const options = { owner: "acme", accountProject: "vbss", timeZone: "America/Sao_Paulo" };
+  const health = parseSourceHealth(await collectSourceHealth(makeContext(route, options), NOW));
+  assert.equal(health.credential.state, "valid");
+  const ranges = [RANGE, { from: "2026-12-01", to: "2026-12-31" }, { from: "2026-09-01", to: "2026-09-30" }];
+  for (const range of ranges) {
+    const snapshot = parseSourceSnapshot(await collectSourceSnapshot(makeContext(route, options), range, NOW));
+    assert.ok(snapshot.series.length > 0);
+    for (const item of snapshot.series) assert.match(item.dimensions.project, /^[A-Za-z0-9_.-]+$/);
+  }
+  parseSourceHealth(await collectSourceHealth(makeContext(() => githubFail(500, "x"), options), NOW));
 });
 
 test("truncated activity lists make older months partial or unknown", async () => {

@@ -13,6 +13,7 @@ import {
   activityByWindow,
   loadActivity,
   loadRunWindows,
+  runCountCell,
   runWindowCompleteness,
   summarizeRuns,
 } from "./metrics.js";
@@ -65,7 +66,6 @@ async function checkRepo(client, repo) {
   facts[`${prefix}.dependabot`] = availability(dependabot);
   facts[`${prefix}.codeScanning`] = availability(codeScanning);
   if (!actions.ok) problems.push(`${repo.key}/${repo.project}: workflow runs unavailable: ${actions.error}`);
-  if (!dependabot.ok) problems.push(`${repo.key}/${repo.project}: dependabot alerts unavailable: ${dependabot.error}`);
   return { facts, problems, latest: info.value.pushedAt };
 }
 
@@ -80,6 +80,7 @@ async function checkBilling(client, config, now, timeZone) {
 }
 
 export async function collectSourceHealth({ client, config }, now = new Date()) {
+  client.startRun();
   const details = {
     repoCount: config.repos.length,
     timeZone: config.timeZone,
@@ -115,6 +116,7 @@ export async function collectSourceHealth({ client, config }, now = new Date()) 
     if (result.problems.length > 0) allReposOk = false;
     if (result.latest !== null && (latestDataAt === null || result.latest > latestDataAt)) latestDataAt = result.latest;
   }
+  if (client.wasRateLimited()) problems.push("rate limit reached: some checks were skipped");
   details["billing.actionsMinutes"] = accountOk ? await checkBilling(client, config, now, config.timeZone) : "skipped: token verification failed";
   const rate = client.rateLimit();
   details["rateLimit.remaining"] = rate?.remaining ?? null;
@@ -153,7 +155,7 @@ function runSeries(repo, loaded, today) {
   const build = (metric, unit, pick) =>
     makeSeries(metric, unit, dims, summaries.map((item) => windowPoint(item.entry.window, cell(pick)(item))));
   return [
-    build("workflow_runs", "runs", (summary) => summary.runs),
+    makeSeries("workflow_runs", "runs", dims, summaries.map((item) => windowPoint(item.entry.window, runCountCell(item.entry, item.summary, today)))),
     build("workflow_failures", "runs", (summary) => summary.failures),
     build("workflow_success_rate", "ratio", (summary) => summary.successRate),
     build("workflow_duration_median_s", "seconds", (summary) => summary.medianDurationSeconds),
@@ -207,7 +209,7 @@ async function alertsFor(client, repo, range, windows, today, notes) {
 function addRunNotes(repo, loaded, notes) {
   for (const entry of loaded) {
     if (entry.state === "error") notes.push(`${repo.key}: workflow runs ${entry.window.key} unavailable: ${entry.error}`);
-    if (entry.truncated) notes.push(`${repo.key}: workflow runs ${entry.window.key} truncated by the API result limit, values are partial`);
+    if (entry.truncated) notes.push(`${repo.key}: workflow runs ${entry.window.key} exceed the API result limit, the run count uses the API total and failures, success rate and duration are sampled (partial)`);
   }
 }
 
@@ -261,6 +263,7 @@ function seriesKey(series) {
 
 export async function collectSourceSnapshot({ client, config }, { from, to }, now = new Date()) {
   const range = parseRange(from, to);
+  client.startRun();
   const windows = monthWindows(range.from, range.to);
   const timeZone = config.timeZone;
   const today = dayOf(now.getTime(), timeZone);
@@ -276,6 +279,9 @@ export async function collectSourceSnapshot({ client, config }, { from, to }, no
     series.push(...(await alertsFor(client, repo, range, windows, today, notes)));
   }
   series.push(...(await actionsMinutesSeries(client, config, windows, today, notes)));
+  if (client.wasRateLimited()) {
+    notes.push("rate limit reached: remaining requests were skipped and the affected values are unknown");
+  }
   series.sort((a, b) => {
     const keyA = seriesKey(a);
     const keyB = seriesKey(b);

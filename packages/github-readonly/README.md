@@ -77,17 +77,17 @@ Sem `GITHUB_TOKEN` ou `GITHUB_REPOS` válidos o servidor encerra na partida com 
 
 `source_health`:
 
-- `ok` é `true` só com o token verificado (`GET /user`) e todos os repositórios alcançáveis, com execuções de workflow e Dependabot respondendo. Code scanning e cobrança são opcionais e só aparecem em `details`.
+- `ok` é `true` só com o token verificado (`GET /user`) e todos os repositórios alcançáveis, com as execuções de workflow respondendo. Dependabot, code scanning e cobrança indisponíveis (por exemplo, recurso desligado no repositório) aparecem só em `details` e nas notas do snapshot, sem derrubar `ok`.
 - `credential.state`: `valid`; `expiring` (expiração em até 14 dias); `expired` (token rejeitado com 401, ou `expiresAt` já passado); `unknown` (qualquer outra falha, inclusive rede e 5xx).
-- `expiresAt` vem do header `github-authentication-token-expiration` das respostas. Se a API não enviar o header (token sem expiração, ou conta que não o expõe), `expiresAt` fica `null`, o estado segue `valid` e `details["token.expiryKnown"]` é `false`.
+- `expiresAt` vem do header `github-authentication-token-expiration` das respostas (aceita `YYYY-MM-DD HH:MM:SS UTC`, deslocamento numérico como `+0000` ou `-0300`, e ISO). Se a API não enviar o header (token sem expiração, ou conta que não o expõe), `expiresAt` fica `null`, o estado segue `valid` e `details["token.expiryKnown"]` é `false`.
 - `latestDataAt` é o `pushed_at` mais recente entre os repositórios.
 - `details` traz, por repositório, `repo.<owner/repo>.reachable`, `defaultBranch`, `visibility`, `archived`, `pushedAt` e a disponibilidade de `actions`, `dependabot` e `codeScanning` (`available` ou `unavailable: <classe>`), além de `billing.actionsMinutes`, `rateLimit.remaining` e `rateLimit.limit`.
-- Erros da API viram classes (`not found`, `permission denied (<recurso>)`, `rate limited`, `github error <status>`, `network error`); texto livre da resposta nunca é copiado.
+- Erros viram classes (`not found`, `permission denied (<recurso>)`, `rate limited`, `refused url`, `unexpected response`, `github error <status>`, `network error`); texto livre da resposta nunca é copiado. `refused url` é uma recusa do próprio cliente (método diferente de GET, host fora do `api.github.com` ou caminho com segmento relativo), sem chamada de rede.
 
 `source_snapshot` (`period` em instantes ISO nos limites de meia-noite local do fuso; `rawRef: null`):
 
 - Por repositório, mensais, com `dimensions: { project, repo }`:
-  - `workflow_runs` (runs): execuções criadas no mês
+  - `workflow_runs` (runs): execuções criadas no mês; quando o mês passa do teto de 1000 resultados da API, o valor é o `total_count` da API
   - `workflow_failures` (runs): conclusões `failure`, `timed_out` e `startup_failure`
   - `workflow_success_rate` (ratio 0 a 1): `success` dividido por `success` mais falhas; execuções canceladas, puladas ou em andamento não entram. Sem execuções concluídas é `unknown`
   - `workflow_duration_median_s` (seconds): mediana de `updated_at - run_started_at` das execuções concluídas com sucesso ou falha
@@ -100,6 +100,7 @@ Sem `GITHUB_TOKEN` ou `GITHUB_REPOS` válidos o servidor encerra na partida com 
   - O ponto é `{ from: hoje, to: hoje }` e `partial` (o dia está aberto), e só existe se o período pedido inclui hoje; caso contrário os pontos são `unknown`
 - Da conta, mensal, com `dimensions: { project, owner }` onde `project` é `GITHUB_ACCOUNT_PROJECT`: `actions_minutes` (minutes).
 - Todo mês é `partial` quando inclui hoje ou foi recortado por `from`/`to`; futuro é `unknown`. Mês sem eventos, com a listagem completa, vale 0 (contagem de eventos).
+- Quando o teto de 1000 resultados é atingido, `workflow_runs` usa o `total_count` (`complete` se o mês está fechado), enquanto `workflow_failures`, `workflow_success_rate` e `workflow_duration_median_s` são calculados sobre as execuções lidas e ficam `partial`, com nota.
 - Falha ao ler um recurso vira `value: null` com `completeness: "unknown"` e uma nota com a classe do erro. Nunca 0 para dado ausente.
 - Listagem cortada pelo teto de páginas deixa os meses mais antigos que o último item lido `unknown`, o mês de corte `partial`, e gera uma nota.
 - Code scanning respondendo 403 ou 404 em um repositório faz a série ser omitida para ele, com nota (erro transitório gera pontos `unknown`).
@@ -108,10 +109,11 @@ Sem `GITHUB_TOKEN` ou `GITHUB_REPOS` válidos o servidor encerra na partida com 
 ## Paginação e limites
 
 - Listagens usam `per_page=100` e seguem o header `Link` (`rel="next"`); só URLs do próprio `api.github.com` são seguidas. Teto de 30 páginas por listagem (alertas: 20; execuções de workflow: 10 por mês).
-- `GET /repos/{owner}/{repo}/actions/runs` com filtro `created` devolve no máximo 1000 resultados: o servidor consulta mês a mês e, se `total_count` passa do que foi lido, marca o mês `partial` e avisa.
+- `GET /repos/{owner}/{repo}/actions/runs` com filtro `created` devolve no máximo 1000 resultados: o servidor consulta mês a mês e, se `total_count` passa do que foi lido, usa o total para `workflow_runs`, marca as demais métricas do mês `partial` e avisa.
 - Commits usam `since` e `until`; PRs e issues são lidos por data de atualização decrescente (issues com `since`), parando quando passam do início do período.
-- Rate limit primário (5000 requisições por hora com token): `x-ratelimit-remaining` e `x-ratelimit-reset` são lidos em toda resposta; com o limite esgotado e o reset a até 60 s, o cliente espera; acima disso devolve `rate limited` sem dormir.
-- Rate limit secundário e 429: `Retry-After` é respeitado; sem header (e sem `remaining` zerado), espera 60 s. No máximo 2 repetições, com teto de espera de 60 s por tentativa. 5xx é repetido com espera de 1 s e 2 s.
+- Limitador único por processo: `x-ratelimit-remaining` e `x-ratelimit-reset` são lidos em toda resposta. Na primeira recusa (403 de rate limit secundário, 429, ou `remaining` zerado) o cliente calcula o bloqueio (`Retry-After`, o reset, ou 60 s sem header). Cada execução (um `source_health`, um `source_snapshot` ou uma chamada de tool) pode dormir no máximo uma vez, até 60 s, e tentar de novo; se for recusada de novo, ou se o bloqueio passar de 60 s, o cliente não dorme mais.
+- Enquanto o bloqueio vale, toda requisição falha na hora com a classe `rate limited`, sem ir à rede. Num snapshot isso termina a execução com pontos `unknown`, notas com a classe e a nota final `rate limit reached: ...`; no health vira o problema `rate limit reached: some checks were skipped`.
+- 5xx é repetido até 2 vezes, com espera de 1 s e 2 s.
 - As chamadas são sequenciais, para não acionar o limite de concorrência.
 - Header `X-GitHub-Api-Version: 2022-11-28` em todas as chamadas.
 

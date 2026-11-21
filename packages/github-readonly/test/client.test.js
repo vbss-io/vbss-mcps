@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { API_VERSION, BASE_URL, GithubApiError, createClient, isAuthError } from "../src/client.js";
+import { API_VERSION, BASE_URL, GithubApiError, createClient, isAuthError, parseExpiration } from "../src/client.js";
+import { errorClass } from "../src/util.js";
 import { TOKEN, githubFail, json, linkHeader, makeContext, makeFetch } from "./helpers.js";
 
 test("sends the version header, bearer token and GET only", async () => {
@@ -25,7 +26,9 @@ test("any non GET method throws without a request", async () => {
 
 test("refuses dot segments and foreign pagination hosts", async () => {
   const ctx = makeContext(() => json({}));
-  await assert.rejects(ctx.client.get("/repos/acme/%2e%2e/x"), /relative segments/);
+  await assert.rejects(ctx.client.get("/repos/acme/%2e%2e/x"), (error) => errorClass(error) === "refused url");
+  await assert.rejects(ctx.client.get("https://evil.example.test/x"), (error) => errorClass(error) === "refused url");
+  await assert.rejects(ctx.client.request("POST", "/x"), (error) => errorClass(error) === "refused url");
   await assert.rejects(ctx.client.get("/repos/acme/../x"), /relative segments/);
   await assert.rejects(ctx.client.get("/repos/%E0%A4%A"), /relative segments/);
   await assert.rejects(ctx.client.get("https://evil.example.test/repos/acme/web"), /outside the GitHub API host/);
@@ -174,4 +177,54 @@ test("default options build a working client", async () => {
   const client = createClient({ token: TOKEN, fetchImpl });
   assert.deepEqual((await client.get("/x")).data, { ok: 1 });
   assert.deepEqual(client.secrets, [TOKEN]);
+});
+
+test("token expiration parses UTC text, numeric offsets and ISO", () => {
+  assert.equal(parseExpiration("2026-12-01 00:00:00 UTC"), "2026-12-01T00:00:00.000Z");
+  assert.equal(parseExpiration("2026-12-01 00:00:00 +0000"), "2026-12-01T00:00:00.000Z");
+  assert.equal(parseExpiration("2026-12-01 00:00:00 -0300"), "2026-12-01T03:00:00.000Z");
+  assert.equal(parseExpiration("2026-12-01 10:30:00 +05:30"), "2026-12-01T05:00:00.000Z");
+  assert.equal(parseExpiration("2026-12-01T00:00:00Z"), "2026-12-01T00:00:00.000Z");
+  assert.equal(parseExpiration("2026-12-01T00:00:00.500-03:00"), "2026-12-01T03:00:00.000Z");
+  assert.equal(parseExpiration("2026-12-01 00:00:00"), "2026-12-01T00:00:00.000Z");
+  assert.equal(parseExpiration("  2026-12-01 00:00:00 GMT "), "2026-12-01T00:00:00.000Z");
+  assert.equal(parseExpiration("2026-13-45 00:00:00 UTC"), null);
+  assert.equal(parseExpiration("tomorrow"), null);
+  assert.equal(parseExpiration(""), null);
+  assert.equal(parseExpiration(null), null);
+});
+
+test("after the first refusal the limiter fails fast with one bounded wait per run", async () => {
+  const ctx = makeContext(() => githubFail(403, "You have exceeded a secondary rate limit."));
+  await assert.rejects(ctx.client.get("/a"), (error) => error.rateLimited === true);
+  assert.deepEqual(ctx.delays, [60000]);
+  assert.equal(ctx.calls.length, 2);
+  for (let index = 0; index < 20; index++) {
+    await assert.rejects(ctx.client.get(`/b${index}`), (error) => errorClass(error) === "rate limited" && error.blocked === true);
+  }
+  assert.equal(ctx.calls.length, 2);
+  assert.deepEqual(ctx.delays, [60000]);
+  assert.equal(ctx.client.wasRateLimited(), true);
+});
+
+test("a new run may spend one more bounded wait once the block has expired", async () => {
+  let nowMs = Date.parse("2026-11-18T12:00:00Z");
+  let refuse = true;
+  const ctx = makeContext(() => (refuse ? githubFail(429, "slow", { "retry-after": "30" }) : json({ ok: 1 })), { now: () => nowMs });
+  await assert.rejects(ctx.client.get("/a"));
+  assert.deepEqual(ctx.delays, [30000]);
+  nowMs += 31000;
+  refuse = false;
+  ctx.client.startRun();
+  assert.deepEqual((await ctx.client.get("/b")).data, { ok: 1 });
+  assert.equal(ctx.client.wasRateLimited(), false);
+});
+
+test("a block longer than one bounded wait fails fast without sleeping", async () => {
+  const nowMs = Date.parse("2026-11-18T12:00:00Z");
+  const ctx = makeContext(() => githubFail(429, "slow", { "retry-after": "600" }), { now: () => nowMs });
+  await assert.rejects(ctx.client.get("/a"));
+  await assert.rejects(ctx.client.get("/b"), (error) => error.blocked === true && error.retryAfterMs === 600000);
+  assert.deepEqual(ctx.delays, []);
+  assert.equal(ctx.calls.length, 1);
 });

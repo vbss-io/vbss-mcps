@@ -31,9 +31,14 @@ function alertSection(result) {
 }
 
 export function registerTools(server, { client, config, now = () => new Date() }) {
+  const tool = (name, description, schema, handler) =>
+    server.tool(name, description, schema, (args) => {
+      client.startRun();
+      return handler(args);
+    });
   const failure = (error) => errorResult(errorClass(error) === "internal error" ? String(error?.message ?? error) : errorClass(error));
 
-  server.tool(
+  tool(
     "list_repos",
     "Lists the repositories configured in GITHUB_REPOS with default branch, visibility, archived flag and last push. Only configured repositories are returned.",
     {},
@@ -47,7 +52,7 @@ export function registerTools(server, { client, config, now = () => new Date() }
     }
   );
 
-  server.tool(
+  tool(
     "workflow_runs_summary",
     "GitHub Actions runs of a configured repository in a date range: runs by conclusion and workflow name, success rate and median duration, per month and overall. Shows workflow names only, no authors or commit data.",
     {
@@ -67,7 +72,7 @@ export function registerTools(server, { client, config, now = () => new Date() }
           from: item.window.from,
           to: item.window.to,
           completeness: runWindowCompleteness(item, today),
-          ...(item.state === "ok" ? { summary: summarizeRuns(item.runs) } : {}),
+          ...(item.state === "ok" ? { summary: summarizeRuns(item.runs), sampled: item.truncated, totalRuns: item.totalCount } : {}),
           ...(item.error !== null ? { error: item.error } : {}),
         }));
         const allRuns = loaded.filter((item) => item.state === "ok").flatMap((item) => item.runs);
@@ -84,7 +89,7 @@ export function registerTools(server, { client, config, now = () => new Date() }
     }
   );
 
-  server.tool(
+  tool(
     "security_alerts_summary",
     "Open Dependabot and code scanning alert counts by severity for one configured repository (or all of them). Counts only, never alert details. A repository without the feature enabled reports it as unavailable.",
     {
@@ -111,7 +116,7 @@ export function registerTools(server, { client, config, now = () => new Date() }
     }
   );
 
-  server.tool(
+  tool(
     "activity_summary",
     "Per month activity of a configured repository: commits on the default branch, pull requests opened and merged, issues opened and closed. Counts only, no author identities, titles or messages.",
     {
@@ -141,7 +146,7 @@ export function registerTools(server, { client, config, now = () => new Date() }
     }
   );
 
-  server.tool(
+  tool(
     "actions_usage",
     "Billable GitHub Actions minutes of the account in GITHUB_OWNER for a month (default: the current month), from the billing usage report. Needs the account-level Plan read permission and the enhanced billing platform; unavailable otherwise.",
     {
@@ -164,14 +169,14 @@ export function registerTools(server, { client, config, now = () => new Date() }
     }
   );
 
-  server.tool(
+  tool(
     "source_health",
     "Source contract v1 health document: token check and expiration, reachability of each configured repository, availability of workflow runs, Dependabot, code scanning and billing.",
     {},
     async () => textResult(await collectSourceHealth({ client, config }, now()))
   );
 
-  server.tool(
+  tool(
     "source_snapshot",
     "Source contract v1 snapshot: workflow runs, failures, success rate and median duration, default branch commits, merged pull requests, issues opened and closed per month per repository, plus today's open Dependabot and code scanning alerts and account Actions minutes when available.",
     {

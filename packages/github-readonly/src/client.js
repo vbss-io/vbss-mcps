@@ -1,4 +1,4 @@
-import { MAX_RETRY_DELAY_MS, defaultSleep, messageOf, nextLink, parseRetryAfter, withRetry } from "./util.js";
+import { MAX_RETRY_DELAY_MS, defaultSleep, messageOf, nextLink, parseRetryAfter } from "./util.js";
 
 export const BASE_URL = "https://api.github.com";
 export const API_VERSION = "2022-11-28";
@@ -6,14 +6,19 @@ const RATE_LIMIT_MESSAGE = /rate limit|abuse/i;
 const DEFAULT_RATE_LIMIT_WAIT_MS = 60000;
 
 export class GithubApiError extends Error {
-  constructor(message, { status = null, rateLimited = false, retryAfterMs = null, kind = null } = {}) {
+  constructor(message, { status = null, rateLimited = false, retryAfterMs = null, kind = null, blocked = false } = {}) {
     super(message);
     this.name = "GithubApiError";
     this.status = status;
     this.rateLimited = rateLimited;
     this.retryAfterMs = retryAfterMs;
     this.kind = kind;
+    this.blocked = blocked;
   }
+}
+
+function refusal(message) {
+  return new GithubApiError(message, { kind: "refused" });
 }
 
 export function isAuthError(error) {
@@ -31,9 +36,15 @@ function hasDotSegment(path) {
   });
 }
 
-function parseExpiration(value) {
-  if (typeof value !== "string" || value.trim() === "") return null;
-  const date = new Date(value.trim().replace(" UTC", "Z").replace(" ", "T"));
+const EXPIRATION_PATTERN = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.\d+)?\s*(UTC|GMT|Z|[+-]\d{2}:?\d{2})?$/i;
+
+export function parseExpiration(value) {
+  if (typeof value !== "string") return null;
+  const match = EXPIRATION_PATTERN.exec(value.trim());
+  if (!match) return null;
+  const zone = match[3] ?? "Z";
+  const offset = /^[+-]/.test(zone) ? `${zone.slice(0, 3)}:${zone.slice(-2)}` : "Z";
+  const date = new Date(`${match[1]}T${match[2]}${offset}`);
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
@@ -54,7 +65,7 @@ export function createClient({
 }) {
   const secrets = [token];
   const origin = new URL(baseUrl).origin;
-  const state = { blockedUntilMs: 0, rateLimit: null, tokenExpiresAt: null };
+  const state = { blockedUntilMs: 0, waitUsed: false, hitLimit: false, rateLimit: null, tokenExpiresAt: null };
 
   function rateLimitDelay(response) {
     const headers = response.headers;
@@ -81,13 +92,13 @@ export function createClient({
     if (/^https?:\/\//i.test(pathOrUrl)) {
       const parsed = new URL(pathOrUrl);
       if (parsed.origin !== origin) {
-        throw new GithubApiError("Pagination target is outside the GitHub API host");
+        throw refusal("Pagination target is outside the GitHub API host");
       }
       path = parsed.pathname;
       for (const [key, value] of parsed.searchParams) params.set(key, value);
     }
     if (hasDotSegment(path)) {
-      throw new GithubApiError(`Path ${path} is not allowed: relative segments are refused`);
+      throw refusal(`Path ${path} is not allowed: relative segments are refused`);
     }
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined && value !== null) params.set(key, String(value));
@@ -97,19 +108,26 @@ export function createClient({
     return url;
   }
 
+  function block(delayMs) {
+    state.hitLimit = true;
+    state.blockedUntilMs = Math.max(state.blockedUntilMs, now() + delayMs);
+  }
+
   async function waitIfBlocked() {
-    if (state.blockedUntilMs <= now()) return;
     const wait = state.blockedUntilMs - now();
-    if (wait > MAX_RETRY_DELAY_MS) {
-      throw new GithubApiError("rate limit exhausted", { status: 429, rateLimited: true, retryAfterMs: wait });
+    if (wait <= 0) return;
+    if (wait > MAX_RETRY_DELAY_MS || state.waitUsed) {
+      state.hitLimit = true;
+      throw new GithubApiError("rate limit active", { status: 429, rateLimited: true, retryAfterMs: wait, blocked: true });
     }
+    state.waitUsed = true;
     state.blockedUntilMs = 0;
     await sleep(wait);
   }
 
   async function send(method, pathOrUrl, { query } = {}) {
     if (method !== "GET") {
-      throw new GithubApiError(`Method ${method} ${pathOrUrl} is not allowed: this client is read-only`);
+      throw refusal(`Method ${method} ${pathOrUrl} is not allowed: this client is read-only`);
     }
     const url = resolveTarget(pathOrUrl, query);
     await waitIfBlocked();
@@ -162,14 +180,44 @@ export function createClient({
     return { data: payload, next: nextLink(response.headers?.get?.("link")) };
   }
 
-  function get(pathOrUrl, query) {
-    return withRetry(() => send("GET", pathOrUrl, { query }), { sleep });
+  async function get(pathOrUrl, query) {
+    let serverFailures = 0;
+    for (;;) {
+      try {
+        return await send("GET", pathOrUrl, { query });
+      } catch (error) {
+        if (error.rateLimited && !error.blocked) {
+          const delay = error.retryAfterMs ?? DEFAULT_RATE_LIMIT_WAIT_MS;
+          if (state.waitUsed || delay > MAX_RETRY_DELAY_MS) {
+            block(delay);
+            throw error;
+          }
+          state.waitUsed = true;
+          state.hitLimit = true;
+          await sleep(delay);
+          continue;
+        }
+        if (error.status >= 500 && error.status <= 599 && serverFailures < 2) {
+          await sleep(1000 * 2 ** serverFailures);
+          serverFailures += 1;
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+
+  function startRun() {
+    state.waitUsed = false;
+    state.hitLimit = false;
   }
 
   return {
     get,
     request: send,
     secrets,
+    startRun,
+    wasRateLimited: () => state.hitLimit,
     rateLimit: () => state.rateLimit,
     tokenExpiresAt: () => state.tokenExpiresAt,
   };
