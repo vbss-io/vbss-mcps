@@ -1,11 +1,13 @@
 import { z } from "zod";
 import { fetchTraffic, fetchZone, sumDays } from "./cloudflare.js";
 import { collectSourceHealth, collectSourceSnapshot } from "./source.js";
+import { registerExtraTools } from "./tools-extra.js";
 import { errorResult, messageOf, parseRange, textResult, truncatedResult } from "./util.js";
 
 export function registerTools(server, { client, config, now = () => new Date() }) {
-  const secrets = [config.token];
+  const secrets = [config.token, config.restToken].filter(Boolean);
   const failure = (error) => errorResult(messageOf(error, secrets));
+  registerExtraTools(server, { client, config, now, failure });
 
   server.tool(
     "list_zones",
@@ -53,7 +55,11 @@ export function registerTools(server, { client, config, now = () => new Date() }
           totals: sumDays(traffic.days),
           dayCount: traffic.days.length,
           days: traffic.days,
-          notes: traffic.failed.map((window) => `analytics query failed for ${window.key}: ${window.message}`),
+          notes: [
+            ...traffic.failed.map((window) => `analytics query failed for ${window.key}: ${window.message}`),
+            ...(traffic.invalidRows > 0 ? [`${traffic.invalidRows} rows with an invalid date were dropped`] : []),
+            ...(traffic.unreadableRows > 0 ? [`${traffic.unreadableRows} rows with unreadable numbers, those values are unknown`] : []),
+          ],
         });
       } catch (error) {
         return failure(error);

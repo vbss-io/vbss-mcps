@@ -97,7 +97,7 @@ test("source_health maps token statuses and auth failures to credential states",
   const unknownError = makeContext(() => restFail(401, "Invalid API Token", 1000));
   const e = await collectSourceHealth(unknownError, NOW);
   assert.equal(e.credential.state, "unknown");
-  assert.match(e.problems[0], /token verification failed: HTTP 401/);
+  assert.match(e.problems[0], /token verification failed: unauthorized \(\/user\/tokens\/verify\)/);
   assert.equal(ctxCalls(unknownError, "/zones/"), 0);
 
   const serverError = makeContext(() => restFail(500, "boom", 1));
@@ -156,7 +156,6 @@ test("source_snapshot builds monthly series per zone with the project dimension"
   assert.equal(snapshot.period.to, "2026-11-18T23:59:59.000Z");
   assert.equal(snapshot.generatedAt, "2026-11-18T12:00:00.000Z");
   assert.equal(snapshot.rawRef, null);
-  assert.equal(snapshot.series.length, 12);
   const requests = snapshot.series.find((s) => s.metric === "requests" && s.dimensions.project === "alpha");
   assert.deepEqual(requests.dimensions, { project: "alpha", zone: ZONE_A });
   assert.equal(requests.unit, "requests");
@@ -168,18 +167,13 @@ test("source_snapshot builds monthly series per zone with the project dimension"
   const betaBytes = snapshot.series.find((s) => s.metric === "bytes" && s.dimensions.project === "beta");
   assert.equal(betaBytes.unit, "bytes");
   assert.equal(betaBytes.points[0].value, 4000);
-  const metrics = new Set(snapshot.series.map((s) => s.metric));
-  assert.deepEqual([...metrics].sort(), [
-    "bytes",
-    "cached_requests",
-    "page_views",
-    "requests",
-    "threats",
-    "unique_visitors_daily_sum",
-  ]);
+  const legacy = ["bytes", "cached_requests", "page_views", "requests", "threats", "unique_visitors_daily_sum"];
+  const monthly = snapshot.series.filter((s) => s.dimensions.zone !== undefined && s.points.length === 3);
+  assert.deepEqual([...new Set(monthly.filter((s) => legacy.includes(s.metric)).map((s) => s.metric))].sort(), legacy);
+  assert.equal(monthly.filter((s) => legacy.includes(s.metric)).length, 12);
   assert.ok(snapshot.notes.some((note) => /sum of the daily unique visitors/.test(note)));
-  const keys = snapshot.series.map((s) => `${s.dimensions.project}|${s.dimensions.zone}|${s.metric}`);
-  assert.deepEqual(keys, [...keys].sort());
+  const legacyKeys = snapshot.series.filter((s) => legacy.includes(s.metric)).map((s) => `${s.dimensions.project}|${s.dimensions.zone}|${s.metric}`);
+  assert.deepEqual(legacyKeys, [...legacyKeys].sort());
   assert.ok(ctx.calls.every((call) => !/mutation/i.test(JSON.stringify(call.body ?? ""))));
 });
 
@@ -204,7 +198,7 @@ test("source_snapshot never reports zero for months that failed or came back emp
       [100, "partial"],
     ]
   );
-  assert.ok(snapshot.notes.some((note) => /analytics query failed for 2026-09: retention exceeded/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /analytics query failed for 2026-09: graphql error \(1\)/.test(note)));
   assert.ok(snapshot.notes.some((note) => /no analytics rows returned for 2026-10/.test(note)));
 });
 
@@ -275,9 +269,9 @@ function leakyBody(call) {
 test("a body read failure never leaks the token into snapshot notes or health details", async () => {
   const context = makeContext(leakyBody);
   const snapshot = await collectSourceSnapshot(context, { from: "2026-11-01", to: "2026-11-18" }, NOW);
-  assert.ok(snapshot.notes.some((note) => /failed to read response/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /network error \(graphql\)/.test(note)));
   assert.ok(!JSON.stringify(snapshot).includes(TOKEN));
   const health = await collectSourceHealth(makeContext(leakyBody), NOW);
-  assert.ok(JSON.stringify(health.details).includes("failed to read response"));
+  assert.ok(JSON.stringify(health.details).includes("network error (graphql)"));
   assert.ok(!JSON.stringify(health).includes(TOKEN));
 });

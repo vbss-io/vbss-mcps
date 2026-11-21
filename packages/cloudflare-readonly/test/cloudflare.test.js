@@ -63,7 +63,7 @@ test("fetchTraffic records a failed window and keeps the others", async () => {
     call.body.variables.from === "2026-10-01" ? json({ data: null, errors: [{ message: "range too wide" }] }) : gqlRows([dayRow("2026-11-02")])
   );
   const result = await fetchTraffic(client, ZONE_A, "2026-10-01", "2026-11-18");
-  assert.deepEqual(result.failed.map((window) => [window.key, window.message]), [["2026-10", "range too wide"]]);
+  assert.deepEqual(result.failed.map((window) => [window.key, window.message]), [["2026-10", "graphql error (1)"]]);
   assert.equal(result.days.length, 1);
 });
 
@@ -91,7 +91,8 @@ test("fetchTraffic fails the window when the analytics API returns no zone and s
   );
   const result = await fetchTraffic(odd.client, ZONE_A, "2026-11-01", "2026-11-18");
   assert.equal(result.days.length, 1);
-  assert.equal(result.days[0].requests, 0);
+  assert.equal(result.days[0].requests, null);
+  assert.equal(result.days[0].uniques, null);
   const noGroups = makeContext(() => json({ data: { viewer: { zones: [{}] } } }));
   const empty = await fetchTraffic(noGroups.client, ZONE_A, "2026-11-01", "2026-11-18");
   assert.equal(empty.loaded[0].rowCount, 0);

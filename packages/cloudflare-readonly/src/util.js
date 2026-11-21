@@ -130,3 +130,102 @@ export function addDays(day, delta) {
   date.setUTCDate(date.getUTCDate() + delta);
   return date.toISOString().slice(0, 10);
 }
+
+export function eachDay(from, to) {
+  const days = [];
+  for (let day = from; day <= to; day = addDays(day, 1)) days.push(day);
+  return days;
+}
+
+export function sumNullable(values) {
+  let total = 0;
+  for (const value of values) {
+    if (!Number.isFinite(value)) return null;
+    total += value;
+  }
+  return Number.isFinite(total) ? total : null;
+}
+
+export function ratioOf(part, whole) {
+  if (!Number.isFinite(part) || !Number.isFinite(whole) || whole <= 0) return null;
+  const ratio = part / whole;
+  return Number.isFinite(ratio) && ratio >= 0 && ratio <= 1 ? ratio : null;
+}
+
+const GRAPHQL_PERMISSION_PATTERN = /access|permission|authori[sz]|forbidden|not allowed/i;
+const GRAPHQL_UNAVAILABLE_PATTERN = /unknown field|cannot query|no such|not enabled|not available|unsupported|not supported/i;
+
+export function classifyError(error, resource) {
+  const status = error?.status ?? null;
+  if (error?.code === "not_returned") return `not found or no access (${resource})`;
+  if (error?.code === "network" || status === null) return `network error (${resource})`;
+  if (status === 400) return `bad request (${resource})`;
+  if (status === 401) return `unauthorized (${resource})`;
+  if (status === 403) return `permission denied (${resource})`;
+  if (status === 404) return `not found (${resource})`;
+  if (status === 429) return `rate limited (${resource})`;
+  if (status === 200) {
+    const detail = String(error?.detail ?? "");
+    if (GRAPHQL_PERMISSION_PATTERN.test(detail)) return `permission denied (${resource})`;
+    if (GRAPHQL_UNAVAILABLE_PATTERN.test(detail)) return `dataset unavailable (${resource})`;
+    if (Number.isFinite(error?.errorCount)) return `graphql error (${error.errorCount})`;
+    return `cloudflare error (${resource})`;
+  }
+  return `cloudflare error ${status} (${resource})`;
+}
+
+export function floorDays(fromMs, toMs) {
+  return Math.floor((toMs - fromMs) / 86400000);
+}
+
+export function plausibleDays(days) {
+  return Number.isFinite(days) && days >= -3660 && days <= 3660 ? days : null;
+}
+
+export function dailyPoints(range, { earliest = null, today }, valueAt) {
+  const points = [];
+  const unknown = (from, to) => points.push({ from, to, value: null, completeness: "unknown" });
+  if (earliest !== null && range.from < earliest) {
+    const olderTo = addDays(earliest, -1);
+    unknown(range.from, olderTo < range.to ? olderTo : range.to);
+  }
+  const liveFrom = earliest !== null && earliest > range.from ? earliest : range.from;
+  const liveTo = range.to < today ? range.to : today;
+  for (const day of eachDay(liveFrom, liveTo)) {
+    const cell = valueAt(day);
+    if (cell === null || cell === undefined || cell.value === null || cell.value === undefined) {
+      unknown(day, day);
+      continue;
+    }
+    points.push({
+      from: day,
+      to: day,
+      value: cell.value,
+      completeness: day >= today || cell.partial === true ? "partial" : "complete",
+    });
+  }
+  const futureFrom = addDays(today, 1) > range.from ? addDays(today, 1) : range.from;
+  if (futureFrom <= range.to) unknown(futureFrom, range.to);
+  return points;
+}
+
+export function adaptiveWindow(range, today, windowDays = 30) {
+  const earliest = addDays(today, -(windowDays - 1));
+  const from = range.from > earliest ? range.from : earliest;
+  const to = range.to < today ? range.to : today;
+  return { earliest, query: from <= to ? { from, to } : null };
+}
+
+export async function fetchCapped(fetchRows, from, to, limit) {
+  const whole = await fetchRows(from, to);
+  if (whole.length < limit) return { rows: whole, cappedDays: new Set() };
+  if (from === to) return { rows: whole, cappedDays: new Set([from]) };
+  const rows = [];
+  const cappedDays = new Set();
+  for (const day of eachDay(from, to)) {
+    const part = await fetchRows(day, day);
+    rows.push(...part);
+    if (part.length >= limit) cappedDays.add(day);
+  }
+  return { rows, cappedDays };
+}
