@@ -20,13 +20,17 @@ function audienceFor(url) {
   return null;
 }
 
-function retryDelayMs(headers, attempt) {
+function headerRetryAfterMs(headers) {
   const raw = headers?.get?.("retry-after");
   const seconds = Number(raw);
   if (raw !== null && raw !== undefined && raw !== "" && Number.isFinite(seconds) && seconds >= 0) {
     return Math.min(seconds, MAX_RETRY_AFTER_SECONDS) * 1000;
   }
-  return Math.min(2 ** attempt * 1000, 30000);
+  return undefined;
+}
+
+function retryDelayMs(headers, attempt) {
+  return headerRetryAfterMs(headers) ?? Math.min(2 ** attempt * 1000, 30000);
 }
 
 async function parseBody(response) {
@@ -39,10 +43,11 @@ async function parseBody(response) {
   }
 }
 
-function sameOrigin(link, origin) {
+function sameCollection(link, first) {
   if (typeof link !== "string") return false;
   try {
-    return new URL(link).origin === origin;
+    const url = new URL(link);
+    return url.origin === first.origin && url.pathname.toLowerCase() === first.pathname.toLowerCase();
   } catch {
     return false;
   }
@@ -65,7 +70,7 @@ export function createRestClient({
     return result.token;
   }
 
-  async function request(method, rawUrl, { body, resource = "resource", service = "azure" } = {}) {
+  async function request(method, rawUrl, { body, resource = "resource", maxRetries: retries = maxRetries, sleep: pause = sleep } = {}) {
     let url;
     try {
       url = new URL(rawUrl);
@@ -82,7 +87,7 @@ export function createRestClient({
     try {
       token = await tokenFor(audience);
     } catch {
-      throw new AzureRestError("authentication error");
+      throw new AzureRestError("cli auth failed");
     }
     for (let attempt = 0; ; attempt++) {
       let response;
@@ -102,23 +107,24 @@ export function createRestClient({
       if (response.status >= 200 && response.status < 300) {
         return { status: response.status, body: await parseBody(response) };
       }
-      if (RETRYABLE.has(response.status) && attempt < maxRetries) {
-        await sleep(retryDelayMs(response.headers, attempt));
+      if (RETRYABLE.has(response.status) && attempt < retries) {
+        await pause(retryDelayMs(response.headers, attempt));
         continue;
       }
-      throw new AzureRestError(classifyStatus(response.status, resource, service), response.status);
+      throw new AzureRestError(classifyStatus(response.status, resource), response.status, headerRetryAfterMs(response.headers));
     }
   }
 
-  async function getPaged(rawUrl, { resource, service, maxPages = 20 } = {}) {
-    const origin = new URL(rawUrl).origin;
+  async function getPaged(rawUrl, options = {}) {
+    const { maxPages = 20, ...requestOptions } = options;
+    const first = new URL(rawUrl);
     const items = [];
     let next = rawUrl;
     let pages = 0;
     while (next && pages < maxPages) {
-      const { body } = await request("GET", next, { resource, service });
+      const { body } = await request("GET", next, requestOptions);
       items.push(...(body?.value ?? []));
-      next = sameOrigin(body?.nextLink, origin) ? body.nextLink : null;
+      next = sameCollection(body?.nextLink, first) ? body.nextLink : null;
       pages += 1;
     }
     return { items, truncated: Boolean(next) };

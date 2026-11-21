@@ -1,6 +1,7 @@
 import dotenv from "dotenv";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
+import { createPacing } from "./cost-gate.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: resolve(__dirname, "..", ".env"), quiet: true });
@@ -98,10 +99,10 @@ export function loadSettings(env = process.env) {
       throw new Error("AZURE_KEYVAULT_EXCLUDE is not a valid regular expression");
     }
   }
-  return { costTag, keyVaultExclude };
+  return { costTag, costTagExplicit: costTag !== null && rawTag !== undefined, keyVaultExclude, pacing: createPacing() };
 }
 
-export const NEUTRAL_SETTINGS = { costTag: null, keyVaultExclude: null };
+export const NEUTRAL_SETTINGS = { costTag: null, costTagExplicit: false, keyVaultExclude: null };
 
 export function loadOrganizations() {
   const orgsEnv = process.env.AZURE_ORGS;

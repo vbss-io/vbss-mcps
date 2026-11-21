@@ -1,5 +1,7 @@
 import { queryWithFallback, truncationNote } from "./cost.js";
+import { monthsSpanned, SOFT_BUDGET_QPU } from "./cost-gate.js";
 import { describeFailure, failureNote } from "./errors.js";
+import { safeName } from "./safe.js";
 import { makeSeries, monthKeyOf, monthWindows, pointsFor, valueOf } from "./series-util.js";
 
 export const UNTAGGED = "untagged";
@@ -8,20 +10,25 @@ export function tagValueOf(row, tag) {
   const raw = typeof row.TagValue === "string" ? row.TagValue.trim() : "";
   const prefix = `${tag.toLowerCase()}$`;
   const value = raw.toLowerCase().startsWith(prefix) ? raw.slice(prefix.length).trim() : raw;
-  return value === "" ? UNTAGGED : value;
+  return value === "" ? UNTAGGED : safeName(value);
 }
 
 export async function queryCostByTag(ctx, tag) {
   const scope = `subscriptions/${ctx.subscriptionId}`;
   const key = `tag|${scope}|${tag}|${ctx.fromDate.toISOString()}|${ctx.toDate.toISOString()}`;
   return ctx.memo(key, () =>
-    queryWithFallback(ctx.clients.costManagement, scope, {
-      costType: "ActualCost",
-      granularity: "Monthly",
-      groupBy: [{ type: "TagKey", name: tag }],
-      fromDate: ctx.fromDate,
-      toDate: ctx.toDate,
-    })
+    queryWithFallback(
+      ctx.clients.costManagement,
+      scope,
+      {
+        costType: "ActualCost",
+        granularity: "Monthly",
+        groupBy: [{ type: "TagKey", name: tag }],
+        fromDate: ctx.fromDate,
+        toDate: ctx.toDate,
+      },
+      { gate: ctx.gate, richSupport: ctx.pacing.richSupport }
+    )
   );
 }
 
@@ -43,11 +50,18 @@ export async function collectCostByTag(ctx) {
   const tag = ctx.settings.costTag;
   if (!tag || !ctx.clients.costManagement) return { series: [], notes: [] };
   const notes = [];
+  const months = monthsSpanned(ctx.fromDate, ctx.toDate);
+  if (!ctx.settings.costTagExplicit && ctx.gate.spent + months > SOFT_BUDGET_QPU) {
+    return {
+      series: [],
+      notes: [`${ctx.label}: cost by tag skipped, the period would exceed the Cost Management budget of ${SOFT_BUDGET_QPU} QPU per snapshot; set AZURE_COST_TAG explicitly to run it anyway`],
+    };
+  }
   let result;
   try {
     result = await queryCostByTag(ctx, tag);
   } catch (error) {
-    const failure = describeFailure(error, "cost", { resource: "cost management", service: "cost management" });
+    const failure = describeFailure(error, "cost", { resource: "cost management" });
     return { series: [], notes: [failureNote(ctx.label, `cost by tag ${tag}`, failure)] };
   }
   const note = truncationNote(result);

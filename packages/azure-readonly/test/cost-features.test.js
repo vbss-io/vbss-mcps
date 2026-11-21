@@ -3,13 +3,21 @@ import assert from "node:assert/strict";
 import { AzureRestError } from "../src/errors.js";
 import { collectSourceSnapshot } from "../src/source.js";
 import { buildBreakdownQuery } from "../src/cost.js";
-import { cliOrg, costResult, fakeRest, httpError, makeManager, SUB_A, SUB_B } from "./helpers.js";
+import { cliOrg, costResult, fakeRest, fastSettings, httpError, makeManager, SUB_A, SUB_B } from "./helpers.js";
 
 const NOW = new Date("2026-11-18T12:00:00Z");
 const SETTINGS = { costTag: "project", keyVaultExclude: null };
 const NO_TAG = { costTag: null, keyVaultExclude: null };
 
-function router({ services = [], tags, credit, daily, onCall } = {}) {
+function creditRows(values, first = "2026-08") {
+  const [year, month] = first.split("-").map(Number);
+  return values.map((value, index) => {
+    const date = new Date(Date.UTC(year, month - 1 + index, 1));
+    return [value, `${date.toISOString().slice(0, 7)}-01T00:00:00`, "BRL"];
+  });
+}
+
+function router({ services = [], tags, credit, partial, daily, onCall } = {}) {
   return async (_org, scope, definition) => {
     onCall?.(scope, definition);
     const grouping = definition.dataset.grouping?.[0];
@@ -18,8 +26,12 @@ function router({ services = [], tags, credit, daily, onCall } = {}) {
       return costResult(["PreTaxCost", "TagKey", "TagValue", "BillingMonth", "Currency"], tags ?? []);
     }
     if (definition.dataset.granularity === "None") {
+      if (partial instanceof Error) throw partial;
+      return costResult(["PreTaxCost", "Currency"], partial ?? []);
+    }
+    if (definition.dataset.granularity === "Monthly" && !definition.dataset.grouping) {
       if (credit instanceof Error) throw credit;
-      return costResult(["PreTaxCost", "Currency"], credit ?? []);
+      return costResult(["PreTaxCost", "BillingMonth", "Currency"], credit ?? []);
     }
     if (definition.dataset.granularity === "Daily") {
       if (daily instanceof Error) throw daily;
@@ -34,7 +46,7 @@ function only(snapshot, metric) {
 }
 
 async function snapshot(manager, from = "2026-11-01", to = "2026-11-30", settings = NO_TAG) {
-  return collectSourceSnapshot(manager, { from, to }, NOW, settings);
+  return collectSourceSnapshot(manager, { from, to }, NOW, fastSettings(settings));
 }
 
 const CREDIT = { start: "2026-08-01", end: "2026-11-29", initial: 1000, currency: "BRL" };
@@ -42,7 +54,7 @@ const CREDIT = { start: "2026-08-01", end: "2026-11-29", initial: 1000, currency
 test("credit series: exact days remaining, partial consumed and remaining estimates", async () => {
   const calls = [];
   const { manager } = makeManager([cliOrg("acme", [SUB_A, SUB_B], { credit: CREDIT })], {
-    usage: router({ credit: [[400, "BRL"]], onCall: (scope, definition) => calls.push({ scope, definition }) }),
+    usage: router({ credit: creditRows([100, 100, 100, 100]), onCall: (scope, definition) => calls.push({ scope, definition }) }),
   });
   const result = await snapshot(manager);
   const days = only(result, "credit_days_remaining");
@@ -55,7 +67,7 @@ test("credit series: exact days remaining, partial consumed and remaining estima
   assert.deepEqual(consumed.points[0], { from: "2026-11-18", to: "2026-11-18", value: 400, completeness: "partial" });
   const remaining = only(result, "credit_remaining_estimate")[0];
   assert.deepEqual(remaining.points[0], { from: "2026-11-18", to: "2026-11-18", value: 600, completeness: "partial" });
-  const query = calls.find((call) => call.definition.dataset.granularity === "None");
+  const query = calls.find((call) => call.definition.dataset.granularity === "Monthly" && !call.definition.dataset.grouping);
   assert.equal(query.scope, `subscriptions/${SUB_A}`);
   assert.equal(query.definition.type, "ActualCost");
   assert.equal(query.definition.timePeriod.from.toISOString(), "2026-08-01T00:00:00.000Z");
@@ -65,7 +77,7 @@ test("credit series: exact days remaining, partial consumed and remaining estima
 
 test("credit remaining is null on currency mismatch and when the initial amount is missing", async () => {
   const mismatch = makeManager([cliOrg("acme", [SUB_A], { credit: { ...CREDIT, currency: "USD" } })], {
-    usage: router({ credit: [[400, "BRL"]] }),
+    usage: router({ credit: creditRows([100, 100, 100, 100]) }),
   });
   const result = await snapshot(mismatch.manager);
   const remaining = only(result, "credit_remaining_estimate")[0];
@@ -75,7 +87,7 @@ test("credit remaining is null on currency mismatch and when the initial amount 
   assert.ok(result.notes.some((note) => note.includes("credit currency USD does not match the cost currency BRL")));
 
   const noInitial = makeManager([cliOrg("acme", [SUB_A], { credit: { ...CREDIT, initial: null } })], {
-    usage: router({ credit: [[400, "BRL"]] }),
+    usage: router({ credit: creditRows([100, 100, 100, 100]) }),
   });
   const withoutInitial = await snapshot(noInitial.manager);
   assert.equal(only(withoutInitial, "credit_remaining_estimate").length, 0);
@@ -84,7 +96,7 @@ test("credit remaining is null on currency mismatch and when the initial amount 
 
 test("credit currency not configured is assumed to match the cost currency and noted", async () => {
   const { manager } = makeManager([cliOrg("acme", [SUB_A], { credit: { ...CREDIT, currency: null } })], {
-    usage: router({ credit: [[250, "BRL"]] }),
+    usage: router({ credit: creditRows([100, 50, 50, 50]) }),
   });
   const result = await snapshot(manager);
   assert.equal(only(result, "credit_remaining_estimate")[0].points[0].value, 750);
@@ -94,18 +106,19 @@ test("credit currency not configured is assumed to match the cost currency and n
 test("credit remaining never goes below zero and consumption stops at the end date", async () => {
   const calls = [];
   const { manager } = makeManager([cliOrg("acme", [SUB_A], { credit: { ...CREDIT, end: "2026-11-10" } })], {
-    usage: router({ credit: [[1500, "BRL"]], onCall: (_scope, definition) => calls.push(definition) }),
+    usage: router({ credit: creditRows([300, 300, 400]), partial: [[500, "BRL"]], onCall: (_scope, definition) => calls.push(definition) }),
   });
   const result = await snapshot(manager);
   assert.equal(only(result, "credit_days_remaining")[0].points[0].value, 0);
   assert.equal(only(result, "credit_remaining_estimate")[0].points[0].value, 0);
   const query = calls.find((definition) => definition.dataset.granularity === "None");
+  assert.equal(query.timePeriod.from.toISOString(), "2026-11-01T00:00:00.000Z");
   assert.equal(query.timePeriod.to.toISOString(), "2026-11-10T23:59:59.000Z");
 });
 
 test("credit series for a past period are complete and computed as of the period end", async () => {
   const { manager } = makeManager([cliOrg("acme", [SUB_A], { credit: CREDIT })], {
-    usage: router({ credit: [[300, "BRL"]] }),
+    usage: router({ credit: creditRows([100, 100, 100]) }),
   });
   const result = await snapshot(manager, "2026-10-01", "2026-10-31");
   assert.deepEqual(only(result, "credit_days_remaining")[0].points[0], {
@@ -123,7 +136,7 @@ test("credit series are skipped for periods entirely in the future and unknown b
   assert.equal(only(future, "credit_days_remaining").length, 0);
 
   const notStarted = makeManager([cliOrg("acme", [SUB_A], { credit: { ...CREDIT, start: "2026-12-01", end: "2026-12-31" } })], {
-    usage: router({ credit: [[1, "BRL"]] }),
+    usage: router({ credit: creditRows([1]) }),
   });
   const result = await snapshot(notStarted.manager);
   assert.equal(only(result, "credit_consumed_estimate")[0].points[0].value, null);
@@ -199,7 +212,7 @@ test("cost by tag is off when AZURE_COST_TAG is empty, and failures become a not
   const failing = makeManager([cliOrg("acme", [SUB_A])], { usage: router({ tags: httpError(500) }) });
   const result = await snapshot(failing.manager, "2026-10-01", "2026-10-31", SETTINGS);
   assert.equal(only(result, "cost_by_tag").length, 0);
-  assert.ok(result.notes.some((note) => note.includes("cost by tag project unavailable: cost management error 500")));
+  assert.ok(result.notes.some((note) => note.includes("cost by tag project unavailable: azure error 500")));
 });
 
 test("cost by tag notes truncation", async () => {
@@ -312,7 +325,7 @@ test("forecast reports a failing run-rate query and skips periods without today"
   const { manager } = makeManager([cliOrg("acme", [SUB_A])], { usage: router({ daily: httpError(429) }) });
   const result = await snapshot(manager);
   assert.equal(only(result, "cost_forecast_month_end")[0].points[0].value, null);
-  assert.ok(result.notes.some((note) => note.includes("cost run-rate unavailable: rate limited")));
+  assert.ok(result.notes.some((note) => note.includes("cost run-rate unavailable: throttled")));
   const past = await snapshot(manager, "2026-09-01", "2026-09-30");
   assert.equal(only(past, "cost_forecast_month_end").length, 0);
 });

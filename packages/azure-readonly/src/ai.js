@@ -1,6 +1,7 @@
 import { describeFailure, failureNote } from "./errors.js";
 import { dailySeries, listMetricNames, queryDailyMetrics } from "./metrics.js";
 import { resolveOrNote } from "./resources.js";
+import { safeName } from "./safe.js";
 import { metricWindow } from "./series-util.js";
 
 const TOKEN_METRICS = [
@@ -11,6 +12,11 @@ const TOKEN_METRICS = [
 const REQUESTS_METRIC = "AzureOpenAIRequests";
 const DEPLOYMENT_FILTER = "ModelDeploymentName eq '*'";
 const REQUESTS_FILTER = "ModelDeploymentName eq '*' and StatusCode eq '*'";
+
+function deploymentOf(dimensions) {
+  const value = dimensions.modeldeploymentname;
+  return value === undefined ? "*" : safeName(value);
+}
 
 function addTo(map, deployment, day, amount) {
   if (!map.has(deployment)) map.set(deployment, new Map());
@@ -23,7 +29,7 @@ function collectRequests(metrics) {
   const throttled = new Map();
   for (const metric of metrics) {
     for (const timeseries of metric.timeseries) {
-      const deployment = timeseries.dimensions.modeldeploymentname ?? "*";
+      const deployment = deploymentOf(timeseries.dimensions);
       const isThrottle = timeseries.dimensions.statuscode === "429";
       for (const [day, point] of timeseries.byDay) {
         if (typeof point.total !== "number") continue;
@@ -59,7 +65,7 @@ export async function collectAiUsage(ctx) {
         for (const [name, seriesName] of tokenMetrics) {
           const metric = metrics.find((entry) => entry.name === name);
           for (const timeseries of metric?.timeseries ?? []) {
-            const deployment = timeseries.dimensions.modeldeploymentname ?? "*";
+            const deployment = deploymentOf(timeseries.dimensions);
             series.push(
               dailySeries(seriesName, "count", { ...base, deployment }, window, (day) => timeseries.byDay.get(day)?.total)
             );

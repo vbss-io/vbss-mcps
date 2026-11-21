@@ -4,6 +4,7 @@ import { ResourceManagementClient } from "@azure/arm-resources";
 import { CostManagementClient } from "@azure/arm-costmanagement";
 import { SubscriptionClient } from "@azure/arm-subscriptions";
 import { MonitorClient } from "@azure/arm-monitor";
+import { classifyError, InputError } from "./errors.js";
 import { createRestClient } from "./rest.js";
 
 export function createCredential(config) {
@@ -47,7 +48,7 @@ export class ClientManager {
   getConfig(orgKey) {
     const config = this.configs.get(orgKey);
     if (!config) {
-      throw new Error(
+      throw new InputError(
         `Organization "${orgKey}" not found. Available: ${[...this.configs.keys()].join(", ")}`
       );
     }
@@ -84,7 +85,7 @@ export class ClientManager {
       const sub = await subscriptions.subscriptions.get(config.subscriptionId);
       return { connected: true, subscriptionName: sub.displayName, state: sub.state };
     } catch (error) {
-      return { connected: false, error: error.message };
+      return { connected: false, error: classifyError(error, { resource: "subscription" }) };
     }
   }
 }

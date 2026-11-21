@@ -1,9 +1,10 @@
 import { z } from "zod";
+import { InputError } from "./errors.js";
 import { loadSettings } from "./config.js";
 import { registerFeatureTools } from "./feature-tools.js";
 import { queryWithFallback, parseRange, truncationNote } from "./cost.js";
 import { collectSourceHealth, collectSourceSnapshot } from "./source.js";
-import { textResult, errorResult, truncatedResult } from "./util.js";
+import { textResult, failureResult, truncatedResult } from "./util.js";
 
 export function registerSourceTools(server, clientManager, { now = () => new Date(), settings = loadSettings() } = {}) {
   server.tool(
@@ -42,14 +43,14 @@ export function registerSourceTools(server, clientManager, { now = () => new Dat
         const declared = clientManager.getSubscriptionIds(organization);
         const target = subscriptionId ?? declared[0];
         if (!declared.includes(target)) {
-          throw new Error(
+          throw new InputError(
             `Subscription "${target}" is not declared for organization "${organization}". Declared: ${declared.join(", ")}`
           );
         }
         const { fromDate, toDate } = parseRange(from, to);
         const groupings = [...(groupBy ?? []), ...(groupByTag ? [{ type: "TagKey", name: groupByTag }] : [])];
         if (groupings.length > 2) {
-          throw new Error("The Cost Management API accepts at most 2 groupings, tag included");
+          throw new InputError("The Cost Management API accepts at most 2 groupings, tag included");
         }
         const result = await queryWithFallback(clients.costManagement, `subscriptions/${target}`, {
           costType,
@@ -77,7 +78,7 @@ export function registerSourceTools(server, clientManager, { now = () => new Dat
           rows: result.rows,
         });
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "cost", "cost management");
       }
     }
   );
@@ -90,7 +91,7 @@ export function registerSourceTools(server, clientManager, { now = () => new Dat
       try {
         return textResult(await collectSourceHealth(clientManager, now(), settings));
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "subscription", "subscription");
       }
     }
   );
@@ -106,7 +107,7 @@ export function registerSourceTools(server, clientManager, { now = () => new Dat
       try {
         return textResult(await collectSourceSnapshot(clientManager, { from, to }, now(), settings));
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "cost", "cost management");
       }
     }
   );

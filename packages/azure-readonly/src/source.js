@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
 import { NEUTRAL_SETTINGS } from "./config.js";
 import { queryWithFallback, parseRange } from "./cost.js";
-import { buildContext, probeFeatures, runCollectors } from "./features.js";
-import { codeOf, createMemo, dayKeyOf, diffDays, messageOf, monthKeyOf, monthWindows, pointsFor, seriesSortKey, valueOf } from "./series-util.js";
-import { withRetry } from "./util.js";
+import { createBudget, createGate } from "./cost-gate.js";
+import { recordMainTotals } from "./credit.js";
+import { classifyError, describeFailure } from "./errors.js";
+import { buildContext, pacingOf, probeFeatures, runCollectors, tenantKeyOf } from "./features.js";
+import { safeLabel } from "./safe.js";
+import { codeOf, createMemo, dayKeyOf, diffDays, monthKeyOf, monthWindows, pointsFor, seriesSortKey, valueOf } from "./series-util.js";
 
 export const CONTRACT_VERSION = 1;
 
@@ -16,7 +19,7 @@ function listTargets(clientManager) {
   );
 }
 
-async function checkTarget(clientManager, { org, subscriptionId }) {
+async function checkTarget(clientManager, { org, subscriptionId }, gate) {
   const facts = {};
   const problems = [];
   const prefix = `${org}.${subscriptionId}`;
@@ -30,8 +33,9 @@ async function checkTarget(clientManager, { org, subscriptionId }) {
     facts[`${prefix}.quotaId`] = sub.subscriptionPolicies?.quotaId ?? null;
   } catch (error) {
     authError = error;
-    problems.push(`${org}/${subscriptionId}: authentication failed: ${messageOf(error)}`);
-    facts[`${prefix}.authError`] = messageOf(error);
+    const authClass = classifyError(error, { resource: "subscription" });
+    problems.push(`${org}/${subscriptionId}: authentication failed: ${authClass}`);
+    facts[`${prefix}.authError`] = authClass;
   }
   facts[`${prefix}.authOk`] = authError === null;
   if (authError === null) {
@@ -44,13 +48,14 @@ async function checkTarget(clientManager, { org, subscriptionId }) {
       },
     };
     try {
-      await withRetry(() => clients.costManagement.query.usage(`subscriptions/${subscriptionId}`, query));
+      await gate.run(1, () => clients.costManagement.query.usage(`subscriptions/${subscriptionId}`, query));
       facts[`${prefix}.costQueryOk`] = true;
     } catch (error) {
+      const costClass = describeFailure(error, "cost", { resource: "cost management" }).errorClass;
       facts[`${prefix}.costQueryOk`] = false;
       facts[`${prefix}.costErrorCode`] = codeOf(error);
-      facts[`${prefix}.costError`] = messageOf(error);
-      problems.push(`${org}/${subscriptionId}: cost query failed (${codeOf(error) ?? "no code"}): ${messageOf(error)}`);
+      facts[`${prefix}.costError`] = costClass;
+      problems.push(`${org}/${subscriptionId}: cost query failed (${codeOf(error) ?? "no code"}): ${costClass}`);
     }
   } else {
     facts[`${prefix}.costQueryOk`] = false;
@@ -71,6 +76,8 @@ function creditFacts(org, config, now) {
 
 export async function collectSourceHealth(clientManager, now = new Date(), settings = NEUTRAL_SETTINGS) {
   const targets = listTargets(clientManager);
+  const pacing = pacingOf(settings);
+  const budget = createBudget(pacing);
   const details = {};
   const problems = [];
   let allAuthenticated = true;
@@ -80,7 +87,8 @@ export async function collectSourceHealth(clientManager, now = new Date(), setti
     Object.assign(details, creditFacts(org.key, clientManager.getConfig(org.key), now));
   }
   for (const target of targets) {
-    const result = await checkTarget(clientManager, target);
+    const gate = createGate(pacing, tenantKeyOf(clientManager.getConfig(target.org)), budget);
+    const result = await checkTarget(clientManager, target, gate);
     Object.assign(details, result.facts);
     problems.push(...result.problems);
     if (result.authError === null) {
@@ -91,12 +99,15 @@ export async function collectSourceHealth(clientManager, now = new Date(), setti
         toDate: now,
         now,
         settings,
+        pacing,
+        budget,
+        gate,
       });
       Object.assign(details, await probeFeatures(ctx));
     }
     if (result.authError !== null) {
       allAuthenticated = false;
-      const message = messageOf(result.authError);
+      const message = String(result.authError?.message ?? result.authError);
       if (CLI_MISSING_PATTERN.test(message)) {
         problems.push(`${target.org}/${target.subscriptionId}: Azure CLI not found on PATH`);
       } else if (EXPIRED_PATTERN.test(message)) {
@@ -126,7 +137,7 @@ function groupRows(rows) {
     const month = monthKeyOf(row);
     const picked = valueOf(row);
     if (!month || !picked) continue;
-    const service = row.ServiceName ?? "unknown";
+    const service = row.ServiceName === undefined || row.ServiceName === null ? "unknown" : safeLabel(row.ServiceName);
     if (!services.has(service)) services.set(service, { unit: picked.unit, months: new Map() });
     const entry = services.get(service);
     entry.months.set(month, (entry.months.get(month) ?? 0) + picked.value);
@@ -141,6 +152,15 @@ export async function collectSourceSnapshot(clientManager, { from, to }, now = n
   const series = [];
   const notes = [];
   const memo = createMemo();
+  const pacing = pacingOf(settings);
+  const budget = createBudget(pacing);
+  const monthLocal = new Map();
+  const gates = new Map();
+  const gateFor = (org, subscriptionId) => {
+    const key = `${org}|${subscriptionId}`;
+    if (!gates.has(key)) gates.set(key, createGate(pacing, tenantKeyOf(clientManager.getConfig(org)), budget));
+    return gates.get(key);
+  };
   for (const { org, subscriptionId } of listTargets(clientManager)) {
     const label = `${org}/${subscriptionId}`;
     const emptySeries = (unit) => ({
@@ -151,13 +171,20 @@ export async function collectSourceSnapshot(clientManager, { from, to }, now = n
     });
     try {
       const clients = clientManager.getClients(org);
-      const result = await queryWithFallback(clients.costManagement, `subscriptions/${subscriptionId}`, {
-        costType: "ActualCost",
-        granularity: "Monthly",
-        groupBy: ["ServiceName"],
-        fromDate,
-        toDate,
-      });
+      const scope = `subscriptions/${subscriptionId}`;
+      const result = await queryWithFallback(
+        clients.costManagement,
+        scope,
+        {
+          costType: "ActualCost",
+          granularity: "Monthly",
+          groupBy: ["ServiceName"],
+          fromDate,
+          toDate,
+        },
+        { gate: gateFor(org, subscriptionId), richSupport: pacing.richSupport }
+      );
+      recordMainTotals({ pacing, monthLocal, fromDate, toDate, todayKey: today }, scope, result.rows, result.truncated);
       if (result.truncated) {
         notes.push(
           result.truncationReason === "unfollowable-link"
@@ -183,12 +210,13 @@ export async function collectSourceSnapshot(clientManager, { from, to }, now = n
         });
       }
     } catch (error) {
-      notes.push(`${label}: cost query failed (${codeOf(error) ?? "no code"}): ${messageOf(error)}`);
+      const costClass = describeFailure(error, "cost", { resource: "cost management" }).errorClass;
+      notes.push(`${label}: cost query failed (${codeOf(error) ?? "no code"}): ${costClass}`);
       series.push(emptySeries("unknown"));
     }
   }
   for (const { org, subscriptionId } of listTargets(clientManager)) {
-    const ctx = buildContext(clientManager, { org, subscriptionId, fromDate, toDate, now, settings, memo });
+    const ctx = buildContext(clientManager, { org, subscriptionId, fromDate, toDate, now, settings, memo, pacing, budget, gate: gateFor(org, subscriptionId), monthLocal });
     const extra = await runCollectors(ctx);
     series.push(...extra.series);
     notes.push(...extra.notes);

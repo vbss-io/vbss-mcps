@@ -1,4 +1,5 @@
 import { describeFailure, failureNote } from "./errors.js";
+import { safeLabel, safeName, safeRegion } from "./safe.js";
 import { currentWindow, dayPoint, makeSeries } from "./series-util.js";
 import { resolveResources } from "./resources.js";
 
@@ -16,8 +17,9 @@ function round(value) {
 export function toQuota(provider, region, item) {
   const used = typeof item.currentValue === "number" ? item.currentValue : null;
   const limit = typeof item.limit === "number" ? item.limit : null;
-  const name = item.name?.value ?? item.name?.localizedValue ?? null;
-  if (name === null) return null;
+  const rawName = item.name?.value ?? item.name?.localizedValue ?? null;
+  if (rawName === null) return null;
+  const name = item.name?.value === undefined ? safeLabel(rawName) : safeName(rawName);
   return {
     provider,
     region,
@@ -41,23 +43,23 @@ export async function fetchQuotas(ctx, { provider = "all", location } = {}) {
     const spec = PROVIDERS[name];
     let regions;
     try {
-      regions = location ? [location.toLowerCase()] : await locationsFor(ctx, spec.kind);
+      regions = location ? [safeRegion(location.toLowerCase())].filter(Boolean) : await locationsFor(ctx, spec.kind);
     } catch (error) {
-      notes.push(failureNote(ctx.label, `${name} quota locations`, describeFailure(error, "resourceGraph", { resource: "resource graph", service: "resource graph" })));
+      notes.push(failureNote(ctx.label, `${name} quota locations`, describeFailure(error, "resourceGraph", { resource: "resource graph" })));
       continue;
     }
     for (const region of regions) {
       const url = `https://management.azure.com/subscriptions/${ctx.subscriptionId}/providers/${spec.namespace}/locations/${region}/usages?api-version=${spec.apiVersion}`;
       try {
         const response = await ctx.memo(`quota|${name}|${region}`, () =>
-          ctx.clients.rest.get(url, { resource: `${name} usages`, service: name })
+          ctx.clients.rest.get(url, { resource: `${name} usages` })
         );
         for (const item of response.body?.value ?? []) {
           const quota = toQuota(name, region, item);
           if (quota) quotas.push(quota);
         }
       } catch (error) {
-        notes.push(failureNote(ctx.label, `${name} quotas in ${region}`, describeFailure(error, "quotas", { resource: `${name} usages`, service: name })));
+        notes.push(failureNote(ctx.label, `${name} quotas in ${region}`, describeFailure(error, "quotas", { resource: `${name} usages` })));
       }
     }
   }

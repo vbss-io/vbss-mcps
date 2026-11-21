@@ -1,4 +1,5 @@
 import { describeFailure, failureNote } from "./errors.js";
+import { safeName, safeRegion } from "./safe.js";
 
 const QUERIES = {
   vm: 'Resources | where type =~ "microsoft.compute/virtualmachines" | project id, name, location',
@@ -6,7 +7,7 @@ const QUERIES = {
 };
 
 function nameOfId(id) {
-  return id.split("/").filter(Boolean).pop();
+  return safeName(id.split("/").filter(Boolean).pop());
 }
 
 function subscriptionOfId(id) {
@@ -24,7 +25,7 @@ async function discover(ctx, kind) {
       options: { top: 1000 },
     })
   );
-  return (result?.data ?? []).filter((row) => typeof row.id === "string");
+  return (result?.data ?? []).filter((row) => typeof row.id === "string" && row.id.startsWith("/subscriptions/"));
 }
 
 function configuredFor(ctx, kind) {
@@ -46,22 +47,22 @@ async function resolveAll(ctx, kind) {
   const resources = [];
   if (configured.length === 0) {
     for (const row of discovered) {
-      resources.push({ id: row.id, name: row.name ?? nameOfId(row.id), location: row.location ?? null });
+      resources.push({ id: row.id, name: row.name === undefined ? nameOfId(row.id) : safeName(row.name), location: safeRegion(row.location) });
     }
     return { resources, notes };
   }
   for (const id of ids) {
     if (subscriptionOfId(id) !== ctx.subscriptionId.toLowerCase()) continue;
     const row = byId.get(id.toLowerCase());
-    resources.push({ id, name: row?.name ?? nameOfId(id), location: row?.location ?? null });
+    resources.push({ id, name: row?.name === undefined ? nameOfId(id) : safeName(row.name), location: safeRegion(row?.location) });
   }
   for (const name of names) {
-    const row = discovered.find((candidate) => (candidate.name ?? "").toLowerCase() === name.toLowerCase());
+    const row = discovered.find((candidate) => String(candidate.name ?? "").toLowerCase() === name.toLowerCase());
     if (!row) {
       notes.push(`${ctx.label}: ${kind} "${name}" not found in the subscription`);
       continue;
     }
-    resources.push({ id: row.id, name: row.name, location: row.location ?? null });
+    resources.push({ id: row.id, name: safeName(row.name), location: safeRegion(row.location) });
   }
   return { resources, notes };
 }
@@ -77,7 +78,7 @@ export async function resolveOrNote(ctx, kind) {
   try {
     return await resolveResources(ctx, kind);
   } catch (error) {
-    const failure = describeFailure(error, "resourceGraph", { resource: "resource graph", service: "resource graph" });
+    const failure = describeFailure(error, "resourceGraph", { resource: "resource graph" });
     return { resources: [], notes: [failureNote(ctx.label, `${kind} resource discovery`, failure)] };
   }
 }

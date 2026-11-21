@@ -1,4 +1,5 @@
 import { describeFailure, failureNote } from "./errors.js";
+import { safeEpochSeconds, safeName } from "./safe.js";
 import { currentWindow, DAY_MS, dayPoint, makeSeries } from "./series-util.js";
 
 export const KEYVAULT_API_VERSION = "2025-07-01";
@@ -17,7 +18,7 @@ function secretName(id) {
 export async function listSecretMetadata(ctx, vault) {
   const url = `https://${vault}.vault.azure.net/secrets?api-version=${KEYVAULT_API_VERSION}&maxresults=25`;
   const { items, truncated } = await ctx.memo(`secrets|${vault}`, () =>
-    ctx.clients.rest.getPaged(url, { resource: "keyvault", service: "key vault" })
+    ctx.clients.rest.getPaged(url, { resource: "keyvault" })
   );
   const exclude = ctx.settings.keyVaultExclude;
   const nowMs = ctx.now.getTime();
@@ -25,9 +26,9 @@ export async function listSecretMetadata(ctx, vault) {
   for (const item of items) {
     const name = typeof item.id === "string" ? secretName(item.id) : null;
     if (!name || (exclude && exclude.test(name))) continue;
-    const exp = typeof item.attributes?.exp === "number" ? item.attributes.exp : null;
+    const exp = safeEpochSeconds(item.attributes?.exp);
     secrets.push({
-      name,
+      name: safeName(name),
       enabled: item.attributes?.enabled !== false,
       expiresAt: exp === null ? null : new Date(exp * 1000).toISOString(),
       daysToExpiry: exp === null ? null : Math.floor((exp * 1000 - nowMs) / DAY_MS),

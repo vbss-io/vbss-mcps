@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerSourceTools } from "../src/source-tools.js";
 import { collectSourceHealth, collectSourceSnapshot } from "../src/source.js";
-import { badRequest, cliOrg, costResult, makeFakeServer, makeManager, parseText, SUB_A, SUB_B } from "./helpers.js";
+import { NEUTRAL_SETTINGS } from "../src/config.js";
+import { badRequest, fastSettings, cliOrg, costResult, makeFakeServer, makeManager, parseText, SUB_A, SUB_B } from "./helpers.js";
 
 const NOW = new Date("2026-11-18T12:00:00Z");
 const COLUMNS = ["PreTaxCost", "CostUSD", "Cost", "CostInBillingCurrency", "BillingMonth", "ServiceName", "Currency"];
@@ -30,14 +31,15 @@ test("source_health marks a failing cost query as a problem without failing ok",
   assert.equal(health.details[`acme.${SUB_A}.costQueryOk`], true);
   assert.equal(health.details[`acme.${SUB_B}.costQueryOk`], false);
   assert.equal(health.details[`acme.${SUB_B}.costErrorCode`], "Forbidden");
-  assert.equal(health.details[`acme.${SUB_B}.costError`], "Forbidden for this offer");
+  assert.equal(health.details[`acme.${SUB_B}.costError`], "permission denied (cost management)");
   assert.equal(health.details[`acme.${SUB_A}.quotaId`], "Sponsored_2016-01-01");
   assert.equal(health.details[`acme.${SUB_A}.state`], "Enabled");
   assert.equal(health.details[`acme.${SUB_A}.displayName`], "Sub 1111");
   assert.equal(health.details["acme.authMode"], "cli");
   assert.equal(health.details.subscriptionCount, 2);
   assert.equal(health.problems.length, 1);
-  assert.match(health.problems[0], /acme\/2222.*cost query failed \(Forbidden\)/);
+  assert.match(health.problems[0], /acme\/2222.*cost query failed \(Forbidden\): permission denied \(cost management\)/);
+  assert.doesNotMatch(health.problems[0], /for this offer/);
   for (const value of Object.values(health.details)) {
     assert.ok(["string", "number", "boolean"].includes(typeof value) || value === null);
   }
@@ -69,7 +71,7 @@ test("source_health credential state is unknown for non-expiry auth errors", asy
   const health = await collectSourceHealth(manager, NOW);
   assert.equal(health.ok, false);
   assert.equal(health.credential.state, "unknown");
-  assert.match(health.problems[0], /network down/);
+  assert.match(health.problems[0], /authentication failed: network error/);
 });
 
 test("source_health handles a missing subscription policy and sp orgs", async () => {
@@ -107,7 +109,7 @@ test("source_snapshot marks the unfinished month partial and the rest complete",
         row(10, "2026-10", "Bandwidth"),
       ]),
   });
-  const snapshot = await collectSourceSnapshot(manager, { from: "2026-09-01", to: "2026-11-18" }, NOW);
+  const snapshot = await collectSourceSnapshot(manager, { from: "2026-09-01", to: "2026-11-18" }, NOW, fastSettings(NEUTRAL_SETTINGS));
   assert.equal(snapshot.contractVersion, 1);
   assert.equal(snapshot.rawRef, null);
   assert.equal(snapshot.generatedAt, "2026-11-18T12:00:00.000Z");
@@ -140,7 +142,7 @@ test("source_snapshot never reports missing data as zero", async () => {
       return costResult(COLUMNS, [row(5, "2026-10", "Storage")]);
     },
   });
-  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-11-30" }, NOW);
+  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-11-30" }, NOW, fastSettings(NEUTRAL_SETTINGS));
   const empty = snapshot.series.find((s) => s.dimensions.subscriptionId === SUB_B);
   assert.equal(empty.dimensions.service, "*");
   assert.equal(empty.unit, "unknown");
@@ -159,11 +161,11 @@ test("source_snapshot turns a failing subscription into a null series and a note
       return costResult(COLUMNS, [row(8, "2026-10", "Storage")]);
     },
   });
-  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-10-31" }, NOW, fastSettings(NEUTRAL_SETTINGS));
   const failed = snapshot.series.find((s) => s.dimensions.subscriptionId === SUB_A);
   assert.equal(failed.points[0].value, null);
   assert.equal(failed.points[0].completeness, "unknown");
-  assert.ok(snapshot.notes.some((n) => n.includes("cost query failed (AuthorizationFailed): denied")));
+  assert.ok(snapshot.notes.some((n) => n.includes("cost query failed (AuthorizationFailed): permission denied (cost management)")));
 });
 
 test("source_snapshot notes the PreTaxCost fallback and accepts UsageDate, Date months and CostUSD only", async () => {
@@ -178,7 +180,7 @@ test("source_snapshot notes the PreTaxCost fallback and accepts UsageDate, Date 
       );
     },
   });
-  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-10-31" }, NOW, fastSettings(NEUTRAL_SETTINGS));
   assert.ok(snapshot.notes.some((n) => n.includes("used PreTaxCost only")));
   const storage = snapshot.series.find((s) => s.dimensions.service === "Storage");
   assert.equal(storage.points[0].value, 5);
@@ -190,7 +192,7 @@ test("source_snapshot notes the PreTaxCost fallback and accepts UsageDate, Date 
       rows: [[7, new Date("2026-10-01T00:00:00Z")]],
     }),
   });
-  const second = await collectSourceSnapshot(usd.manager, { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  const second = await collectSourceSnapshot(usd.manager, { from: "2026-10-01", to: "2026-10-31" }, NOW, fastSettings(NEUTRAL_SETTINGS));
   assert.equal(second.series[0].unit, "USD");
   assert.equal(second.series[0].dimensions.service, "unknown");
   assert.equal(second.series[0].points[0].value, 7);
@@ -202,9 +204,9 @@ test("source_snapshot revision is stable for the same rows and changes with them
       usage: async () => costResult(COLUMNS, [row(cost, "2026-10", "Storage")]),
     }).manager;
   const range = { from: "2026-10-01", to: "2026-10-31" };
-  const a = await collectSourceSnapshot(build(10), range, NOW);
+  const a = await collectSourceSnapshot(build(10), range, NOW, fastSettings(NEUTRAL_SETTINGS));
   const b = await collectSourceSnapshot(build(10), range, new Date("2026-11-19T00:00:00Z"));
-  const c = await collectSourceSnapshot(build(11), range, NOW);
+  const c = await collectSourceSnapshot(build(11), range, NOW, fastSettings(NEUTRAL_SETTINGS));
   assert.match(a.revision, /^[0-9a-f]{64}$/);
   assert.equal(a.revision, b.revision);
   assert.notEqual(a.revision, c.revision);
@@ -214,7 +216,7 @@ test("source_snapshot spans a year boundary", async () => {
   const { manager } = makeManager([cliOrg("acme", [SUB_A])], {
     usage: async () => costResult(COLUMNS, [row(1, "2026-12", "Storage"), row(2, "2027-01", "Storage")]),
   });
-  const snapshot = await collectSourceSnapshot(manager, { from: "2026-12-15", to: "2027-01-10" }, NOW);
+  const snapshot = await collectSourceSnapshot(manager, { from: "2026-12-15", to: "2027-01-10" }, NOW, fastSettings(NEUTRAL_SETTINGS));
   assert.deepEqual(snapshot.series[0].points, [
     { from: "2026-12-15", to: "2026-12-31", value: 1, completeness: "partial" },
     { from: "2027-01-01", to: "2027-01-10", value: 2, completeness: "partial" },
@@ -247,7 +249,7 @@ test("source tools surface unexpected failures as tool errors", async () => {
   registerSourceTools(server, manager);
   const health = await server.call("source_health");
   assert.equal(health.isError, true);
-  assert.match(health.content[0].text, /config exploded/);
+  assert.equal(health.content[0].text, "Error: azure error");
 });
 
 test("source_health reports a missing Azure CLI as unknown, not expired", async () => {
@@ -288,7 +290,7 @@ test("source_snapshot falls back through the currency chain and ends in unknown 
         ]
       ),
   });
-  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-10-31" }, NOW, fastSettings(NEUTRAL_SETTINGS));
   const unit = (service) => snapshot.series.find((s) => s.dimensions.service === service).unit;
   assert.equal(unit("Empty"), "unknown");
   assert.equal(unit("Blank"), "BRL");
@@ -332,13 +334,13 @@ test("source_snapshot follows nextLink and notes truncation at the page cap", as
       }),
     });
   const complete = build(3);
-  const snapshot = await collectSourceSnapshot(complete.manager, { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  const snapshot = await collectSourceSnapshot(complete.manager, { from: "2026-10-01", to: "2026-10-31" }, NOW, fastSettings(NEUTRAL_SETTINGS));
   assert.equal(complete.calls.next.length, 2);
   assert.deepEqual(snapshot.series.map((s) => s.dimensions.service), ["Storage", "Svc1", "Svc2"]);
   assert.equal(snapshot.notes.some((n) => n.includes("truncated")), false);
 
   const endless = build(1000);
-  const capped = await collectSourceSnapshot(endless.manager, { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  const capped = await collectSourceSnapshot(endless.manager, { from: "2026-10-01", to: "2026-10-31" }, NOW, fastSettings(NEUTRAL_SETTINGS));
   assert.equal(endless.calls.next.length, 19);
   assert.ok(capped.notes.some((n) => n.includes(`acme/${SUB_A}: cost results truncated after 20 pages`)));
 });
@@ -354,7 +356,7 @@ test("source_snapshot notes an unfollowable nextLink without suggesting a narrow
       throw new Error("must not be called");
     },
   });
-  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-10-31" }, NOW);
+  const snapshot = await collectSourceSnapshot(manager, { from: "2026-10-01", to: "2026-10-31" }, NOW, fastSettings(NEUTRAL_SETTINGS));
   assert.equal(calls.next.length, 0);
   const note = snapshot.notes.find((n) => n.startsWith(`acme/${SUB_A}: cost results incomplete`));
   assert.ok(note);

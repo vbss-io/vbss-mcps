@@ -38,7 +38,7 @@ async function fromForecastApi(ctx, bounds) {
     },
   };
   const response = await ctx.memo(`forecast|${ctx.subscriptionId}|${bounds.start}`, () =>
-    ctx.clients.rest.post(url, body, { resource: "cost forecast", service: "cost management" })
+    ctx.gate.run(1, () => ctx.clients.rest.post(url, body, { resource: "cost forecast", maxRetries: 0 }))
   );
   const { rows } = parseCostResult(response.body?.properties ?? response.body ?? {});
   return sumRows(rows);
@@ -47,13 +47,18 @@ async function fromForecastApi(ctx, bounds) {
 async function fromRunRate(ctx, bounds) {
   const scope = `subscriptions/${ctx.subscriptionId}`;
   const result = await ctx.memo(`runrate|${scope}|${bounds.start}`, () =>
-    queryWithFallback(ctx.clients.costManagement, scope, {
-      costType: "ActualCost",
-      granularity: "Daily",
-      groupBy: [],
-      fromDate: new Date(`${bounds.start}T00:00:00Z`),
-      toDate: ctx.now,
-    })
+    queryWithFallback(
+      ctx.clients.costManagement,
+      scope,
+      {
+        costType: "ActualCost",
+        granularity: "Daily",
+        groupBy: [],
+        fromDate: new Date(`${bounds.start}T00:00:00Z`),
+        toDate: ctx.now,
+      },
+      { gate: ctx.gate, richSupport: ctx.pacing.richSupport }
+    )
   );
   const days = new Set();
   const usable = [];
@@ -71,13 +76,16 @@ export async function computeMonthEndForecast(ctx) {
   const bounds = monthBounds(ctx.todayKey);
   const notes = [];
   const outcome = { value: null, currency: null, method: "forecast", month: ctx.todayKey.slice(0, 7), notes };
-  if (ctx.clients.rest) {
+  if (ctx.clients.rest && ctx.pacing.forecastEmpty.has(ctx.subscriptionId)) {
+    notes.push(`${ctx.label}: forecast returned no data for this offer (remembered), used run-rate`);
+  } else if (ctx.clients.rest) {
     try {
       const forecast = await fromForecastApi(ctx, bounds);
       if (forecast !== null) return { ...outcome, value: forecast.total, currency: forecast.currency };
+      ctx.pacing.forecastEmpty.add(ctx.subscriptionId);
       notes.push(`${ctx.label}: forecast returned no data for this offer, used run-rate`);
     } catch (error) {
-      notes.push(failureNote(ctx.label, "cost forecast", describeFailure(error, "cost", { resource: "cost forecast", service: "cost management" })) + ", used run-rate");
+      notes.push(failureNote(ctx.label, "cost forecast", describeFailure(error, "cost", { resource: "cost forecast" })) + ", used run-rate");
     }
   }
   outcome.method = "run-rate";
@@ -87,7 +95,7 @@ export async function computeMonthEndForecast(ctx) {
     if (rate !== null) return { ...outcome, value: rate.total, currency: rate.currency };
     notes.push(`${ctx.label}: no cost rows for the month, run-rate unknown`);
   } catch (error) {
-    notes.push(failureNote(ctx.label, "cost run-rate", describeFailure(error, "cost", { resource: "cost management", service: "cost management" })));
+    notes.push(failureNote(ctx.label, "cost run-rate", describeFailure(error, "cost", { resource: "cost management" })));
   }
   return outcome;
 }

@@ -4,13 +4,12 @@ export const LAG_DAYS = 3;
 export const DAY_MS = 86400000;
 export const MAX_METRIC_DAYS = 31;
 
-export function messageOf(error) {
-  return error?.message ? String(error.message) : String(error);
-}
+const CODE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$|^\d{3}$/;
 
 export function codeOf(error) {
   const code = error?.code ?? error?.statusCode ?? null;
-  return code === null ? null : String(code);
+  const text = code === null ? null : String(code);
+  return text !== null && CODE.test(text) ? text : null;
 }
 
 export function dayKeyOf(date) {
@@ -65,14 +64,20 @@ export function monthWindows(fromDate, toDate) {
   return windows;
 }
 
+const MONTH_KEY = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+function validMonth(key) {
+  return MONTH_KEY.test(key) ? key : null;
+}
+
 export function monthKeyOf(row) {
   const billing = row.BillingMonth;
-  if (billing instanceof Date) return billing.toISOString().slice(0, 7);
-  if (typeof billing === "string" && billing.length >= 7) return billing.slice(0, 7);
+  if (billing instanceof Date) return Number.isNaN(billing.getTime()) ? null : billing.toISOString().slice(0, 7);
+  if (typeof billing === "string" && billing.length >= 7) return validMonth(billing.slice(0, 7));
   const usage = row.UsageDate;
   if (usage !== undefined && usage !== null) {
     const text = String(usage);
-    if (text.length >= 6) return `${text.slice(0, 4)}-${text.slice(4, 6)}`;
+    if (/^\d{8}$/.test(text)) return validMonth(`${text.slice(0, 4)}-${text.slice(4, 6)}`);
   }
   return null;
 }

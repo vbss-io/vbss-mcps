@@ -1,3 +1,5 @@
+import { safeFailureMessage } from "./errors.js";
+
 export function textResult(data) {
   return {
     content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
@@ -9,6 +11,10 @@ export function errorResult(message) {
     content: [{ type: "text", text: `Error: ${message}` }],
     isError: true,
   };
+}
+
+export function failureResult(error, feature, resource = feature) {
+  return errorResult(safeFailureMessage(error, feature, resource));
 }
 
 export function truncatedResult(data, maxChars = 100000) {

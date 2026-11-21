@@ -1,3 +1,4 @@
+import { safeInstant } from "./safe.js";
 import { addDays, makeSeries } from "./series-util.js";
 
 export async function listMetricNames(monitor, resourceUri) {
@@ -20,14 +21,14 @@ export async function queryDailyMetrics(monitor, resourceUri, { metricNames, agg
   return (response.value ?? []).map((metric) => ({
     name: metric.name?.value,
     timeseries: (metric.timeseries ?? []).map((timeseries) => {
-      const dimensions = {};
+      const dimensions = Object.create(null);
       for (const item of timeseries.metadatavalues ?? []) {
         if (item.name?.value) dimensions[item.name.value.toLowerCase()] = item.value;
       }
       const byDay = new Map();
       for (const point of timeseries.data ?? []) {
-        if (!point.timeStamp) continue;
-        byDay.set(new Date(point.timeStamp).toISOString().slice(0, 10), point);
+        const instant = safeInstant(point.timeStamp);
+        if (instant !== null) byDay.set(instant.toISOString().slice(0, 10), point);
       }
       return { dimensions, byDay };
     }),

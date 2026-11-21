@@ -1,3 +1,4 @@
+import { createBudget, createGate, createPacing } from "./cost-gate.js";
 import { collectAdvisor, collectResourceHealth } from "./advisor.js";
 import { collectAiUsage } from "./ai.js";
 import { collectCredit } from "./credit.js";
@@ -23,12 +24,34 @@ const COLLECTORS = [
   ["secrets", collectSecrets],
 ];
 
-export function buildContext(clientManager, { org, subscriptionId, fromDate, toDate, now, settings, memo = createMemo() }) {
+export function tenantKeyOf(config) {
+  return config.tenantId ?? `org:${config.key}`;
+}
+
+export function pacingOf(settings) {
+  return settings?.pacing ?? createPacing();
+}
+
+function pacedRest(rest, budget) {
+  if (!rest) return rest;
+  const withSleep = (options) => ({ ...options, sleep: budget.sleep });
+  return {
+    get: (url, options) => rest.get(url, withSleep(options)),
+    post: (url, body, options) => rest.post(url, body, withSleep(options)),
+    getPaged: (url, options) => rest.getPaged(url, withSleep(options)),
+  };
+}
+
+export function buildContext(clientManager, { org, subscriptionId, fromDate, toDate, now, settings, memo = createMemo(), pacing = pacingOf(settings), budget = createBudget(pacing), gate, monthLocal = new Map() }) {
   const config = clientManager.getConfig(org);
+  const clients = clientManager.getClients(org);
   return {
     org,
     config,
-    clients: clientManager.getClients(org),
+    pacing,
+    gate: gate ?? createGate(pacing, tenantKeyOf(config), budget),
+    monthLocal,
+    clients: { ...clients, rest: pacedRest(clients.rest, budget) },
     subscriptionId,
     isPrimary: subscriptionId === config.subscriptionId,
     label: `${org}/${subscriptionId}`,
@@ -50,10 +73,26 @@ export async function runCollectors(ctx) {
       series.push(...result.series);
       notes.push(...result.notes);
     } catch (error) {
-      notes.push(failureNote(ctx.label, name, describeFailure(error, "resourceGraph", { resource: name, service: name })));
+      notes.push(failureNote(ctx.label, name, describeFailure(error, "resourceGraph", { resource: name })));
     }
   }
   return { series, notes };
+}
+
+class BlamedError extends Error {
+  constructor(feature, cause) {
+    super("blamed");
+    this.feature = feature;
+    this.cause = cause;
+  }
+}
+
+async function discovering(run) {
+  try {
+    return await run();
+  } catch (error) {
+    throw new BlamedError("resourceGraph", error);
+  }
 }
 
 async function probe(facts, prefix, name, feature, run) {
@@ -61,7 +100,7 @@ async function probe(facts, prefix, name, feature, run) {
   try {
     facts[key] = await run();
   } catch (error) {
-    const failure = describeFailure(error, feature);
+    const failure = error instanceof BlamedError ? describeFailure(error.cause, error.feature) : describeFailure(error, feature);
     facts[key] = `unavailable: ${failure.errorClass}`;
     if (failure.role) facts[`${key}.role`] = failure.role;
   }
@@ -69,7 +108,7 @@ async function probe(facts, prefix, name, feature, run) {
 
 async function firstResource(ctx) {
   for (const kind of ["vm", "ai"]) {
-    const { resources } = await resolveResources(ctx, kind);
+    const { resources } = await discovering(() => resolveResources(ctx, kind));
     if (resources.length > 0) return resources[0];
   }
   return null;
@@ -77,7 +116,7 @@ async function firstResource(ctx) {
 
 async function firstLocation(ctx) {
   for (const kind of ["vm", "ai"]) {
-    const { resources } = await resolveResources(ctx, kind);
+    const { resources } = await discovering(() => resolveResources(ctx, kind));
     const located = resources.find((resource) => resource.location);
     if (located) return { kind, location: located.location };
   }
@@ -94,7 +133,7 @@ export async function probeFeatures(ctx) {
     if (!rest) return off("rest client unavailable");
     const month = ctx.todayKey.slice(0, 7);
     const url = `https://management.azure.com/subscriptions/${ctx.subscriptionId}/providers/Microsoft.CostManagement/forecast?api-version=${FORECAST_API_VERSION}`;
-    const response = await rest.post(
+    const response = await ctx.gate.run(1, () => rest.post(
       url,
       {
         type: "ActualCost",
@@ -102,8 +141,8 @@ export async function probeFeatures(ctx) {
         timePeriod: { from: `${month}-01T00:00:00Z`, to: `${ctx.todayKey}T23:59:59Z` },
         dataset: { granularity: "Monthly", aggregation: { totalCost: { name: "PreTaxCost", function: "Sum" } } },
       },
-      { resource: "cost forecast", service: "cost management" }
-    );
+      { resource: "cost forecast", maxRetries: 0 }
+    ));
     return response.body === null ? "unavailable: no forecast data" : "available";
   });
 
@@ -131,7 +170,7 @@ export async function probeFeatures(ctx) {
     const apiVersion = found.kind === "vm" ? "2025-04-01" : "2024-10-01";
     await rest.get(
       `https://management.azure.com/subscriptions/${ctx.subscriptionId}/providers/${namespace}/locations/${found.location}/usages?api-version=${apiVersion}`,
-      { resource: "usages", service: "quotas" }
+      { resource: "usages" }
     );
     return "available";
   });
@@ -145,8 +184,7 @@ export async function probeFeatures(ctx) {
       await probe(facts, prefix, `keyvault.${vault}`, "keyvault", async () => {
         if (!rest) return off("rest client unavailable");
         await rest.get(`https://${vault}.vault.azure.net/secrets?api-version=${KEYVAULT_API_VERSION}&maxresults=1`, {
-          resource: "keyvault",
-          service: "key vault",
+          resource: "keyvault"
         });
         return "available";
       });

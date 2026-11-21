@@ -63,7 +63,10 @@ test("get_credit_status explains the missing configuration or returns the estima
 
   const { server } = toolServer(
     { credit: { start: "2026-08-01", end: "2026-11-29", initial: 1000, currency: "BRL" } },
-    { usage: async () => costResult(["PreTaxCost", "Currency"], [[400, "BRL"]]) }
+    {
+      usage: async () =>
+        costResult(["PreTaxCost", "BillingMonth", "Currency"], ["2026-08", "2026-09", "2026-10", "2026-11"].map((month) => [100, `${month}-01T00:00:00`, "BRL"])),
+    }
   );
   const out = parseText(await server.call("get_credit_status", { organization: "acme" }));
   assert.equal(out.configured, true);
@@ -330,6 +333,43 @@ test("an unexpected collector failure becomes a class-only note and the other co
     memo: createMemo(),
   };
   const result = await runCollectors(ctx);
-  assert.ok(result.notes.some((note) => note === `acme/${SUB_A}: cost by tag unavailable: cost by tag error`));
+  assert.ok(result.notes.some((note) => note === `acme/${SUB_A}: cost by tag unavailable: azure error`));
   assert.doesNotMatch(JSON.stringify(result.notes), /Cannot read/);
+});
+
+test("health blames Reader for Resource Graph discovery failures and reports 401 as unauthorized", async () => {
+  const graph = fakeGraph(async () => {
+    throw httpError(403);
+  });
+  const rest = fakeRest(async () => ({ status: 200, body: { value: [] } }));
+  const monitor = fakeMonitor({ definitions: {} });
+  const { manager } = makeManager([cliOrg("acme", [SUB_A])], {
+    usage: async () => costResult(["PreTaxCost"], []),
+    clients: () => ({ rest, resourceGraph: graph, monitor }),
+  });
+  const health = await collectSourceHealth(manager, NOW);
+  const key = (suffix) => health.details[`acme.${SUB_A}.feature.${suffix}`];
+  assert.equal(key("metrics"), "unavailable: permission denied (resourceGraph)");
+  assert.equal(key("metrics.role"), "Reader");
+  assert.equal(key("quotas"), "unavailable: permission denied (resourceGraph)");
+  assert.equal(key("quotas.role"), "Reader");
+
+  const unauthorized = makeManager([cliOrg("acme", [SUB_A])], {
+    usage: async () => costResult(["PreTaxCost"], []),
+    clients: () => ({
+      rest: fakeRest(async (method) => {
+        throw new AzureRestError("unauthorized", 401);
+      }),
+      resourceGraph: fakeGraph(async () => {
+        throw httpError(401);
+      }),
+      monitor: fakeMonitor({ definitions: {} }),
+    }),
+  });
+  const second = await collectSourceHealth(unauthorized.manager, NOW);
+  assert.equal(second.details[`acme.${SUB_A}.feature.forecast`], "unavailable: unauthorized");
+  assert.equal(second.details[`acme.${SUB_A}.feature.forecast.role`], undefined);
+  assert.equal(second.details[`acme.${SUB_A}.feature.advisor`], "unavailable: unauthorized");
+  assert.equal(second.details[`acme.${SUB_A}.feature.metrics`], "unavailable: unauthorized");
+  assert.equal(second.details[`acme.${SUB_A}.feature.metrics.role`], undefined);
 });

@@ -1,32 +1,121 @@
 import { queryWithFallback } from "./cost.js";
+import { isFinalRange } from "./cost-gate.js";
 import { describeFailure, failureNote } from "./errors.js";
-import { dayKeyOf, dayPoint, diffDays, isRecentDay, makeSeries, valueOf } from "./series-util.js";
+import { addDays, dayKeyOf, dayPoint, daysInMonthOf, diffDays, isRecentDay, makeSeries, monthKeyOf, valueOf } from "./series-util.js";
 
-async function consumedSince(ctx, startKey, untilKey) {
-  const scope = `subscriptions/${ctx.subscriptionId}`;
-  const fromDate = new Date(`${startKey}T00:00:00Z`);
-  const toDate = new Date(`${untilKey}T23:59:59Z`);
-  const result = await ctx.memo(`credit|${scope}|${startKey}|${untilKey}`, () =>
-    queryWithFallback(ctx.clients.costManagement, scope, {
-      costType: "ActualCost",
-      granularity: "None",
-      groupBy: [],
-      fromDate,
-      toDate,
-    })
-  );
+function segmentsOf(startKey, untilKey) {
+  const segments = [];
+  let month = startKey.slice(0, 7);
+  while (`${month}-01` <= untilKey) {
+    const monthStart = `${month}-01`;
+    const monthEnd = `${month}-${String(daysInMonthOf(monthStart)).padStart(2, "0")}`;
+    segments.push({
+      month,
+      monthStart,
+      monthEnd,
+      from: monthStart < startKey ? startKey : monthStart,
+      to: monthEnd > untilKey ? untilKey : monthEnd,
+    });
+    month = addDays(monthEnd, 1).slice(0, 7);
+  }
+  return segments;
+}
+
+function sumRows(rows) {
   let total = 0;
   let counted = 0;
-  let unit = null;
-  for (const row of result.rows) {
+  let currency = null;
+  for (const row of rows) {
     const picked = valueOf(row);
     if (!picked) continue;
     total += picked.value;
     counted += 1;
-    if (unit === null && picked.unit !== "unknown") unit = picked.unit;
+    if (currency === null && picked.unit !== "unknown") currency = picked.unit;
   }
-  if (counted === 0) return null;
-  return { value: total, currency: result.currency ?? unit };
+  return counted === 0 ? null : { value: total, currency };
+}
+
+export function recordMainTotals(ctx, scope, rows, truncated) {
+  if (truncated) return;
+  const byMonth = new Map();
+  for (const row of rows) {
+    const month = monthKeyOf(row);
+    if (month) byMonth.set(month, [...(byMonth.get(month) ?? []), row]);
+  }
+  for (const segment of segmentsOf(dayKeyOf(ctx.fromDate), dayKeyOf(ctx.toDate))) {
+    const covered = segment.from === segment.monthStart && (segment.to === segment.monthEnd || segment.to >= ctx.todayKey);
+    const total = sumRows(byMonth.get(segment.month) ?? []);
+    if (covered && total !== null) store(ctx, `${scope}|${segment.month}`, segment, total);
+  }
+}
+
+function store(ctx, key, segment, total) {
+  if (isFinalRange(segment.to, ctx.todayKey)) ctx.pacing.finalTotals.set(key, { ...total, day: ctx.todayKey });
+  else ctx.monthLocal.set(key, total);
+}
+
+function lookup(ctx, key) {
+  const final = ctx.pacing.finalTotals.get(key);
+  return ctx.monthLocal.get(key) ?? (final?.day === ctx.todayKey ? final : null);
+}
+
+function runsOf(segments) {
+  const runs = [];
+  for (const segment of segments) {
+    const last = runs[runs.length - 1];
+    if (last && addDays(last[last.length - 1].monthEnd, 1) === segment.monthStart) last.push(segment);
+    else runs.push([segment]);
+  }
+  return runs;
+}
+
+async function queryRange(ctx, scope, fromKey, toKey, granularity) {
+  return queryWithFallback(
+    ctx.clients.costManagement,
+    scope,
+    {
+      costType: "ActualCost",
+      granularity,
+      groupBy: [],
+      fromDate: new Date(`${fromKey}T00:00:00Z`),
+      toDate: new Date(`${toKey}T23:59:59Z`),
+    },
+    { gate: ctx.gate, richSupport: ctx.pacing.richSupport }
+  );
+}
+
+async function consumedSince(ctx, startKey, untilKey) {
+  const scope = `subscriptions/${ctx.subscriptionId}`;
+  const totals = [];
+  const missingFull = [];
+  const missingPartial = [];
+  for (const segment of segmentsOf(startKey, untilKey)) {
+    const full = segment.from === segment.monthStart && (segment.to === segment.monthEnd || segment.to >= ctx.todayKey);
+    const key = full ? `${scope}|${segment.month}` : `${scope}|${segment.from}|${segment.to}`;
+    const cached = lookup(ctx, key);
+    if (cached) totals.push(cached);
+    else (full ? missingFull : missingPartial).push({ ...segment, key });
+  }
+  for (const run of runsOf(missingFull)) {
+    const result = await queryRange(ctx, scope, run[0].monthStart, run[run.length - 1].to, "Monthly");
+    for (const segment of run) {
+      const total = sumRows(result.rows.filter((row) => monthKeyOf(row) === segment.month));
+      if (total === null) continue;
+      store(ctx, segment.key, segment, total);
+      totals.push(total);
+    }
+  }
+  for (const segment of missingPartial) {
+    const total = sumRows((await queryRange(ctx, scope, segment.from, segment.to, "None")).rows);
+    if (total === null) continue;
+    store(ctx, segment.key, segment, total);
+    totals.push(total);
+  }
+  if (totals.length === 0) return null;
+  return {
+    value: totals.reduce((sum, total) => sum + total.value, 0),
+    currency: totals.find((total) => total.currency !== null)?.currency ?? null,
+  };
 }
 
 export async function computeCredit(ctx, asOfKey) {
@@ -49,7 +138,7 @@ export async function computeCredit(ctx, asOfKey) {
   try {
     consumed = await consumedSince(ctx, credit.start, untilKey);
   } catch (error) {
-    notes.push(failureNote(ctx.label, "credit consumed estimate", describeFailure(error, "cost", { resource: "cost management", service: "cost management" })));
+    notes.push(failureNote(ctx.label, "credit consumed estimate", describeFailure(error, "cost", { resource: "cost management" })));
   }
   if (consumed === null) return result;
   result.consumed = consumed.value;

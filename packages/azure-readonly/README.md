@@ -91,7 +91,7 @@ Por org (`<ORG>` em maiúsculas):
 
 Globais:
 
-- `AZURE_COST_TAG` (padrão `project`; vazio desliga): chave de tag usada em `cost_by_tag`
+- `AZURE_COST_TAG` (padrão `project`; vazio desliga): chave de tag usada em `cost_by_tag`. Sem a variável, `cost_by_tag` é só "default": roda se o snapshot da subscription couber em 12 QPU, senão é pulado com nota. Com a variável definida, roda sempre (opt-in explícito)
 - `AZURE_KEYVAULT_EXCLUDE`: regex (case-insensitive) de nomes de segredo ignorados
 
 Valor inválido derruba o start com mensagem que nomeia a variável, sem ecoar valores. Crédito e vaults valem para a subscription principal da org (`AZURE_<ORG>_SUBSCRIPTION_ID`).
@@ -211,9 +211,44 @@ Métricas de VM e IA cobrem no máximo os últimos 31 dias do período (o Azure 
 
 Para cada subscription o `details` traz `<org>.<sub>.feature.<nome>` com `available`, `unavailable: <classe do erro>` ou `off: <motivo>`, mais `.role` com o role que falta quando for permissão negada. Features: `forecast`, `metrics`, `advisor`, `resourceHealth`, `quotas` e `keyvault.<vault>`. Também `<org>.credit.configured`, `.credit.end` e `.credit.daysRemaining`. Essas features não mudam o `ok` nem o `problems` (só a autenticação decide `ok`).
 
-### Throttling do Cost Management
+### Orçamento e throttling do Cost Management
 
-Consultas de custo rodam em sequência, com cache por chamada dentro de um snapshot (mesma consulta não repete) e respeitam `Retry-After` (teto de 60 s) nas tentativas de 429 e 5xx. O cliente REST (`rest.js`) tenta até 3 vezes; só os POST de `query` e `forecast` do Cost Management são aceitos, qualquer outro POST é recusado. Cada snapshot gasta cerca de 3 consultas de custo por subscription (serviço, tag, forecast ou run-rate) mais 1 para o crédito.
+Cota do tenant: 12 QPU por 10 s, 60 por minuto e 600 por hora. Um QPU é um mês de calendário tocado por consulta (contado por página e por tentativa, de forma conservadora).
+
+- Token bucket por tenant (`tenantId` da org; em `AUTH_MODE=cli` sem tenant, por org): janela deslizante de 12 QPU em 10 s, requisições em sequência. O estado vale para o processo inteiro, então `source_health` e `source_snapshot` dividem o mesmo balde
+- Retry de 429 e 5xx até 3 tentativas, respeitando `Retry-After` (teto 60 s); o POST de forecast não faz retry interno no cliente REST, o gate faz
+- Teto de 90 s de espera por snapshot (pacing e retries somados, inclusive os do cliente REST); passou disso, o item vira `null` com `unknown` e a nota `throttled`
+- A decisão de fallback das colunas ricas (`CostUSD`, `Cost`, `CostInBillingCurrency`) é lembrada por subscription no processo: depois da primeira rejeição da oferta Sponsorship, só `PreTaxCost` é pedido
+- Forecast sem dados (204 ou vazio) também é lembrado no processo e vai direto ao run-rate
+- Consumo do crédito sai dos totais mensais: meses fechados há mais de 3 dias ficam em cache no dia, o mês corrente e o início/fim parciais reaproveitam a consulta principal do snapshot ou geram uma consulta de 1 QPU
+- Cache por chamada dentro do snapshot: a mesma consulta não repete
+
+Contagem para uma config de exemplo (2 orgs no mesmo tenant, crédito em uma delas desde 2026-08-01, período de 3 meses, forecast respondendo 204 na oferta Sponsorship). Os números saem do teste `cost-budget.test.js`:
+
+| Passo | Org com crédito | Outra org |
+| --- | --- | --- |
+| Consulta principal por serviço (3 meses) | 3 | 3 |
+| `cost_by_tag` (3 meses) | 3 | 3 |
+| Forecast (POST, só na 1ª vez) | 1 | 1 |
+| Run-rate diário (1 mês) | 1 | 1 |
+| Crédito: agosto (só na 1ª vez do dia) | 1 | 0 |
+| Total, 1º snapshot | 9 | 8 |
+| Total, snapshots seguintes | 7 | 7 |
+
+Total 17 QPU no primeiro snapshot (15 consultas e 2 POSTs) e 14 nos seguintes; como o balde é de 12 por 10 s, há uma pausa de até 10 s, bem abaixo do teto de 90 s e longe dos 600 por hora (um snapshot por hora gasta 14 a 17). O `source_health` gasta 2 QPU por subscription (consulta mínima do mês e sonda do forecast).
+
+### Saídas sem texto do Azure
+
+Mensagens de erro do Azure nunca chegam a `problems`, `details`, `notes` nem às tools. Só classes: `unauthorized`, `permission denied (<recurso>)` com `(missing role: <role>)` quando conhecido, `not found (<recurso>)`, `throttled`, `bad request`, `azure error <status>`, `network error`, `cli auth failed`. Erros de entrada do próprio MCP (período inválido, org ou vault não declarado) continuam com a mensagem, que é nossa.
+
+Strings de respostas bem-sucedidas só entram nas saídas se casarem com uma forma permitida; senão são trocadas, nunca limpas:
+
+- nomes de recurso, deployment, segredo, quota e valor de tag: `^[A-Za-z0-9][A-Za-z0-9._()-]{0,79}$`, senão `(invalid name)`
+- nomes de serviço de custo: a mesma forma, com espaços simples entre palavras (os nomes reais do Azure têm espaço), senão `(invalid name)`
+- categoria e impacto do Advisor, estado do Resource Health: enum, senão `other`
+- moeda `^[A-Z]{3}$`, senão `unknown`; região `^[a-z0-9]{2,40}$`, senão descartada (nunca entra em URL); datas ISO estritas, senão `null`
+- títulos do Advisor só aparecem na saída das tools, sem caracteres de controle e com no máximo 120 caracteres; são texto de terceiros, trate como dado
+- as tools genéricas de passagem (`query_resources`, `get_resource`, `query_costs`, `get_cost_breakdown`, `list_*`) devolvem os dados que o Azure respondeu, sem filtro de forma: servem para consulta, não alimentam séries
 
 ### Métricas de Performance
 

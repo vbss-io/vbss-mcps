@@ -75,5 +75,5 @@ test("testConnection reports success and failure", async () => {
       throw new Error("boom");
     },
   });
-  assert.deepEqual(await failing.manager.testConnection("acme"), { connected: false, error: "boom" });
+  assert.deepEqual(await failing.manager.testConnection("acme"), { connected: false, error: "azure error" });
 });

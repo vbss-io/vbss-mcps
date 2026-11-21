@@ -1,8 +1,10 @@
 import { describeFailure, failureNote } from "./errors.js";
+import { safeEnum, safeName, safeResourceType, safeTitle } from "./safe.js";
 import { currentWindow, dayPoint, makeSeries } from "./series-util.js";
 
 export const ADVISOR_CATEGORIES = ["Cost", "Security", "HighAvailability", "Performance", "OperationalExcellence"];
 export const HEALTH_STATES = ["Available", "Unavailable", "Degraded", "Unknown"];
+export const IMPACTS = ["High", "Medium", "Low"];
 
 const ADVISOR_QUERY =
   'advisorresources | where type =~ "microsoft.advisor/recommendations" | project category = tostring(properties.category), impact = tostring(properties.impact), title = tostring(properties.shortDescription.problem)';
@@ -19,17 +21,18 @@ async function runGraph(ctx, key, query) {
 export async function fetchAdvisor(ctx) {
   const { rows, truncated } = await runGraph(ctx, "advisor", ADVISOR_QUERY);
   const counts = new Map(ADVISOR_CATEGORIES.map((category) => [category, 0]));
-  for (const row of rows) {
-    const category = row.category || "Unknown";
-    counts.set(category, (counts.get(category) ?? 0) + 1);
-  }
-  const items = rows.map((row) => ({ category: row.category || "Unknown", impact: row.impact || "Unknown", title: row.title || "" }));
+  const items = rows.map((row) => ({
+    category: safeEnum(row.category, ADVISOR_CATEGORIES),
+    impact: safeEnum(row.impact, IMPACTS),
+    title: safeTitle(row.title),
+  }));
+  for (const item of items) counts.set(item.category, (counts.get(item.category) ?? 0) + 1);
   return { counts, items, truncated };
 }
 
 function parseHealthId(id) {
   const parts = String(id).split("/");
-  return { resourceType: parts[6] && parts[7] ? `${parts[6]}/${parts[7]}` : "unknown", name: parts[8] ?? "unknown" };
+  return { resourceType: safeResourceType(`${parts[6]}/${parts[7]}`), name: safeName(parts[8]) };
 }
 
 export async function fetchResourceHealth(ctx) {
@@ -37,7 +40,7 @@ export async function fetchResourceHealth(ctx) {
   const counts = new Map(HEALTH_STATES.map((state) => [state, 0]));
   const affected = [];
   for (const row of rows) {
-    const state = row.state || "Unknown";
+    const state = safeEnum(row.state, HEALTH_STATES);
     counts.set(state, (counts.get(state) ?? 0) + 1);
     if (state !== "Available") affected.push({ ...parseHealthId(row.id), state });
   }
@@ -69,7 +72,7 @@ export async function collectAdvisor(ctx) {
   } catch (error) {
     return {
       series: unknownSeries(ctx, "advisor_recommendations", "category", ADVISOR_CATEGORIES),
-      notes: [failureNote(ctx.label, "advisor recommendations", describeFailure(error, "resourceGraph", { resource: "advisor", service: "resource graph" }))],
+      notes: [failureNote(ctx.label, "advisor recommendations", describeFailure(error, "resourceGraph", { resource: "advisor" }))],
     };
   }
 }
@@ -83,7 +86,7 @@ export async function collectResourceHealth(ctx) {
   } catch (error) {
     return {
       series: unknownSeries(ctx, "resource_health_resources", "state", HEALTH_STATES),
-      notes: [failureNote(ctx.label, "resource health", describeFailure(error, "resourceGraph", { resource: "resource health", service: "resource graph" }))],
+      notes: [failureNote(ctx.label, "resource health", describeFailure(error, "resourceGraph", { resource: "resource health" }))],
     };
   }
 }

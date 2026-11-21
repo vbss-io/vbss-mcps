@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { AzureRestError } from "../src/errors.js";
 import { collectSourceSnapshot } from "../src/source.js";
-import { AI_ID, cliOrg, costResult, fakeGraph, fakeMonitor, fakeRest, httpError, makeManager, SUB_A, SUB_B, timeseries, VM_ID } from "./helpers.js";
+import { AI_ID, cliOrg, costResult, fastSettings, fakeGraph, fakeMonitor, fakeRest, httpError, makeManager, SUB_A, SUB_B, timeseries, VM_ID } from "./helpers.js";
 
 const NOW = new Date("2026-11-18T12:00:00Z");
 const DAY = 86400000;
@@ -14,7 +14,7 @@ function only(snapshot, metric) {
 }
 
 async function snapshot(manager, from = "2026-11-01", to = "2026-11-30", settings = NO_TAG) {
-  return collectSourceSnapshot(manager, { from, to }, NOW, settings);
+  return collectSourceSnapshot(manager, { from, to }, NOW, fastSettings(settings));
 }
 
 function build(org, clients, subscriptions = [SUB_A]) {
@@ -115,13 +115,14 @@ test("advisor and resource health emit zero-filled counts from Resource Graph", 
   const { manager } = build({}, { resourceGraph: graph });
   const result = await snapshot(manager);
   const advisor = Object.fromEntries(only(result, "advisor_recommendations").map((series) => [series.dimensions.category, series.points[0].value]));
-  assert.deepEqual(advisor, { Cost: 2, Security: 1, HighAvailability: 0, Performance: 0, OperationalExcellence: 0, Unknown: 1 });
+  assert.deepEqual(advisor, { Cost: 2, Security: 1, HighAvailability: 0, Performance: 0, OperationalExcellence: 0, other: 1 });
   assert.equal(only(result, "advisor_recommendations")[0].points[0].completeness, "complete");
   const health = Object.fromEntries(only(result, "resource_health_resources").map((series) => [series.dimensions.state, series.points[0]]));
   assert.equal(health.Available.value, 1);
   assert.equal(health.Degraded.value, 1);
   assert.equal(health.Unavailable.value, 0);
-  assert.equal(health.Unknown.value, 1);
+  assert.equal(health.Unknown.value, 0);
+  assert.equal(health.other.value, 1);
   assert.equal(health.Available.completeness, "partial");
   const request = graph.calls.find((call) => call.query.startsWith("advisorresources"));
   assert.deepEqual(request.subscriptions, [SUB_A]);
@@ -212,7 +213,7 @@ test("quota location discovery failures are notes and past periods are skipped",
   });
   const { manager } = build({}, { rest: quotaRest(), resourceGraph: graph });
   const result = await snapshot(manager);
-  assert.ok(result.notes.some((note) => note.includes("compute quota locations unavailable: resource graph error 500")));
+  assert.ok(result.notes.some((note) => note.includes("compute quota locations unavailable: azure error 500")));
   const past = await snapshot(manager, "2026-09-01", "2026-09-30");
   assert.equal(only(past, "quota_used_percent").length, 0);
 });
@@ -341,7 +342,7 @@ test("configured resource ids work without Resource Graph and when discovery fai
   assert.equal(ok.notes.some((note) => note.includes("ai usage")), false);
   const byName = build({ aiResources: ["aif-main"] }, { monitor, resourceGraph: failing });
   const bad = await snapshot(byName.manager);
-  assert.ok(bad.notes.some((note) => note.includes("ai resource discovery unavailable: resource graph error 500")));
+  assert.ok(bad.notes.some((note) => note.includes("ai resource discovery unavailable: azure error 500")));
   const discovery = build({}, { monitor, resourceGraph: failing });
   assert.ok((await snapshot(discovery.manager)).notes.some((note) => note.includes("ai resource discovery unavailable")));
 });
@@ -386,5 +387,5 @@ test("VM metrics note missing metrics and failures, and use configured names", a
   assert.ok(result.notes.some((note) => note.includes("vm k3s-vm exposes none of the expected metrics")));
   const failing = fakeMonitor({ definitions: { [VM_ID]: httpError(500) } });
   const second = build({}, { monitor: failing, resourceGraph: graph });
-  assert.ok((await snapshot(second.manager)).notes.some((note) => note.includes("vm metrics for k3s-vm unavailable: metrics error 500")));
+  assert.ok((await snapshot(second.manager)).notes.some((note) => note.includes("vm metrics for k3s-vm unavailable: azure error 500")));
 });

@@ -1,3 +1,6 @@
+import { monthsSpanned } from "./cost-gate.js";
+import { AzureRestError, classifyStatus, InputError } from "./errors.js";
+import { safeCurrency } from "./safe.js";
 import { withRetry, parseCostResult } from "./util.js";
 
 export const RICH_COLUMNS = ["PreTaxCost", "CostUSD", "Cost", "CostInBillingCurrency"];
@@ -7,15 +10,15 @@ const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
 export function parseRange(from, to) {
   if (!from || !to) {
-    throw new Error("from and to are required ISO dates");
+    throw new InputError("from and to are required ISO dates");
   }
   const fromDate = new Date(from);
   const toDate = new Date(DATE_ONLY.test(to) ? `${to}T23:59:59Z` : to);
   if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime())) {
-    throw new Error(`Invalid date range: from="${from}" to="${to}"`);
+    throw new InputError("Invalid date range: from and to must be ISO dates");
   }
   if (toDate < fromDate) {
-    throw new Error(`Invalid date range: to (${to}) is before from (${from})`);
+    throw new InputError("Invalid date range: to is before from");
   }
   return { fromDate, toDate };
 }
@@ -58,8 +61,8 @@ export function isUnsupportedColumnError(error) {
 export function pickCurrency(row) {
   if (!row) return null;
   for (const key of ["Currency", "BillingCurrency", "BillingCurrencyCode"]) {
-    const value = row[key];
-    if (typeof value === "string" && value.trim() !== "") return value.trim();
+    const value = safeCurrency(typeof row[key] === "string" ? row[key].trim() : null);
+    if (value !== null) return value;
   }
   return null;
 }
@@ -91,27 +94,24 @@ function retryAfterMs(headers) {
   return Math.min(seconds, 60) * 1000;
 }
 
-async function fetchNextPage(costManagement, nextLink, query, scope) {
+async function fetchNextPage(costManagement, nextLink, query, scope, call) {
   const client = costManagement?._client;
   if (!followableLink(nextLink, scope) || typeof client?.pathUnchecked !== "function") return null;
-  return withRetry(async () => {
+  return call(async () => {
     const response = await client.pathUnchecked(nextLink).post({
       contentType: "application/json",
       headers: { accept: "application/json" },
       body: query,
     });
     if (String(response.status) !== "200") {
-      const error = new Error(response.body?.error?.message || `Cost Management next page failed with status ${response.status}`);
-      error.statusCode = Number(response.status);
-      error.code = response.body?.error?.code;
-      error.retryAfterMs = retryAfterMs(response.headers);
-      throw error;
+      const status = Number(response.status);
+      throw new AzureRestError(classifyStatus(status, "cost management"), status, retryAfterMs(response.headers));
     }
     return response.body?.properties ?? response.body ?? {};
   });
 }
 
-async function collectPages(costManagement, first, query, scope, maxPages) {
+async function collectPages(costManagement, first, query, scope, maxPages, call) {
   const parsedFirst = parseCostResult(first);
   const columns = parsedFirst.columns;
   const rows = [...parsedFirst.rows];
@@ -124,7 +124,7 @@ async function collectPages(costManagement, first, query, scope, maxPages) {
       truncationReason = "page-cap";
       break;
     }
-    const page = await fetchNextPage(costManagement, nextLink, wire, scope);
+    const page = await fetchNextPage(costManagement, nextLink, wire, scope, call);
     if (page === null) {
       truncationReason = "unfollowable-link";
       break;
@@ -145,19 +145,23 @@ export function truncationNote(result) {
   return `Results truncated after ${result.pages} pages; narrow the period or grouping to see the rest.`;
 }
 
-export async function queryWithFallback(costManagement, scope, params, { maxPages = MAX_PAGES } = {}) {
-  const attempts = [RICH_COLUMNS, BASE_COLUMNS];
+export async function queryWithFallback(costManagement, scope, params, { maxPages = MAX_PAGES, gate = null, richSupport = null } = {}) {
+  const qpu = monthsSpanned(params.fromDate, params.toDate);
+  const call = gate ? (fn) => gate.run(qpu, fn) : (fn) => withRetry(fn);
+  const attempts = richSupport?.get(scope) === false ? [BASE_COLUMNS] : [RICH_COLUMNS, BASE_COLUMNS];
   for (let i = 0; i < attempts.length; i++) {
     const columns = attempts[i];
     const query = buildBreakdownQuery({ ...params, columns });
     let first;
     try {
-      first = await withRetry(() => costManagement.query.usage(scope, query));
+      first = await call(() => costManagement.query.usage(scope, query));
     } catch (error) {
       if (i === attempts.length - 1 || !isUnsupportedColumnError(error)) throw error;
+      richSupport?.set(scope, false);
       continue;
     }
-    const parsed = await collectPages(costManagement, first, query, scope, maxPages);
+    if (columns === RICH_COLUMNS) richSupport?.set(scope, true);
+    const parsed = await collectPages(costManagement, first, query, scope, maxPages, call);
     const returnedColumns = RICH_COLUMNS.filter((c) => parsed.columns.includes(c));
     return {
       query: JSON.parse(JSON.stringify(query)),
@@ -167,7 +171,7 @@ export async function queryWithFallback(costManagement, scope, params, { maxPage
       requestedColumns: columns,
       returnedColumns,
       notAvailable: RICH_COLUMNS.filter((c) => !returnedColumns.includes(c)),
-      fellBack: i > 0,
+      fellBack: i > 0 || richSupport?.get(scope) === false,
       pages: parsed.pages,
       truncated: parsed.truncated,
       truncationReason: parsed.truncationReason,

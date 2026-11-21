@@ -111,7 +111,7 @@ test("retry exhaustion throws a class without the response text", async () => {
     () => client.get(MGMT, { resource: "usages", service: "quotas" }),
     (error) => {
       assert.ok(error instanceof AzureRestError);
-      assert.equal(error.message, "rate limited");
+      assert.equal(error.message, "throttled");
       assert.equal(error.statusCode, 429);
       assert.doesNotMatch(JSON.stringify(error), /secret/);
       return true;
@@ -123,13 +123,13 @@ test("retry exhaustion throws a class without the response text", async () => {
 test("HTTP errors map to classes naming the resource, not the body", async () => {
   for (const [status, expected] of [
     [403, "permission denied (keyvault)"],
-    [401, "permission denied (keyvault)"],
+    [401, "unauthorized"],
     [404, "not found (keyvault)"],
-    [400, "key vault error 400"],
-    [500, "key vault error 500"],
+    [400, "bad request"],
+    [500, "azure error 500"],
   ]) {
     const { client } = setup([response(status, "private details")]);
-    await assert.rejects(() => client.get(VAULT, { resource: "keyvault", service: "key vault" }), { message: expected });
+    await assert.rejects(() => client.get(VAULT, { resource: "keyvault" }), { message: expected });
   }
 });
 
@@ -144,7 +144,7 @@ test("network and token failures become classes", async () => {
     },
     fetchImpl: async () => response(200, {}),
   });
-  await assert.rejects(() => noToken.get(MGMT), { message: "authentication error" });
+  await assert.rejects(() => noToken.get(MGMT), { message: "cli auth failed" });
 });
 
 test("only the allow-listed Cost Management POST endpoints are accepted", async () => {
@@ -200,14 +200,16 @@ test("getPaged stops at the page cap and reports truncation", async () => {
 });
 
 test("classification helpers cover the error shapes", () => {
-  assert.equal(classifyStatus(429, "r", "s"), "rate limited");
-  assert.equal(classifyError(new AzureRestError("rate limited"), { resource: "r", service: "s" }), "rate limited");
-  assert.equal(classifyError({ statusCode: 403 }, { resource: "cost", service: "s" }), "permission denied (cost)");
-  assert.equal(classifyError({ status: 404 }, { resource: "cost", service: "s" }), "not found (cost)");
-  assert.equal(classifyError(new Error("fetch failed"), { resource: "r", service: "s" }), "network error");
-  assert.equal(classifyError(new Error("Please run 'az login'"), { resource: "r", service: "s" }), "authentication error");
-  assert.equal(classifyError(new Error("whatever leaked"), { resource: "r", service: "svc" }), "svc error");
-  assert.equal(classifyError(undefined, { resource: "r", service: "svc" }), "svc error");
+  assert.equal(classifyStatus(429, "r"), "throttled");
+  assert.equal(classifyError(new AzureRestError("throttled"), { resource: "r" }), "throttled");
+  assert.equal(classifyError({ statusCode: 403 }, { resource: "cost" }), "permission denied (cost)");
+  assert.equal(classifyError({ status: 404 }, { resource: "cost" }), "not found (cost)");
+  assert.equal(classifyError(new Error("fetch failed"), { resource: "r" }), "network error");
+  assert.equal(classifyError(new Error("Please run 'az login'"), { resource: "r" }), "cli auth failed");
+  assert.equal(classifyError(new Error("whatever leaked"), { resource: "r" }), "azure error");
+  assert.equal(classifyError(undefined, { resource: "r" }), "azure error");
+  assert.equal(classifyError({ statusCode: 401 }, {}), "unauthorized");
+  assert.equal(classifyError({ statusCode: 400 }, {}), "bad request");
   assert.equal(isPermissionDenied("permission denied (x)"), true);
   assert.equal(isPermissionDenied("not found (x)"), false);
 });
@@ -219,15 +221,15 @@ test("describeFailure names the missing role only for permission errors", () => 
     role: "Key Vault Reader",
   });
   assert.deepEqual(describeFailure({ statusCode: 403 }, "unmapped"), { errorClass: "permission denied (unmapped)", role: null });
-  assert.deepEqual(describeFailure({ statusCode: 500 }, "cost", { service: "cost management" }), {
-    errorClass: "cost management error 500",
+  assert.deepEqual(describeFailure({ statusCode: 500 }, "cost"), {
+    errorClass: "azure error 500",
     role: null,
   });
   assert.equal(
     failureNote("acme/sub", "key vault x", { errorClass: "permission denied (keyvault)", role: "Key Vault Reader" }),
     "acme/sub: key vault x unavailable: permission denied (keyvault) (missing role: Key Vault Reader)"
   );
-  assert.equal(failureNote("l", "f", { errorClass: "rate limited", role: null }), "l: f unavailable: rate limited");
+  assert.equal(failureNote("l", "f", { errorClass: "throttled", role: null }), "l: f unavailable: throttled");
 });
 
 test("the default sleep waits for Retry-After before retrying", async () => {
@@ -237,4 +239,33 @@ test("the default sleep waits for Retry-After before retrying", async () => {
     fetchImpl: async () => replies.shift(),
   });
   assert.deepEqual((await client.get(MGMT)).body, { ok: true });
+});
+
+test("getPaged follows nextLink only on the same collection path, never a single-secret path", async () => {
+  const single = "https://kv-test.vault.azure.net/secrets/api-key?api-version=2025-07-01";
+  const { client, requests } = setup([response(200, { value: [1], nextLink: single }), response(200, { value: ["leak"] })]);
+  assert.deepEqual((await client.getPaged(VAULT)).items, [1]);
+  assert.equal(requests.length, 1);
+  const sibling = "https://kv-test.vault.azure.net/keys?api-version=2025-07-01";
+  const other = setup([response(200, { value: [1], nextLink: sibling }), response(200, { value: [2] })]);
+  assert.deepEqual((await other.client.getPaged(VAULT)).items, [1]);
+  const skip = `${VAULT}&$skiptoken=abc`;
+  const same = setup([response(200, { value: [1], nextLink: skip.replace("/secrets?", "/SECRETS?") }), response(200, { value: [2] })]);
+  assert.deepEqual((await same.client.getPaged(VAULT)).items, [1, 2]);
+});
+
+test("per-call retry and sleep overrides are honored", async () => {
+  const slept = [];
+  const { client, requests } = setup([response(503, "x")]);
+  await assert.rejects(() => client.get(MGMT, { maxRetries: 0 }), { message: "azure error 503", statusCode: 503 });
+  assert.equal(requests.length, 1);
+  const retrying = setup([response(503, "x"), response(200, {})]);
+  await retrying.client.get(MGMT, { sleep: async (ms) => slept.push(ms) });
+  assert.deepEqual(slept, [1000]);
+  assert.deepEqual(retrying.sleeps, []);
+});
+
+test("a throttled error carries the Retry-After hint for the caller", async () => {
+  const { client } = setup([response(429, "x", { "retry-after": "9" })]);
+  await assert.rejects(() => client.get(MGMT, { maxRetries: 0 }), (error) => error.retryAfterMs === 9000 && error.message === "throttled");
 });

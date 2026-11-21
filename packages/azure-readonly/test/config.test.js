@@ -177,7 +177,13 @@ test("invalid credit configuration fails fast naming the variable", () => {
 });
 
 test("loadSettings defaults the cost tag to project and parses the exclude pattern", () => {
-  assert.deepEqual(loadSettings({}), { costTag: "project", keyVaultExclude: null });
+  const defaults = loadSettings({});
+  assert.equal(defaults.costTag, "project");
+  assert.equal(defaults.costTagExplicit, false);
+  assert.equal(defaults.keyVaultExclude, null);
+  assert.equal(typeof defaults.pacing.sleep, "function");
+  assert.equal(loadSettings({ AZURE_COST_TAG: "project" }).costTagExplicit, true);
+  assert.equal(loadSettings({ AZURE_COST_TAG: " " }).costTagExplicit, false);
   assert.equal(loadSettings({ AZURE_COST_TAG: " team " }).costTag, "team");
   assert.equal(loadSettings({ AZURE_COST_TAG: "  " }).costTag, null);
   const settings = loadSettings({ AZURE_KEYVAULT_EXCLUDE: "^tmp-" });

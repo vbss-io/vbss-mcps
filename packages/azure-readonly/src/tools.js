@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { textResult, errorResult, truncatedResult, withRetry, parseCostResult } from "./util.js";
+import { textResult, failureResult, truncatedResult, withRetry, parseCostResult } from "./util.js";
 import { registerSourceTools } from "./source-tools.js";
 
 async function collectPages(pageable, maxItems = 5000) {
@@ -90,7 +90,7 @@ export function registerTools(server, clientManager, options = {}) {
         }));
         return textResult(result);
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "resourceGraph", "subscriptions");
       }
     }
   );
@@ -118,7 +118,7 @@ export function registerTools(server, clientManager, options = {}) {
           data: result.data,
         });
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "resourceGraph", "resource graph");
       }
     }
   );
@@ -144,7 +144,7 @@ export function registerTools(server, clientManager, options = {}) {
         const result = await resources.resources.getById(resourceId, apiVersion);
         return truncatedResult(result);
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "resourceGraph", "resource");
       }
     }
   );
@@ -167,7 +167,7 @@ export function registerTools(server, clientManager, options = {}) {
         }));
         return textResult(result);
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "resourceGraph", "resource groups");
       }
     }
   );
@@ -217,7 +217,7 @@ export function registerTools(server, clientManager, options = {}) {
         const { columns, rows } = parseCostResult(result);
         return textResult({ columns, row_count: rows.length, rows });
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "cost", "cost management");
       }
     }
   );
@@ -247,7 +247,7 @@ export function registerTools(server, clientManager, options = {}) {
           .slice(0, top);
         return textResult({ timeframe, top_resource_groups: sorted });
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "cost", "cost management");
       }
     }
   );
@@ -277,7 +277,7 @@ export function registerTools(server, clientManager, options = {}) {
           .slice(0, top);
         return textResult({ timeframe, top_services: sorted });
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "cost", "cost management");
       }
     }
   );
@@ -307,7 +307,7 @@ export function registerTools(server, clientManager, options = {}) {
         const { rows } = parseCostResult(result);
         return textResult({ timeframe, granularity: "Daily", row_count: rows.length, rows });
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "cost", "cost management");
       }
     }
   );
@@ -339,7 +339,7 @@ export function registerTools(server, clientManager, options = {}) {
         }
         return textResult(definitions);
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "metrics", "monitor");
       }
     }
   );
@@ -396,7 +396,7 @@ export function registerTools(server, clientManager, options = {}) {
         }));
         return truncatedResult(result);
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "metrics", "monitor");
       }
     }
   );
@@ -439,7 +439,7 @@ export function registerTools(server, clientManager, options = {}) {
         }));
         return textResult(vnets);
       } catch (error) {
-        return errorResult(error.message);
+        return failureResult(error, "resourceGraph", "resource graph");
       }
     }
   );

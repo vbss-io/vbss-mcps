@@ -1,4 +1,19 @@
 import { ClientManager } from "../src/client-manager.js";
+import { createPacing } from "../src/cost-gate.js";
+
+export function fakeClock() {
+  const clock = { at: 0, slept: [] };
+  clock.now = () => clock.at;
+  clock.sleep = async (ms) => {
+    clock.slept.push(ms);
+    clock.at += ms;
+  };
+  return clock;
+}
+
+export function fastSettings(base, clock = fakeClock()) {
+  return { ...base, pacing: createPacing({ now: clock.now, sleep: clock.sleep }) };
+}
 
 export const SUB_A = "11111111-1111-1111-1111-111111111111";
 export const SUB_B = "22222222-2222-2222-2222-222222222222";
