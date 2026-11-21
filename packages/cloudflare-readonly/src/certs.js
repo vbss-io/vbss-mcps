@@ -1,6 +1,8 @@
-import { safeDimension, floorDays } from "./util.js";
+import { floorDays } from "./util.js";
 
 export const CERT_EXPIRING_DAYS = 14;
+
+const TYPE_PATTERN = /^[a-z_]{1,32}$/;
 
 export async function fetchCertificatePacks(client, zoneTag) {
   const result = await client.get(`/zones/${encodeURIComponent(zoneTag)}/ssl/certificate_packs`);
@@ -21,7 +23,7 @@ export function summarizeCertificates(packs, nowMs) {
     if (pack?.status !== undefined && String(pack.status).toLowerCase() !== "active") continue;
     const expiry = packExpiry(pack);
     if (expiry === null) continue;
-    const type = safeDimension(pack.type);
+    const type = TYPE_PATTERN.test(pack.type) ? pack.type : "other";
     const hosts = (Array.isArray(pack.hosts) ? pack.hosts : []).filter((host) => typeof host === "string");
     const current = byType.get(type);
     if (current === undefined || expiry < current.expiry) byType.set(type, { expiry, hosts });

@@ -46,15 +46,18 @@ test("eachDay lists inclusive days and floorDays truncates", () => {
 test("classifyError returns only classes and the resource, never the message", () => {
   const secret = "free text with 10.0.0.1";
   const cases = [
-    [{ status: 401, message: secret }, "permission denied (r)"],
+    [{ status: 400, message: secret }, "bad request (r)"],
+    [{ status: 401, message: secret }, "unauthorized (r)"],
     [{ status: 403, message: secret }, "permission denied (r)"],
     [{ status: 404, message: secret }, "not found (r)"],
     [{ status: 429, message: secret }, "rate limited (r)"],
     [{ status: 502, message: secret }, "cloudflare error 502 (r)"],
     [{ status: null, message: secret }, "network error (r)"],
-    [{ status: 400, message: secret }, "cloudflare error 400 (r)"],
-    [{ status: 200, message: "does not have access to the path" }, "permission denied (r)"],
-    [{ status: 200, message: "unknown field firewallEventsAdaptiveGroups" }, "dataset unavailable (r)"],
+    [{ status: 418, message: secret }, "cloudflare error 418 (r)"],
+    [{ status: 200, detail: "does not have access to the path", message: secret }, "permission denied (r)"],
+    [{ status: 200, detail: "unknown field firewallEventsAdaptiveGroups", message: secret }, "dataset unavailable (r)"],
+    [{ status: 200, errorCount: 3, detail: secret, message: secret }, "graphql error (3)"],
+    [{ status: 200, code: "network", message: secret }, "network error (r)"],
     [{ status: 200, message: secret }, "cloudflare error (r)"],
     [{ status: 200, code: "not_returned", message: secret }, "not found or no access (r)"],
     [undefined, "network error (r)"],

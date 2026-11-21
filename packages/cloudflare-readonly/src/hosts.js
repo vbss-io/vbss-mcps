@@ -1,8 +1,10 @@
 import { CloudflareApiError } from "./client.js";
-import { projectForHost } from "./config.js";
+import { projectForHost, UNMAPPED_PROJECT } from "./config.js";
 import { classifyError, dailyPoints, ratioOf, safeDimension, sumNullable } from "./util.js";
 
 export const HOST_ROW_LIMIT = 10000;
+export const UNMAPPED_HOST_LIMIT = 10;
+export const OTHER_UNMAPPED_HOST = "(other unmapped)";
 export const CACHED_STATUSES = new Set(["hit", "stale", "revalidated", "updating"]);
 
 export const HOST_STATUS_QUERY = `query HostTraffic($zoneTag: string, $from: Date, $to: Date) {
@@ -66,6 +68,22 @@ function hostOf(row) {
   return safeDimension(String(row.dimensions?.clientRequestHTTPHost ?? "").toLowerCase());
 }
 
+export function unmappedHostMapper(rows, hostConfig) {
+  const totals = new Map();
+  for (const row of rows) {
+    if (typeof row.dimensions?.date !== "string") continue;
+    const host = hostOf(row);
+    if (projectForHost(hostConfig, host) !== UNMAPPED_PROJECT) continue;
+    totals.set(host, (totals.get(host) ?? 0) + (Number.isFinite(row.count) ? row.count : 0));
+  }
+  const ranked = [...totals.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+  const kept = new Set(ranked.slice(0, UNMAPPED_HOST_LIMIT).map(([host]) => host));
+  return {
+    unmappedCount: totals.size,
+    map: (host) => (projectForHost(hostConfig, host) === UNMAPPED_PROJECT && !kept.has(host) ? OTHER_UNMAPPED_HOST : host),
+  };
+}
+
 function statusClass(status) {
   if (!Number.isFinite(status)) return null;
   return { four: status >= 400 && status < 500, five: status >= 500 && status < 600, fiftyTwo: status >= 520 && status < 530 };
@@ -80,14 +98,14 @@ function entryFor(map, host, day) {
   return days.get(day);
 }
 
-export function aggregateHostRows(rows) {
+export function aggregateHostRows(rows, mapHost) {
   const hosts = new Map();
   const zoneDays = new Set();
   for (const row of rows) {
     const day = row.dimensions?.date;
     if (typeof day !== "string") continue;
     zoneDays.add(day);
-    const entry = entryFor(hosts, hostOf(row), day);
+    const entry = entryFor(hosts, mapHost(hostOf(row)), day);
     const count = Number.isFinite(row.count) ? row.count : null;
     const klass = statusClass(row.dimensions?.edgeResponseStatus);
     entry.counts.push(count);
@@ -101,14 +119,14 @@ export function aggregateHostRows(rows) {
   return { hosts, zoneDays };
 }
 
-export function aggregateCacheRows(rows) {
+export function aggregateCacheRows(rows, mapHost) {
   const hosts = new Map();
   const zoneDays = new Set();
   for (const row of rows) {
     const day = row.dimensions?.date;
     if (typeof day !== "string") continue;
     zoneDays.add(day);
-    const host = hostOf(row);
+    const host = mapHost(hostOf(row));
     if (!hosts.has(host)) hosts.set(host, new Map());
     const days = hosts.get(host);
     if (!days.has(day)) days.set(day, { total: [], cached: [] });
@@ -142,8 +160,9 @@ function summarize(entry, cacheEntry) {
 const ZERO_DAY = { counts: [0], bytes: [0], visits: [0], four: [0], five: [0], fiftyTwo: [0], classKnown: true };
 
 export function buildHostSeries({ zone, range, today, earliest, hostConfig, traffic }) {
-  const status = aggregateHostRows(traffic.rows);
-  const cache = traffic.cacheRows === null ? null : aggregateCacheRows(traffic.cacheRows);
+  const mapper = unmappedHostMapper(traffic.rows, hostConfig);
+  const status = aggregateHostRows(traffic.rows, mapper.map);
+  const cache = traffic.cacheRows === null ? null : aggregateCacheRows(traffic.cacheRows, mapper.map);
   const truncated = traffic.rows.length >= HOST_ROW_LIMIT || (traffic.cacheRows?.length ?? 0) >= HOST_ROW_LIMIT;
   const series = [];
   for (const host of [...status.hosts.keys()].sort()) {
@@ -167,15 +186,15 @@ export function buildHostSeries({ zone, range, today, earliest, hostConfig, traf
   }
   return {
     series,
-    hostNames: [...status.hosts.keys()].sort(),
-    unmappedHosts: [...status.hosts.keys()].filter((host) => projectForHost(hostConfig, host) === "unmapped").sort(),
+    unmappedCount: mapper.unmappedCount,
     truncated,
   };
 }
 
 export function hostDailyRows(traffic, hostConfig) {
-  const status = aggregateHostRows(traffic.rows);
-  const cache = traffic.cacheRows === null ? null : aggregateCacheRows(traffic.cacheRows);
+  const mapper = unmappedHostMapper(traffic.rows, hostConfig);
+  const status = aggregateHostRows(traffic.rows, mapper.map);
+  const cache = traffic.cacheRows === null ? null : aggregateCacheRows(traffic.cacheRows, mapper.map);
   return [...status.hosts.keys()].sort().map((host) => ({
     host,
     project: projectForHost(hostConfig, host),
@@ -183,5 +202,14 @@ export function hostDailyRows(traffic, hostConfig) {
       date,
       ...summarize(status.hosts.get(host).get(date), cache?.hosts.get(host)?.get(date) ?? null),
     })),
+  }));
+}
+
+export function hostPlaceholderSeries({ zone, range, today, earliest }) {
+  return HOST_METRICS.map((metric) => ({
+    metric: metric.metric,
+    unit: metric.unit,
+    dimensions: { project: zone.project, zone: zone.zoneTag, host: "unknown" },
+    points: dailyPoints(range, { earliest, today }, () => null),
   }));
 }

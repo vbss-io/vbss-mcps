@@ -22,17 +22,33 @@ function assertReadOnly(method, path, body) {
 }
 
 export class CloudflareApiError extends Error {
-  constructor(message, { status = null, code = null, retryAfterMs = null } = {}) {
+  constructor(message, { status = null, code = null, retryAfterMs = null, detail = null, errorCount = null } = {}) {
     super(message);
     this.name = "CloudflareApiError";
     this.status = status;
     this.code = code;
     this.retryAfterMs = retryAfterMs;
+    Object.defineProperty(this, "detail", { value: detail, enumerable: false });
+    this.errorCount = errorCount;
   }
 }
 
 export function isAuthError(error) {
   return error?.status === 401 || error?.status === 403;
+}
+
+const STATUS_CLASSES = { 400: "bad request", 401: "unauthorized", 403: "permission denied", 404: "not found", 429: "rate limited" };
+
+export function resourceOf(path) {
+  if (path === GRAPHQL_PATH) return "graphql";
+  const parts = path.split("/").filter(Boolean);
+  const masked = parts.map((part, index) => (index > 0 && (parts[index - 1] === "zones" || parts[index - 1] === "accounts") ? ":id" : part));
+  return `/${masked.join("/")}`;
+}
+
+function httpClass(status, resource) {
+  const label = STATUS_CLASSES[status];
+  return label ? `${label} (${resource})` : `cloudflare error ${status} (${resource})`;
 }
 
 function describeErrors(errors) {
@@ -57,6 +73,7 @@ export function createClient({ token, restToken = token, fetchImpl = globalThis.
     const bearer = primary || method === "POST" ? token : restToken;
     const headers = { Authorization: `Bearer ${bearer}`, Accept: "application/json" };
     const init = { method, headers, signal: AbortSignal.timeout(timeoutMs) };
+    const resource = resourceOf(path);
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
@@ -65,7 +82,7 @@ export function createClient({ token, restToken = token, fetchImpl = globalThis.
     try {
       response = await fetchImpl(url.toString(), init);
     } catch (error) {
-      throw new CloudflareApiError(`request failed: ${messageOf(error, secrets)}`);
+      throw new CloudflareApiError(`network error (${resource})`, { code: "network", detail: messageOf(error, secrets) });
     }
     let payload = null;
     try {
@@ -75,13 +92,18 @@ export function createClient({ token, restToken = token, fetchImpl = globalThis.
       if (error instanceof SyntaxError) {
         payload = null;
       } else {
-        throw new CloudflareApiError(`failed to read response: ${messageOf(error, secrets)}`, { status: response.status });
+        throw new CloudflareApiError(`network error (${resource})`, {
+          status: response.status,
+          code: "network",
+          detail: messageOf(error, secrets),
+        });
       }
     }
     if (!response.ok) {
       const detail = describeErrors(payload?.errors) ?? (response.statusText || "request failed");
-      throw new CloudflareApiError(`HTTP ${response.status}: ${redact(detail, secrets)}`, {
+      throw new CloudflareApiError(httpClass(response.status, resource), {
         status: response.status,
+        detail: redact(detail, secrets),
         code: firstCode(payload?.errors),
         retryAfterMs: parseRetryAfter(response.headers?.get?.("retry-after")),
       });
@@ -95,9 +117,10 @@ export function createClient({ token, restToken = token, fetchImpl = globalThis.
   async function get(path, query, { primary = false } = {}) {
     const payload = await withRetry(() => send("GET", path, { query, primary }), { sleep });
     if (payload.success === false) {
-      throw new CloudflareApiError(redact(describeErrors(payload.errors) ?? "request was not successful", secrets), {
+      throw new CloudflareApiError(`cloudflare error (${resourceOf(path)})`, {
         status: 200,
         code: firstCode(payload.errors),
+        detail: redact(describeErrors(payload.errors) ?? "request was not successful", secrets),
       });
     }
     return payload.result;
@@ -110,7 +133,12 @@ export function createClient({ token, restToken = token, fetchImpl = globalThis.
     );
     const errors = describeErrors(payload.errors);
     if (errors !== null) {
-      throw new CloudflareApiError(redact(errors, secrets), { status: 200, code: firstCode(payload.errors) });
+      throw new CloudflareApiError(`graphql error (${payload.errors.length})`, {
+        status: 200,
+        code: firstCode(payload.errors),
+        detail: redact(errors, secrets),
+        errorCount: payload.errors.length,
+      });
     }
     return payload.data;
   }

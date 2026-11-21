@@ -87,7 +87,8 @@ test("hosts without a mapping stay in the snapshot under the unmapped project wi
   assert.equal(other.dimensions.project, "unmapped");
   assert.equal(pointsByFrom(other).get("2026-11-16").value, 10);
   assert.equal(pointsByFrom(other).get("2026-11-17").value, 0);
-  assert.ok(snapshot.notes.some((note) => /project unmapped: other\.example\.com/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /1 hosts without a CLOUDFLARE_HOSTS mapping reported under project unmapped/.test(note)));
+  assert.ok(!snapshot.notes.some((note) => /other\.example\.com/.test(note)));
   assert.ok(snapshot.notes.some((note) => /sampled httpRequestsAdaptiveGroups dataset/.test(note)));
 });
 
@@ -119,10 +120,12 @@ test("a range fully outside the adaptive retention skips the adaptive queries wi
   assert.ok(snapshot.notes.some((note) => /security_events range is outside the adaptive retention/.test(note)));
 });
 
-test("empty host rows produce no series and a note instead of zeros", async () => {
+test("empty host rows produce unknown placeholder series and a note instead of zeros", async () => {
   const ctx = hostContext({ hostRows: [], cacheRows: [] });
   const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-16", to: "2026-11-18" }, NOW);
-  assert.ok(!snapshot.series.some((item) => item.metric.startsWith("host_")));
+  const hostSeries = snapshot.series.filter((item) => item.metric.startsWith("host_"));
+  assert.equal(hostSeries.length, 10);
+  assert.ok(hostSeries.every((item) => item.dimensions.host === "unknown" && item.points.every((point) => point.value === null && point.completeness === "unknown")));
   assert.ok(snapshot.notes.some((note) => /no host traffic rows returned/.test(note)));
 });
 
@@ -342,7 +345,8 @@ test("account subscriptions sum the active monthly prices and take the soonest r
   const denied = makeContext(featureRoute({ accountSubscriptions: () => restFail(403, "no", 10000) }), { zones: ONE_ZONE, accountId: ACCOUNT });
   const failed = await collectSourceSnapshot(denied, { from: "2026-11-01", to: "2026-11-18" }, NOW);
   assert.ok(failed.notes.some((note) => /account: cf_account_subscriptions_price_usd unavailable: permission denied \(account subscriptions\)/.test(note)));
-  assert.equal(find(failed, "cf_account_subscriptions_price_usd"), undefined);
+  assert.deepEqual(find(failed, "cf_account_subscriptions_price_usd").points, [{ from: "2026-11-18", to: "2026-11-18", value: null, completeness: "unknown" }]);
+  assert.equal(find(failed, "cf_account_subscription_days_to_renewal").points[0].value, null);
 });
 
 function novemberDays(last = 18) {
@@ -406,14 +410,14 @@ test("R2 cost estimate applies the account-wide free allowance and splits it pro
   const snapshot = await collectSourceSnapshot(r2Context(), { from: "2026-11-01", to: "2026-11-18" }, NOW);
   const cost = (bucket) => find(snapshot, "r2_cost_estimate_usd", { bucket }).points[0];
   const gb = (bucket) => find(snapshot, "r2_storage_gb_month", { bucket }).points[0];
-  assert.ok(Math.abs(gb("media").value - 20) < 1e-9);
-  assert.ok(Math.abs(gb("logs").value - 5) < 1e-9);
-  assert.ok(Math.abs(cost("media").value - 6.3) < 1e-9);
-  assert.ok(Math.abs(cost("logs").value - 1.395) < 1e-9);
+  assert.ok(Math.abs(gb("media").value - 12) < 1e-9);
+  assert.ok(Math.abs(gb("logs").value - 3) < 1e-9);
+  assert.ok(Math.abs(cost("media").value - 6.18) < 1e-9);
+  assert.ok(Math.abs(cost("logs").value - 1.365) < 1e-9);
   assert.equal(cost("media").completeness, "partial");
   assert.deepEqual([cost("media").from, cost("media").to], ["2026-11-01", "2026-11-30"]);
   assert.equal(find(snapshot, "r2_cost_estimate_usd", { bucket: "media" }).unit, "usd");
-  assert.ok(Math.abs(cost("media").value + cost("logs").value - 7.695) < 1e-9);
+  assert.ok(Math.abs(cost("media").value + cost("logs").value - 7.545) < 1e-9);
   assert.ok(snapshot.notes.some((note) => /r2_cost_estimate_usd is an estimate from https:\/\/developers\.cloudflare\.com\/r2\/pricing\/ \(checked 2026-11-20\)/.test(note)));
 });
 
@@ -446,11 +450,11 @@ test("a missing storage day makes the estimate unknown instead of zero", async (
   assert.deepEqual([missingDay.value, missingDay.completeness], [null, "unknown"]);
 });
 
-test("today without a storage row is left out of the month average", async () => {
+test("today without a storage row is left out of the accrued month storage", async () => {
   const data = r2Data();
   data.r2Storage = data.r2Storage.filter((row) => !row.dimensions.datetime.startsWith("2026-11-18"));
   const snapshot = await collectSourceSnapshot(r2Context(data), { from: "2026-11-01", to: "2026-11-18" }, NOW);
-  assert.ok(Math.abs(find(snapshot, "r2_storage_gb_month", { bucket: "media" }).points[0].value - 20) < 1e-9);
+  assert.ok(Math.abs(find(snapshot, "r2_storage_gb_month", { bucket: "media" }).points[0].value - (20 * 17) / 30) < 1e-9);
 });
 
 test("R2 operations outside Class A, Class B and the free list make the estimate partial with a note", async () => {
@@ -497,8 +501,20 @@ test("R2 reports an account not returned, no buckets and future months without i
   const missing = r2Context({ r2Storage: () => json({ data: { viewer: { accounts: [] } } }), r2Operations: [], r2Bandwidth: [] });
   const snapshot = await collectSourceSnapshot(missing, { from: "2026-11-01", to: "2026-11-18" }, NOW);
   assert.ok(snapshot.notes.some((note) => /not found or no access \(r2 storage\)/.test(note)));
-  assert.ok(snapshot.notes.some((note) => /r2: no bucket data returned/.test(note)));
-  assert.ok(!snapshot.series.some((item) => item.metric.startsWith("r2_")));
+  const placeholders = snapshot.series.filter((item) => item.metric.startsWith("r2_"));
+  assert.equal(placeholders.length, 8);
+  assert.ok(placeholders.every((item) => item.dimensions.bucket === "media" && item.dimensions.project === "alpha"));
+  assert.ok(placeholders.every((item) => item.points.every((point) => point.value === null && point.completeness === "unknown")));
+  assertSnapshotShape(snapshot);
+  const unmappedPlaceholders = await collectSourceSnapshot(
+    r2Context({ r2Storage: () => restFail(403, "no", 10000), r2Operations: [], r2Bandwidth: [] }, { r2Buckets: [] }),
+    { from: "2026-11-01", to: "2026-11-18" },
+    NOW
+  );
+  assert.ok(unmappedPlaceholders.series.filter((item) => item.metric.startsWith("r2_")).every((item) => item.dimensions.bucket === "unknown" && item.dimensions.project === "unmapped"));
+  const empty = await collectSourceSnapshot(r2Context({ r2Storage: [], r2Operations: [], r2Bandwidth: [] }), { from: "2026-11-01", to: "2026-11-18" }, NOW);
+  assert.ok(empty.notes.some((note) => /r2: no bucket data returned/.test(note)));
+  assert.ok(!empty.series.some((item) => item.metric.startsWith("r2_")));
   const future = r2Context({ r2Storage: [], r2Operations: [], r2Bandwidth: [] });
   const later = await collectSourceSnapshot(future, { from: "2026-12-01", to: "2026-12-31" }, NOW);
   assert.ok(!later.series.some((item) => item.metric.startsWith("r2_")));

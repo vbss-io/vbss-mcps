@@ -154,7 +154,7 @@ test("source_health fails and skips the zones when the REST token is rejected", 
   const health = await collectSourceHealth(ctx, NOW);
   assert.equal(health.ok, false);
   assert.equal(health.credential.state, "unknown");
-  assert.match(health.problems.join("|"), /restToken verification failed: HTTP 403/);
+  assert.match(health.problems.join("|"), /restToken verification failed: permission denied \(\/user\/tokens\/verify\)/);
   assert.equal(health.details[`zone.${ZONE_A}.reachable`], false);
   assert.ok(!JSON.stringify(health).includes(REST_TOKEN));
   const expired = makeContext(featureRoute({ verify: (call) => (call.headers.Authorization.includes("rest-token") ? restOk({ status: "expired" }) : restOk({ status: "active" })) }), {

@@ -97,7 +97,7 @@ test("source_health maps token statuses and auth failures to credential states",
   const unknownError = makeContext(() => restFail(401, "Invalid API Token", 1000));
   const e = await collectSourceHealth(unknownError, NOW);
   assert.equal(e.credential.state, "unknown");
-  assert.match(e.problems[0], /token verification failed: HTTP 401/);
+  assert.match(e.problems[0], /token verification failed: unauthorized \(\/user\/tokens\/verify\)/);
   assert.equal(ctxCalls(unknownError, "/zones/"), 0);
 
   const serverError = makeContext(() => restFail(500, "boom", 1));
@@ -198,7 +198,7 @@ test("source_snapshot never reports zero for months that failed or came back emp
       [100, "partial"],
     ]
   );
-  assert.ok(snapshot.notes.some((note) => /analytics query failed for 2026-09: retention exceeded/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /analytics query failed for 2026-09: graphql error \(1\)/.test(note)));
   assert.ok(snapshot.notes.some((note) => /no analytics rows returned for 2026-10/.test(note)));
 });
 
@@ -269,9 +269,9 @@ function leakyBody(call) {
 test("a body read failure never leaks the token into snapshot notes or health details", async () => {
   const context = makeContext(leakyBody);
   const snapshot = await collectSourceSnapshot(context, { from: "2026-11-01", to: "2026-11-18" }, NOW);
-  assert.ok(snapshot.notes.some((note) => /failed to read response/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /network error \(graphql\)/.test(note)));
   assert.ok(!JSON.stringify(snapshot).includes(TOKEN));
   const health = await collectSourceHealth(makeContext(leakyBody), NOW);
-  assert.ok(JSON.stringify(health.details).includes("failed to read response"));
+  assert.ok(JSON.stringify(health.details).includes("network error (graphql)"));
   assert.ok(!JSON.stringify(health).includes(TOKEN));
 });

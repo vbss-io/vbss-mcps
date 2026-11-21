@@ -8,9 +8,9 @@ import {
 } from "./billing.js";
 import { CERT_EXPIRING_DAYS, fetchCertificatePacks, soonestDays, summarizeCertificates } from "./certs.js";
 import { fetchTraffic, fetchZone, TRAFFIC_FIELDS, TRAFFIC_METRICS } from "./cloudflare.js";
-import { buildHostSeries, fetchHostTraffic, HOST_METRICS } from "./hosts.js";
+import { buildHostSeries, fetchHostTraffic, HOST_METRICS, hostPlaceholderSeries, OTHER_UNMAPPED_HOST, UNMAPPED_HOST_LIMIT } from "./hosts.js";
 import { buildR2Series, fetchR2, fetchR2Rows, R2_DATASETS, R2_PRICING } from "./r2.js";
-import { buildSecuritySeries, fetchSecurityEvents } from "./security.js";
+import { buildSecuritySeries, fetchSecurityEvents, securityPlaceholderSeries } from "./security.js";
 import {
   adaptiveWindow,
   addDays,
@@ -20,6 +20,7 @@ import {
   monthWindows,
   parseRange,
   ratioOf,
+  safeDimension,
   sumNullable,
 } from "./util.js";
 
@@ -32,6 +33,13 @@ const CREDENTIAL_RANK = { valid: 0, expiring: 1, unknown: 2, expired: 3 };
 const HOST_SERIES_NAMES = HOST_METRICS.map((metric) => metric.metric).join(",");
 const R2_SERIES_NAMES =
   "r2_storage_bytes,r2_objects,r2_class_a_ops,r2_class_b_ops,r2_bytes_downloaded,r2_bytes_uploaded,r2_storage_gb_month,r2_cost_estimate_usd";
+
+const KNOWN_TOKEN_STATUSES = new Set(["active", "disabled", "expired"]);
+
+function knownStatus(value) {
+  const text = String(value).toLowerCase();
+  return KNOWN_TOKEN_STATUSES.has(text) ? text : "other";
+}
 
 function verifyPath(config) {
   return config.accountId === null ? "/user/tokens/verify" : `/accounts/${encodeURIComponent(config.accountId)}/tokens/verify`;
@@ -58,15 +66,16 @@ async function verifyToken(client, config, now, { primary, label }) {
   try {
     const result = await client.get(verifyPath(config), undefined, { primary });
     credential = credentialFromVerify(result, now);
-    details[`${label}.status`] = result?.status ?? null;
+    const status = result?.status === undefined || result?.status === null ? null : knownStatus(result.status);
+    details[`${label}.status`] = status;
     if (credential.state !== "valid" && credential.state !== "expiring") {
-      problems.push(`${label} verification returned status "${result?.status ?? "unknown"}"`);
+      problems.push(`${label} verification returned status "${status ?? "unknown"}"`);
     }
   } catch (error) {
     const message = messageOf(error, secrets);
     details[`${label}.error`] = message;
     problems.push(`${label} verification failed: ${message}`);
-    if (isAuthError(error) && EXPIRED_PATTERN.test(message)) credential = { state: "expired", expiresAt: null };
+    if (isAuthError(error) && EXPIRED_PATTERN.test(String(error.detail ?? ""))) credential = { state: "expired", expiresAt: null };
   }
   const ok = credential.state === "valid" || credential.state === "expiring";
   details[`${label}.ok`] = ok;
@@ -88,7 +97,7 @@ async function checkZone(client, zone, today, secrets) {
     const info = await fetchZone(client, zone.zoneTag);
     facts[`${prefix}.reachable`] = true;
     facts[`${prefix}.name`] = info.name;
-    facts[`${prefix}.status`] = info.status;
+    facts[`${prefix}.status`] = info.status === null ? null : safeDimension(String(info.status));
   } catch (error) {
     facts[`${prefix}.reachable`] = false;
     facts[`${prefix}.error`] = messageOf(error, secrets);
@@ -300,17 +309,21 @@ async function zoneFeatureSeries({ client, config, zone, range, today, now, note
 
   if (config.hosts.length > 0) {
     if (window.query === null) {
-      notes.push(`${label}: host traffic range is outside the adaptive retention (since ${earliest}), nothing to report`);
+      notes.push(`${label}: host traffic range is outside the adaptive retention (since ${earliest}), reported as unknown`);
+      series.push(...hostPlaceholderSeries({ zone, range, today, earliest }));
     } else {
       try {
         const traffic = await fetchHostTraffic(client, zone.zoneTag, window.query.from, window.query.to);
         if (traffic.rows.length === 0) {
           notes.push(`${label}: no host traffic rows returned for ${window.query.from}..${window.query.to}, reported as unknown`);
+          series.push(...hostPlaceholderSeries({ zone, range, today, earliest }));
         }
         const built = buildHostSeries({ zone, range, today, earliest, hostConfig: config.hosts, traffic });
         series.push(...built.series);
-        if (built.unmappedHosts.length > 0) {
-          notes.push(`${label}: hosts without a CLOUDFLARE_HOSTS mapping reported under project unmapped: ${built.unmappedHosts.join(", ")}`);
+        if (built.unmappedCount > 0) {
+          notes.push(
+            `${label}: ${built.unmappedCount} hosts without a CLOUDFLARE_HOSTS mapping reported under project unmapped (top ${UNMAPPED_HOST_LIMIT} by requests keep their host, the rest are aggregated as ${OTHER_UNMAPPED_HOST})`
+          );
         }
         if (built.truncated) notes.push(`${label}: host traffic reached the row limit, values are partial`);
         if (traffic.cacheProblem !== null) {
@@ -318,12 +331,14 @@ async function zoneFeatureSeries({ client, config, zone, range, today, now, note
         }
       } catch (error) {
         notes.push(unavailableNote(label, HOST_SERIES_NAMES, error, "httpRequestsAdaptiveGroups"));
+        series.push(...hostPlaceholderSeries({ zone, range, today, earliest }));
       }
     }
   }
 
   if (window.query === null) {
-    notes.push(`${label}: security_events range is outside the adaptive retention (since ${earliest}), nothing to report`);
+    notes.push(`${label}: security_events range is outside the adaptive retention (since ${earliest}), reported as unknown`);
+    series.push(...securityPlaceholderSeries({ zone, range, today, earliest }));
   } else {
     try {
       const rows = await fetchSecurityEvents(client, zone.zoneTag, window.query.from, window.query.to);
@@ -333,6 +348,7 @@ async function zoneFeatureSeries({ client, config, zone, range, today, now, note
       if (built.truncated) notes.push(`${label}: security events reached the row limit, values are partial`);
     } catch (error) {
       notes.push(unavailableNote(label, "security_events", error, "firewallEventsAdaptiveGroups"));
+      series.push(...securityPlaceholderSeries({ zone, range, today, earliest }));
     }
   }
 
@@ -382,6 +398,9 @@ async function accountFeatureSeries({ client, config, range, today, now, notes }
   for (const month of r2.months.values()) {
     for (const [dataset, state] of Object.entries(month.datasets)) {
       if (state.problem !== null) notes.push(`r2: ${dataset} ${month.key} unavailable: ${state.problem}`);
+      if (state.truncatedDays.size > 0) {
+        notes.push(`r2: ${dataset} ${month.key} reached the row limit on ${state.truncatedDays.size} days, those values are partial`);
+      }
     }
   }
   if (r2.iaProblem !== null) notes.push(`r2: infrequent access detection unavailable: ${r2.iaProblem}`);
@@ -416,6 +435,9 @@ async function accountFeatureSeries({ client, config, range, today, now, notes }
       });
     } catch (error) {
       notes.push(unavailableNote("account", "cf_account_subscriptions_price_usd", error, "account subscriptions"));
+      for (const [metric, unit] of [["cf_account_subscriptions_price_usd", "usd"], ["cf_account_subscription_days_to_renewal", "days"]]) {
+        series.push({ metric, unit, dimensions: { project: ACCOUNT_PROJECT }, points: pointInTime(today, null) });
+      }
     }
   }
   return series;

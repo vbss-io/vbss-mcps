@@ -55,7 +55,7 @@ test("list_zones returns only configured zones and reports a failing zone inline
   assert.equal(zones.length, 2);
   assert.deepEqual(zones[0], { zoneTag: ZONE_A, project: "alpha", name: "example.test", status: "active", plan: "Free" });
   assert.equal(zones[1].project, "beta");
-  assert.match(zones[1].error, /HTTP 403/);
+  assert.equal(zones[1].error, "permission denied (/zones/:id)");
   assert.ok(!result.content[0].text.includes(TOKEN));
   assert.deepEqual(ctx.calls.map((call) => call.path), [`/zones/${ZONE_A}`, `/zones/${ZONE_B}`]);
 });
@@ -93,13 +93,13 @@ test("zone_traffic surfaces partial failures as notes and total failure as a red
   );
   const output = parseText(await partial.server.call("zone_traffic", { zone: ZONE_A, from: "2026-10-01", to: "2026-11-18" }));
   assert.equal(output.dayCount, 1);
-  assert.match(output.notes[0], /analytics query failed for 2026-10: window rejected/);
+  assert.match(output.notes[0], /analytics query failed for 2026-10: graphql error \(1\)/);
 
   const failing = register(() => restFail(401, `Bearer ${TOKEN} rejected`, 1000));
   const result = await failing.server.call("zone_traffic", { zone: ZONE_A, from: "2026-10-01", to: "2026-10-31" });
   assert.equal(result.isError, true);
   assert.ok(!result.content[0].text.includes(TOKEN));
-  assert.match(result.content[0].text, /HTTP 401/);
+  assert.match(result.content[0].text, /unauthorized \(graphql\)/);
 });
 
 test("source_health and source_snapshot tools return contract documents", async () => {

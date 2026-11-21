@@ -58,3 +58,14 @@ export function buildSecuritySeries({ zone, range, today, earliest, rows }) {
   });
   return { series, truncated };
 }
+
+export function securityPlaceholderSeries({ zone, range, today, earliest }) {
+  return [
+    {
+      metric: "security_events",
+      unit: "events",
+      dimensions: { project: zone.project, zone: zone.zoneTag, action: "unknown", source: "unknown" },
+      points: dailyPoints(range, { earliest, today }, () => null),
+    },
+  ];
+}

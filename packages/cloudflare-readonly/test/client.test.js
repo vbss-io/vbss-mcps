@@ -78,7 +78,8 @@ test("auth failure becomes an auth error and the token is redacted from the mess
     assert.equal(isAuthError(error), true);
     assert.equal(error.code, 1000);
     assert.ok(!error.message.includes(TOKEN));
-    assert.match(error.message, /HTTP 401/);
+    assert.equal(error.message, "unauthorized (/user/tokens/verify)");
+    assert.ok(!JSON.stringify(error).includes("Invalid token"));
     return true;
   });
 });
@@ -93,16 +94,17 @@ test("network failures are wrapped and redacted", async () => {
   await assert.rejects(client.get("/zones/z1"), (error) => {
     assert.ok(error instanceof CloudflareApiError);
     assert.ok(!error.message.includes(TOKEN));
-    assert.match(error.message, /request failed/);
+    assert.equal(error.message, "network error (/zones/:id)");
+    assert.equal(error.code, "network");
     return true;
   });
 });
 
 test("non-ok responses without a JSON body use the status text", async () => {
   const { client } = build(() => new Response("<html>bad gateway</html>", { status: 502, statusText: "Bad Gateway" }));
-  await assert.rejects(client.get("/zones/z1"), /HTTP 502: Bad Gateway/);
+  await assert.rejects(client.get("/zones/z1"), /cloudflare error 502 \(\/zones\/:id\)$/);
   const empty = build(() => new Response("", { status: 500 }));
-  await assert.rejects(empty.client.get("/zones/z1"), /HTTP 500: request failed/);
+  await assert.rejects(empty.client.get("/zones/z1"), /cloudflare error 500/);
 });
 
 test("ok responses that are not JSON fail", async () => {
@@ -114,17 +116,19 @@ test("ok responses that are not JSON fail", async () => {
 
 test("success false on a 200 response and graphql errors are raised", async () => {
   const failing = build(() => json({ success: false, errors: [{ code: 7003, message: "no route" }] }));
-  await assert.rejects(failing.client.get("/nope"), (error) => error.code === 7003 && /no route/.test(error.message));
+  await assert.rejects(failing.client.get("/nope"), (error) => error.code === 7003 && error.message === "cloudflare error (/nope)" && !/no route/.test(error.message));
   const noMessage = build(() => json({ success: false }));
-  await assert.rejects(noMessage.client.get("/nope"), /request was not successful/);
+  await assert.rejects(noMessage.client.get("/nope"), /cloudflare error \(\/nope\)/);
   const gql = build(() => json({ data: null, errors: [{ message: `not authorized ${TOKEN}`, extensions: { code: "authz" } }] }));
   await assert.rejects(gql.client.graphql("query { a }", {}), (error) => {
     assert.equal(error.code, "authz");
+    assert.equal(error.message, "graphql error (1)");
     assert.ok(!error.message.includes(TOKEN));
+    assert.ok(!String(error.detail).includes(TOKEN));
     return true;
   });
   const bare = build(() => json({ data: null, errors: ["plain failure"] }));
-  await assert.rejects(bare.client.graphql("query { a }", {}), /plain failure/);
+  await assert.rejects(bare.client.graphql("query { a }", {}), /graphql error \(1\)/);
 });
 
 test("isAuthError only matches 401 and 403", () => {
@@ -150,7 +154,7 @@ test("an error thrown while reading the response body is wrapped and redacted", 
   await assert.rejects(client.get("/zones/z1"), (error) => {
     assert.ok(error instanceof CloudflareApiError);
     assert.ok(!error.message.includes(TOKEN));
-    assert.match(error.message, /failed to read response/);
+    assert.equal(error.message, "network error (/zones/:id)");
     assert.equal(error.status, 200);
     return true;
   });

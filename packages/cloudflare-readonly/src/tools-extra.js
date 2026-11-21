@@ -91,8 +91,12 @@ export function registerExtraTools(server, { client, config, now, failure }) {
         const built = buildR2Series({ range, today: today(), bucketConfig: config.r2Buckets, r2 });
         const problems = [...r2.months.values()].flatMap((month) =>
           Object.entries(month.datasets)
-            .filter(([, state]) => state.problem !== null)
-            .map(([name, state]) => `${month.key} ${name}: ${state.problem}`)
+            .filter(([, state]) => state.problem !== null || state.truncatedDays.size > 0)
+            .map(([name, state]) =>
+              state.problem !== null
+                ? `${month.key} ${name}: ${state.problem}`
+                : `${month.key} ${name}: row limit reached on ${state.truncatedDays.size} days, values are partial`
+            )
         );
         return truncatedResult({
           from: range.from,

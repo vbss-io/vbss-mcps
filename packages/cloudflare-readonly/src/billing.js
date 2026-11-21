@@ -1,5 +1,6 @@
 import { floorDays, sumNullable } from "./util.js";
 
+const PLAN_PATTERN = /^[A-Za-z][A-Za-z ]{0,39}$/;
 const MONTHS_PER_FREQUENCY = { monthly: 1, quarterly: 3, yearly: 12, annually: 12, annual: 12 };
 const INACTIVE_STATES = new Set(["cancelled", "canceled", "expired", "failed"]);
 
@@ -33,7 +34,7 @@ export function describeSubscription(subscription, nowMs) {
   const renewal = Date.parse(subscription.current_period_end);
   const planName = subscription.rate_plan?.public_name ?? subscription.rate_plan?.id ?? null;
   return {
-    planName: typeof planName === "string" ? planName : null,
+    planName: typeof planName === "string" && PLAN_PATTERN.test(planName) ? planName : null,
     monthlyUsd,
     daysToRenewal: Number.isFinite(renewal) ? floorDays(nowMs, renewal) : null,
     state: typeof subscription.state === "string" ? subscription.state : null,

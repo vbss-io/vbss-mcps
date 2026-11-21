@@ -48,7 +48,8 @@ export const CLASS_B_ACTIONS = new Set([
 
 export const FREE_ACTIONS = new Set(["DeleteObject", "DeleteBucket", "AbortMultipartUpload"]);
 
-const ROW_LIMIT = 10000;
+export const R2_ROW_LIMIT = 10000;
+const ROW_LIMIT = R2_ROW_LIMIT;
 
 const DATASETS = {
   storage: `query R2Storage($accountTag: string, $from: Time, $to: Time) {
@@ -95,7 +96,21 @@ export async function fetchR2Rows(client, accountId, dataset, from, to) {
   if (!account) {
     throw new CloudflareApiError("account not returned by the analytics API", { status: 200, code: "not_returned" });
   }
-  return account.rows ?? [];
+  const rows = account.rows ?? [];
+  return { rows, truncated: rows.length >= ROW_LIMIT };
+}
+
+async function fetchDataset(client, accountId, dataset, from, to) {
+  const month = await fetchR2Rows(client, accountId, dataset, from, to);
+  if (!month.truncated) return { rows: month.rows, truncatedDays: new Set() };
+  const rows = [];
+  const truncatedDays = new Set();
+  for (const day of eachDay(from, to)) {
+    const result = await fetchR2Rows(client, accountId, dataset, day, day);
+    rows.push(...result.rows);
+    if (result.truncated) truncatedDays.add(day);
+  }
+  return { rows, truncatedDays };
 }
 
 function hasPositive(value, key) {
@@ -123,13 +138,14 @@ export async function fetchR2(client, accountId, windows, today) {
     const to = window.monthEnd < today ? window.monthEnd : today;
     for (const dataset of R2_DATASETS) {
       if (window.monthStart > today) {
-        month.datasets[dataset] = { problem: null, rows: null };
+        month.datasets[dataset] = { problem: null, rows: null, truncatedDays: new Set() };
         continue;
       }
       try {
-        month.datasets[dataset] = { problem: null, rows: await fetchR2Rows(client, accountId, dataset, window.monthStart, to) };
+        const fetched = await fetchDataset(client, accountId, dataset, window.monthStart, to);
+        month.datasets[dataset] = { problem: null, ...fetched };
       } catch (error) {
-        month.datasets[dataset] = { problem: classifyError(error, `r2 ${dataset}`), rows: null };
+        month.datasets[dataset] = { problem: classifyError(error, `r2 ${dataset}`), rows: null, truncatedDays: new Set() };
       }
     }
   }
@@ -218,18 +234,18 @@ export function bucketDay(indexes, bucket, day, kind) {
     if (datasetState(month, "storage", index) !== "rows") return null;
     const row = index.storage.get(key);
     if (row === undefined) return null;
-    return { value: kind === "storage" ? row.payload : row.objects, partial: false };
+    return { value: kind === "storage" ? row.payload : row.objects, partial: month.datasets.storage.truncatedDays.has(day) };
   }
   if (kind === "classA" || kind === "classB") {
     if (datasetState(month, "operations", index) === "unknown") return null;
     const row = index.operations.get(key);
     const values = row === undefined ? [] : kind === "classA" ? row.a : row.b;
-    return { value: sumNullable(values), partial: index.unclassified.size > 0 };
+    return { value: sumNullable(values), partial: index.unclassified.size > 0 || month.datasets.operations.truncatedDays.has(day) };
   }
   if (datasetState(month, "bandwidth", index) === "unknown") return null;
   const row = index.bandwidth.get(key);
   const values = row === undefined ? [] : kind === "downloaded" ? row.down : row.up;
-  return { value: sumNullable(values), partial: false };
+  return { value: sumNullable(values), partial: month.datasets.bandwidth.truncatedDays.has(day) };
 }
 
 export const R2_DAILY_METRICS = [
@@ -248,6 +264,7 @@ export function estimateMonth({ entry, today, iaDetected }) {
   if (last === today && !index.storageDays.has(today)) last = addDays(today, -1);
   if (last < month.monthStart) return null;
   const days = eachDay(month.monthStart, last);
+  const daysInMonth = Number(month.monthEnd.slice(8, 10));
   const ready = datasetState(month, "storage", index) === "rows" && datasetState(month, "operations", index) !== "unknown";
   if (!ready || days.some((day) => !index.storageDays.has(day))) return null;
   const usages = new Map();
@@ -255,7 +272,7 @@ export function estimateMonth({ entry, today, iaDetected }) {
     const bytes = sumNullable(days.map((day) => (index.storage.has(`${bucket}|${day}`) ? index.storage.get(`${bucket}|${day}`).payload : 0)));
     const classes = (name) => sumNullable(days.flatMap((day) => index.operations.get(`${bucket}|${day}`)?.[name] ?? []));
     usages.set(bucket, {
-      gbMonth: bytes === null ? null : bytes / days.length / R2_PRICING.bytesPerGb,
+      gbMonth: bytes === null ? null : bytes / daysInMonth / R2_PRICING.bytesPerGb,
       a: classes("a"),
       b: classes("b"),
     });
@@ -288,7 +305,11 @@ export function estimateMonth({ entry, today, iaDetected }) {
     totalGbMonth: total.gbMonth,
     totalCostUsd: cost.storage + cost.a + cost.b,
     days: days.length,
-    partial: month.monthEnd >= today || iaDetected === true || index.unclassified.size > 0,
+    partial:
+      month.monthEnd >= today ||
+      iaDetected === true ||
+      index.unclassified.size > 0 ||
+      Object.values(month.datasets).some((state) => state.truncatedDays.size > 0),
   };
 }
 
@@ -299,6 +320,10 @@ export function buildR2Series({ range, today, bucketConfig, r2 }) {
   for (const { index } of indexes.values()) {
     for (const bucket of index.buckets) buckets.add(bucket);
     for (const name of index.unclassified) unclassified.add(name);
+  }
+  const hasProblem = [...r2.months.values()].some((month) => Object.values(month.datasets).some((state) => state.problem !== null));
+  if (buckets.size === 0 && hasProblem) {
+    for (const name of bucketConfig.length > 0 ? bucketConfig.map((item) => item.bucket) : ["unknown"]) buckets.add(name);
   }
   const estimates = new Map(
     [...indexes].map(([key, entry]) => [key, estimateMonth({ entry, today, iaDetected: r2.iaDetected })])

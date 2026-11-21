@@ -157,15 +157,17 @@ const GRAPHQL_UNAVAILABLE_PATTERN = /unknown field|cannot query|no such|not enab
 export function classifyError(error, resource) {
   const status = error?.status ?? null;
   if (error?.code === "not_returned") return `not found or no access (${resource})`;
-  if (status === 401 || status === 403) return `permission denied (${resource})`;
+  if (error?.code === "network" || status === null) return `network error (${resource})`;
+  if (status === 400) return `bad request (${resource})`;
+  if (status === 401) return `unauthorized (${resource})`;
+  if (status === 403) return `permission denied (${resource})`;
   if (status === 404) return `not found (${resource})`;
   if (status === 429) return `rate limited (${resource})`;
-  if (status === null) return `network error (${resource})`;
-  if (status >= 500) return `cloudflare error ${status} (${resource})`;
   if (status === 200) {
-    const message = String(error?.message ?? "");
-    if (GRAPHQL_PERMISSION_PATTERN.test(message)) return `permission denied (${resource})`;
-    if (GRAPHQL_UNAVAILABLE_PATTERN.test(message)) return `dataset unavailable (${resource})`;
+    const detail = String(error?.detail ?? "");
+    if (GRAPHQL_PERMISSION_PATTERN.test(detail)) return `permission denied (${resource})`;
+    if (GRAPHQL_UNAVAILABLE_PATTERN.test(detail)) return `dataset unavailable (${resource})`;
+    if (Number.isFinite(error?.errorCount)) return `graphql error (${error.errorCount})`;
     return `cloudflare error (${resource})`;
   }
   return `cloudflare error ${status} (${resource})`;
