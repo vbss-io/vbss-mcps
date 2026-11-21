@@ -175,3 +175,13 @@ test("the default clock and the default https transport are wired", async () => 
   assert.equal(result.ok, true);
   assert.equal(typeof createProbe(), "function");
 });
+
+test("a certificate with 12 hours left reports the exact expiry instant and 0 floored days", async () => {
+  const start = makeClock().now();
+  const validTo = new Date(start + 12 * 3600000).toUTCString();
+  const { probe } = setup(() => ({ status: 200, cert: { valid_to: validTo } }));
+  const result = await probe(makeTarget(), { timeoutMs: 1000 });
+  assert.equal(result.ok, true);
+  assert.equal(result.tlsDaysToExpiry, 0);
+  assert.equal(result.tlsExpiresAt, new Date(start + 12 * 3600000).toISOString());
+});

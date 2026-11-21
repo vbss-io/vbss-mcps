@@ -16,22 +16,35 @@ const METRICS = [
   { metric: "tls_days_to_expiry", unit: "days", field: "tls_days_to_expiry" },
 ];
 
-function credentialOf(checks) {
-  const known = checks.filter((check) => typeof check.tlsDaysToExpiry === "number" && typeof check.tlsExpiresAt === "string");
+const EXPIRING_MS = EXPIRING_DAYS * 86400000;
+
+function expiryMs(check) {
+  const time = typeof check.tlsExpiresAt === "string" ? Date.parse(check.tlsExpiresAt) : Number.NaN;
+  return Number.isNaN(time) ? null : time;
+}
+
+function credentialOf(checks, nowMs) {
+  const known = checks.filter((check) => expiryMs(check) !== null);
   if (known.length === 0) return { state: "unknown", expiresAt: null };
-  const soonest = known.reduce((min, check) => (check.tlsExpiresAt < min.tlsExpiresAt ? check : min));
-  if (soonest.tlsDaysToExpiry <= 0) return { state: "expired", expiresAt: soonest.tlsExpiresAt };
-  if (soonest.tlsDaysToExpiry <= EXPIRING_DAYS) return { state: "expiring", expiresAt: soonest.tlsExpiresAt };
+  const soonest = known.reduce((min, check) => (expiryMs(check) < expiryMs(min) ? check : min));
+  const remaining = expiryMs(soonest) - nowMs;
+  if (remaining <= 0) return { state: "expired", expiresAt: soonest.tlsExpiresAt };
+  if (remaining <= EXPIRING_MS) return { state: "expiring", expiresAt: soonest.tlsExpiresAt };
   return { state: "valid", expiresAt: soonest.tlsExpiresAt };
 }
 
-function targetProblems(target, check, recorded) {
+function targetProblems(target, check, recorded, nowMs) {
   const problems = [];
-  if (!check.ok) problems.push(`${target.name}/${target.project}: check failed (${check.errorClass ?? "unknown"})`);
-  if (typeof check.tlsDaysToExpiry === "number" && check.tlsDaysToExpiry <= EXPIRING_DAYS) {
-    problems.push(`${target.name}/${target.project}: certificate expires in ${check.tlsDaysToExpiry} days`);
+  const label = `${target.name}/${target.project}`;
+  if (!check.ok) problems.push(`${label}: check failed (${check.errorClass ?? "unknown"})`);
+  const expiry = expiryMs(check);
+  if (expiry !== null && expiry - nowMs <= EXPIRING_MS) {
+    const days = Math.max(0, Math.floor((expiry - nowMs) / 86400000));
+    problems.push(
+      expiry <= nowMs ? `${label}: certificate expired` : `${label}: certificate expires in ${days} days`
+    );
   }
-  if (!recorded) problems.push(`${target.name}/${target.project}: result could not be stored in the state directory`);
+  if (!recorded) problems.push(`${label}: result could not be stored in the state directory`);
   return problems;
 }
 
@@ -50,14 +63,14 @@ export async function collectSourceHealth({ service, config }, now = new Date())
     details[`${prefix}.tlsDaysToExpiry`] = check.tlsDaysToExpiry ?? null;
     details[`${prefix}.lastCheckAt`] = check.at;
     details[`${prefix}.refreshed`] = refreshed;
-    problems.push(...targetProblems(target, check, recorded));
+    problems.push(...targetProblems(target, check, recorded, now.getTime()));
     if (latestDataAt === null || check.at > latestDataAt) latestDataAt = check.at;
   });
   return {
     contractVersion: CONTRACT_VERSION,
     ok: problems.length === 0,
     checkedAt: now.toISOString(),
-    credential: credentialOf(results.map((result) => result.check)),
+    credential: credentialOf(results.map((result) => result.check), now.getTime()),
     coverage: { from: null, to: null },
     latestDataAt,
     details,

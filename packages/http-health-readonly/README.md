@@ -84,7 +84,7 @@ Configuração inválida encerra na partida com a mensagem do campo e do número
 `source_health`:
 
 - `ok` é `true` quando todos os alvos passaram, nenhum certificado vence em até 14 dias e todos os resultados foram gravados.
-- `credential`: o certificado faz o papel de credencial. `valid` (o mais próximo de vencer tem mais de 14 dias), `expiring` (até 14 dias), `expired` (0 ou menos) e `unknown` (nenhum certificado lido). `expiresAt` é o vencimento mais próximo.
+- `credential`: o certificado faz o papel de credencial. o estado vem do instante de vencimento do certificado (`tlsExpiresAt`, gravado em cada check), comparado com o horário atual: `valid` (mais de 14 dias), `expiring` (até 14 dias, inclusive com menos de 24 h restantes), `expired` (só quando o instante já passou) e `unknown` (nenhum certificado lido). `expiresAt` é o vencimento mais próximo. `tls_days_to_expiry` na série continua sendo o piso em dias inteiros.
 - `latestDataAt` é o instante do check mais recente; `coverage` fica `{ from: null, to: null }`.
 - `details` traz, por alvo, `target.<name>.ok`, `status`, `latencyMs`, `errorClass`, `tlsDaysToExpiry`, `lastCheckAt` e `refreshed` (`false` quando o check de menos de 10 minutos foi reaproveitado).
 - `problems`: `<alvo>/<projeto>: check failed (<classe>)`, `certificate expires in N days` e `result could not be stored`.

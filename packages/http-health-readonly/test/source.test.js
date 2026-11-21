@@ -188,3 +188,27 @@ test("source_snapshot validates the range and defaults generatedAt to now", asyn
     temp.cleanup();
   }
 });
+
+test("a certificate with 12 hours left is expiring, not expired, and only a past instant is expired", async () => {
+  const left = tempBase("src-health-12h");
+  try {
+    const expiresAt = new Date(NOW.getTime() + 12 * 3600000).toISOString();
+    const probe = okProbe({ tlsExpiresAt: expiresAt, tlsDaysToExpiry: 0 });
+    const health = await collectSourceHealth(makeStack({ dir: left.dir, targets: [TARGETS[0]], probe }), NOW);
+    assert.deepEqual(health.credential, { state: "expiring", expiresAt });
+    assert.equal(health.details["target.api.tlsDaysToExpiry"], 0);
+    assert.deepEqual(health.problems, ["api/proj-a: certificate expires in 0 days"]);
+  } finally {
+    left.cleanup();
+  }
+  const past = tempBase("src-health-past");
+  try {
+    const expiresAt = new Date(NOW.getTime() - 1000).toISOString();
+    const probe = okProbe({ tlsExpiresAt: expiresAt, tlsDaysToExpiry: -1 });
+    const health = await collectSourceHealth(makeStack({ dir: past.dir, targets: [TARGETS[0]], probe }), NOW);
+    assert.equal(health.credential.state, "expired");
+    assert.deepEqual(health.problems, ["api/proj-a: certificate expired"]);
+  } finally {
+    past.cleanup();
+  }
+});
