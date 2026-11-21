@@ -161,6 +161,10 @@ export function builtDeployment(iso, { state = "READY", target = "production", s
   });
 }
 
+export function echoed(call, data) {
+  return json({ version: 1, query: { since: call.query.since, until: call.query.until }, data });
+}
+
 export function jsonl(rows) {
   return new Response(rows.map((row) => (typeof row === "string" ? row : JSON.stringify(row))).join("\n"), {
     status: 200,

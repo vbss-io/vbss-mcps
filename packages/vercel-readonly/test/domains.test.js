@@ -34,7 +34,6 @@ function domainsRoute(overrides = {}) {
           { id: "c1", cns: ["app.example.com"], expiresAt: NOW.getTime() + 10.5 * DAY, autoRenew: true },
           { id: "c2", cns: ["*.example.org", "example.org"], expiresAt: NOW.getTime() + 100.5 * DAY, autoRenew: true },
           { id: "c3", cns: ["app.example.com"], expiresAt: NOW.getTime() + 60.5 * DAY },
-          { id: "c4", cns: "bad" },
         ],
         pagination: { count: 4, next: null, prev: null },
       });
@@ -125,7 +124,7 @@ test("an oversized domain list is capped and noted, and listing pagination is fl
   });
   const ctx = context((call) => (call.path.startsWith("/v6/domains/") ? json({ misconfigured: false, configuredBy: "A" }) : route(call)));
   const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
-  assert.ok(snapshot.notes.some((note) => /domain list truncated at 25 domains/.test(note)));
+  assert.ok(snapshot.notes.some((note) => /domain list truncated at 25 domains, the misconfigured gauge is unknown/.test(note)));
   assert.equal(ctx.calls.filter((call) => call.path.endsWith("/config")).length, MAX_DOMAINS);
   const paged = await collectSourceSnapshot(
     context(domainsRoute({ "/v9/projects/prj_web-app/domains": () => json({ domains: [], pagination: { next: 5 } }) })),
@@ -133,7 +132,7 @@ test("an oversized domain list is capped and noted, and listing pagination is fl
     NOW
   );
   assert.ok(paged.notes.some((note) => /truncated/.test(note)));
-  assert.equal(paged.series.find((item) => item.metric === "misconfigured_domains").points[0].value, 0);
+  assert.equal(paged.series.find((item) => item.metric === "misconfigured_domains").points[0].value, null);
 });
 
 test("unresolved projects still get an unknown gauge and nameless or hostile domain entries get no per-domain series", async () => {
@@ -153,7 +152,8 @@ test("unresolved projects still get an unknown gauge and nameless or hostile dom
   const snapshot = await collectSourceSnapshot(calls, RANGE, NOW);
   assertSnapshotShape(snapshot);
   assert.deepEqual([...new Set(snapshot.series.filter((item) => item.dimensions.domain !== undefined).map((item) => item.dimensions.domain))], ["ok.example.com"]);
-  assert.ok(snapshot.notes.includes("web-app/alpha: 3 domains with invalid names have no per-domain series"));
+  assert.ok(snapshot.notes.includes("web-app/alpha: 2 domains with invalid names have no per-domain series"));
+  assert.ok(snapshot.notes.includes("web-app/alpha: 2 unreadable domain rows, the misconfigured gauge is unknown"));
   assert.equal(snapshot.series.find((item) => item.metric === "misconfigured_domains").points[0].value, null);
   assert.ok(!JSON.stringify(snapshot).includes("bob@example.com"));
   assert.equal(calls.calls.some((call) => call.path.includes("bob") || call.path.includes("IGNORE") || call.path.includes("%2F")), false);
@@ -174,7 +174,7 @@ test("inspectProjectDomains returns the verified flag, configuration and both ex
   const { client } = makeContext(domainsRoute());
   const certs = await probeCertificates(client);
   assert.equal(certs.available, true);
-  const result = await inspectProjectDomains({ client, projectId: "prj_web-app", certs: certs.certs, cache: new Map(), now: NOW });
+  const result = await inspectProjectDomains({ client, projectId: "prj_web-app", certs, cache: new Map(), now: NOW });
   assert.equal(result.total, 2);
   assert.deepEqual(result.domains[0], {
     name: "app.example.com",
@@ -183,6 +183,7 @@ test("inspectProjectDomains returns the verified flag, configuration and both ex
     misconfigured: false,
     configuredBy: "CNAME",
     certDaysToExpiry: 10,
+    certUnknown: false,
     registrarDaysToExpiry: 40,
     registrarUnknown: false,
   });
@@ -199,8 +200,8 @@ test("probes classify availability and shape problems", async () => {
   assert.deepEqual(await probeDomains(shape.client, "prj_x"), { available: false, reason: "unrecognized response shape (domains)" });
   const denied = makeContext(() => vercelFail(403, "x"));
   assert.deepEqual(await probeDomains(denied.client, "prj_x"), { available: false, reason: "permission denied (domains)" });
-  assert.deepEqual(await probeCertificates(shape.client), { available: false, reason: "unrecognized response shape (certificates)", certs: [] });
-  assert.deepEqual(await probeCertificates(denied.client), { available: false, reason: "permission denied (certificates)", certs: [] });
+  assert.deepEqual(await probeCertificates(shape.client), { available: false, reason: "unrecognized response shape (certificates)", certs: [], unreadable: 0 });
+  assert.deepEqual(await probeCertificates(denied.client), { available: false, reason: "permission denied (certificates)", certs: [], unreadable: 0 });
 });
 
 test("domainProblems flags misconfigured domains and expiry within 14 days", () => {
@@ -212,4 +213,72 @@ test("domainProblems flags misconfigured domains and expiry within 14 days", () 
     ]),
     ["a.test: misconfigured", "b.test: registration expires in 13 days", "b.test: certificate expires in 3 days"]
   );
+});
+
+test("an unreadable certificate row keeps every certificate series with an unknown point and a count note", async () => {
+  for (const bad of [{ id: "c4", cns: "bad", expiresAt: NOW.getTime() + DAY }, { cns: ["app.example.com"], expiresAt: "IGNORE" }, { cns: ["app.example.com"] }, null, "x", { cns: [5], expiresAt: 1 }]) {
+    const route = domainsRoute({
+      "/v8/certs": () => json({ certs: [{ cns: ["app.example.com"], expiresAt: NOW.getTime() + 10.5 * DAY }, bad] }),
+    });
+    const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+    assertSnapshotShape(snapshot);
+    const certs = snapshot.series.filter((item) => item.metric === "cert_days_to_expiry");
+    assert.deepEqual(certs.map((item) => item.dimensions.domain).sort(), ["app.example.com", "wildcard.wild.example.org"]);
+    assert.ok(certs.every((item) => item.points[0].value === null && item.points[0].completeness === "unknown"));
+    assert.ok(snapshot.notes.includes("certificates: 1 unreadable certificate rows, every certificate series is unknown"));
+  }
+});
+
+test("a certificates body without a certs array is unavailable and keeps unknown certificate series", async () => {
+  for (const body of [{}, { certs: null }, { certs: "x" }, []]) {
+    const snapshot = await collectSourceSnapshot(context(domainsRoute({ "/v8/certs": () => json(body) })), RANGE, NOW);
+    assert.ok(snapshot.notes.includes("certificates unavailable: unrecognized response shape (certificates)"));
+    assert.equal(snapshot.series.filter((item) => item.metric === "cert_days_to_expiry").length, 2);
+  }
+});
+
+test("a domains body that is not an object with a domains array makes the gauge unknown with a shape note", async () => {
+  for (const body of [{}, { domains: null }, { domains: "x" }, [], { domains: { a: 1 } }]) {
+    const snapshot = await collectSourceSnapshot(context(domainsRoute({ "/v9/projects/prj_web-app/domains": () => json(body) })), RANGE, NOW);
+    assert.ok(snapshot.notes.includes("web-app/alpha: domains unavailable: unrecognized response shape (domains)"), JSON.stringify(body));
+    assert.equal(snapshot.series.find((item) => item.metric === "misconfigured_domains").points[0].value, null);
+  }
+});
+
+test("a non-object domain row makes the gauge unknown, never a count from the readable rows", async () => {
+  for (const bad of [null, "x", 5, [], { apexName: "example.com" }, { name: 7 }]) {
+    const route = domainsRoute({
+      "/v9/projects/prj_web-app/domains": () => json({ domains: [{ name: "app.example.com", apexName: "example.com", verified: true }, bad] }),
+    });
+    const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+    assert.equal(snapshot.series.find((item) => item.metric === "misconfigured_domains").points[0].value, null, JSON.stringify(bad));
+    assert.ok(snapshot.notes.includes("web-app/alpha: 1 unreadable domain rows, the misconfigured gauge is unknown"));
+  }
+});
+
+test("a configuration or registrar body that fails its schema is unknown with a count note", async () => {
+  for (const body of [{}, { misconfigured: "false" }, { misconfigured: null }, [], "x"]) {
+    const snapshot = await collectSourceSnapshot(context(domainsRoute({ "/v6/domains/app.example.com/config": () => json(body) })), RANGE, NOW);
+    assert.equal(snapshot.series.find((item) => item.metric === "misconfigured_domains").points[0].value, null);
+    assert.ok(snapshot.notes.includes("web-app/alpha: 1 domain configurations could not be read, the misconfigured gauge is unknown"), JSON.stringify(body));
+  }
+  for (const body of [{}, { domain: {} }, { domain: { expiresAt: "bob@example.com" } }, { domain: { expiresAt: -5 } }, { domain: null }]) {
+    const snapshot = await collectSourceSnapshot(context(domainsRoute({ "/v5/domains/example.com": () => json(body) })), RANGE, NOW);
+    assert.deepEqual(find(snapshot, "domain_days_to_expiry", "app.example.com").points[0], { from: "2026-11-18", to: "2026-11-18", value: null, completeness: "unknown" });
+    assert.ok(snapshot.notes.includes("web-app/alpha: 1 registrar lookups could not be read, their expiry series are unknown"), JSON.stringify(body));
+  }
+});
+
+test("more than 25 domains make the gauge unknown with a note while the first 25 keep their series", async () => {
+  const many = Array.from({ length: 30 }, (_, index) => ({ name: "d" + index + ".example.net", apexName: "example.net", verified: true }));
+  const ctx = context((call) => {
+    if (call.path === "/v9/projects/prj_web-app/domains") return json({ domains: many });
+    if (call.path.startsWith("/v6/domains/")) return json({ misconfigured: call.path.includes("d29.") });
+    if (call.path === "/v5/domains/example.net") return json({ domain: { expiresAt: null } });
+    return domainsRoute()(call);
+  });
+  const snapshot = await collectSourceSnapshot(ctx, RANGE, NOW);
+  assert.equal(snapshot.series.find((item) => item.metric === "misconfigured_domains").points[0].value, null);
+  assert.ok(snapshot.notes.includes("web-app/alpha: domain list truncated at 25 domains, the misconfigured gauge is unknown"));
+  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/config")).length, 25);
 });

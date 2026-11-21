@@ -1,11 +1,12 @@
-import { VercelApiError } from "./client.js";
 import { addDays, dayOfTimestamp, daysInRange, errorClass, isGateError, maxDay, minDay, safeId } from "./util.js";
+import { Count, isValid, ObservabilityRow, shapeError } from "./schemas.js";
 
 export const QUERY_PATH = "/v2/observability/query";
 export const RETENTION_DAYS = 30;
 export const REJECTION_TTL_MS = 6 * 3600 * 1000;
 export const ACCESS_TTL_MS = 3600 * 1000;
 const DAY_SECONDS = 86400;
+const RESOURCE = "observability";
 
 export const GRANULARITY_SHAPES = [{ bucketSeconds: DAY_SECONDS }];
 export const COUNT_AGGREGATIONS = ["sum", "count"];
@@ -23,8 +24,13 @@ export const METRICS = [
 const shapes = new WeakMap();
 const groupResults = new WeakMap();
 
+function shapeState(client) {
+  return shapes.get(client) ?? { granularity: null, countAggregation: null };
+}
+
 export function observabilityShape(client) {
-  return shapes.get(client) ?? null;
+  const state = shapes.get(client);
+  return state === undefined || state.granularity === null ? null : { ...state };
 }
 
 function toIso(day) {
@@ -52,46 +58,65 @@ export function buildQueryBody({ ownerId, projectId, spec, shape, from, to }) {
 }
 
 function timestampDay(value) {
-  if (typeof value === "number" && Number.isFinite(value)) {
+  if (typeof value === "number") {
     const ms = value < 1e12 ? value * 1000 : value;
     return new Date(ms).toISOString().slice(0, 10);
   }
   return dayOfTimestamp(value);
 }
 
-function rowValue(row, aggregation) {
+function locateRows(response) {
+  if (Array.isArray(response)) return response;
+  if (typeof response !== "object" || response === null || "error" in response) throw shapeError(RESOURCE);
+  for (const key of ["data", "rows", "results", "series"]) {
+    if (key in response) {
+      if (Array.isArray(response[key])) return response[key];
+      throw shapeError(RESOURCE);
+    }
+  }
+  throw shapeError(RESOURCE);
+}
+
+function rowValue(row, aggregation, kind) {
+  const schema = kind === "p75" ? Count.refine((value) => value > 0) : Count;
   for (const key of ["value", aggregation, "sum", "count", "p75"]) {
-    if (typeof row?.[key] === "number" && Number.isFinite(row[key])) return row[key];
+    if (row[key] !== undefined) return isValid(schema, row[key]) ? row[key] : null;
   }
   return null;
 }
 
-function shapeError() {
-  return new VercelApiError("unrecognized response shape (observability)", { status: 200 });
-}
-
 export function parseObservabilityRows(response, aggregation, kind = "count") {
-  const candidates = [response, response?.data, response?.rows, response?.results, response?.series];
-  const rows = candidates.find((candidate) => Array.isArray(candidate));
-  if (rows === undefined) throw shapeError();
+  const rows = locateRows(response);
   const perDay = new Map();
+  let undated = 0;
   for (const row of rows) {
-    const day = timestampDay(row?.timestamp ?? row?.time ?? row?.bucket);
-    if (day === null) throw shapeError();
+    const parsed = ObservabilityRow.safeParse(row);
+    if (!parsed.success) {
+      undated += 1;
+      continue;
+    }
+    const day = timestampDay(parsed.data.timestamp);
     const values = perDay.get(day) ?? [];
-    values.push(rowValue(row, aggregation));
+    values.push(rowValue(row, aggregation, kind));
     perDay.set(day, values);
   }
+  if (rows.length > 0 && undated === rows.length) throw shapeError(RESOURCE);
   const byDay = new Map();
   const subDaily = new Set();
+  let invalid = 0;
   for (const [day, values] of perDay) {
-    if (values.some((value) => value === null)) byDay.set(day, null);
-    else if (kind === "p75" && values.length > 1) {
+    if (values.some((value) => value === null)) {
+      byDay.set(day, null);
+      invalid += values.filter((value) => value === null).length;
+    } else if (kind === "p75" && values.length > 1) {
       byDay.set(day, null);
       subDaily.add(day);
-    } else byDay.set(day, values.reduce((sum, value) => sum + value, 0));
+    } else {
+      const total = values.reduce((sum, value) => sum + value, 0);
+      byDay.set(day, total <= Number.MAX_SAFE_INTEGER ? total : null);
+    }
   }
-  return { byDay, subDaily, rowCount: rows.length };
+  return { byDay, subDaily, rowCount: rows.length, undated, invalid };
 }
 
 async function runQuery(client, args) {
@@ -104,7 +129,7 @@ export async function resolveOwnerId(client, config) {
   if (config.teamId !== null) return config.teamId;
   const result = await client.get("/v2/user");
   const id = safeId(result?.user?.id);
-  if (id === null) throw new VercelApiError("unrecognized response shape (account)", { status: 200 });
+  if (id === null) throw shapeError("account");
   return id;
 }
 
@@ -120,32 +145,37 @@ function remember(client, group, result, until) {
   return result;
 }
 
+function candidatesFor(group, state) {
+  const granularities = state.granularity === null ? GRANULARITY_SHAPES : [state.granularity];
+  if (group === "speed") return granularities.map((granularity) => ({ granularity, countAggregation: state.countAggregation }));
+  const aggregations = state.countAggregation === null ? COUNT_AGGREGATIONS : [state.countAggregation];
+  return granularities.flatMap((granularity) => aggregations.map((countAggregation) => ({ granularity, countAggregation })));
+}
+
 async function probeGroup(client, { ownerId, projectId, group, today, nowMs }) {
   const cached = cachedResult(client, group, nowMs);
   if (cached !== null) return cached;
-  const known = shapes.get(client);
+  const state = shapeState(client);
   const spec = METRICS.find((item) => item.group === group);
-  const candidates = known
-    ? [known]
-    : GRANULARITY_SHAPES.flatMap((granularity) => COUNT_AGGREGATIONS.map((countAggregation) => ({ granularity, countAggregation })));
   let reason = "unrecognized request shape (observability)";
-  for (const shape of candidates) {
+  for (const shape of candidatesFor(group, state)) {
     try {
       await runQuery(client, { ownerId, projectId, spec: { ...spec, filter: null }, shape, from: addDays(today, -1), to: addDays(today, -1) });
-      shapes.set(client, shape);
+      shapes.set(client, {
+        granularity: shape.granularity,
+        countAggregation: group === "core" ? shape.countAggregation : state.countAggregation,
+      });
       return remember(client, group, { available: true, reason: null }, Infinity);
     } catch (error) {
       if (isGateError(error)) {
-        return remember(client, group, { available: false, reason: errorClass(error, `observability ${group}`) }, nowMs + ACCESS_TTL_MS);
+        return remember(client, group, { available: false, reason: errorClass(error, `${RESOURCE} ${group}`) }, nowMs + ACCESS_TTL_MS);
       }
-      if (error.status === 200) reason = errorClass(error, `observability ${group}`);
-      else if (error.status === 429 || error.status >= 500 || error.status === null) {
-        return { available: false, reason: errorClass(error, `observability ${group}`) };
-      }
+      if (error.status === 200) reason = errorClass(error, `${RESOURCE} ${group}`);
+      else if (error.status !== 400 && error.status !== 422) return { available: false, reason: errorClass(error, `${RESOURCE} ${group}`) };
     }
   }
   const result = { available: false, reason };
-  return known ? result : remember(client, group, result, nowMs + REJECTION_TTL_MS);
+  return state.granularity === null ? remember(client, group, result, nowMs + REJECTION_TTL_MS) : result;
 }
 
 export async function probeObservability(client, { now = new Date(), ...args }) {
@@ -159,11 +189,10 @@ function unknownPoints(days) {
   return days.map((day) => ({ from: day, to: day, value: null, completeness: "unknown" }));
 }
 
-function metricPoints(days, today, retentionStart, result, kind, limit) {
-  const trusted = result.rowCount < limit;
+function metricPoints(days, today, retentionStart, result) {
+  if (result.undated > 0) return unknownPoints(days);
   return days.map((day) => {
-    if (day < retentionStart || day > today) return { from: day, to: day, value: null, completeness: "unknown" };
-    const value = result.byDay.has(day) ? result.byDay.get(day) : kind === "p75" || !trusted ? null : 0;
+    const value = day < retentionStart || day > today || !result.byDay.has(day) ? null : result.byDay.get(day);
     if (value === null) return { from: day, to: day, value: null, completeness: "unknown" };
     return { from: day, to: day, value, completeness: day === today ? "partial" : "complete" };
   });
@@ -196,7 +225,7 @@ export async function collectObservabilitySeries({ client, config, resolved, unr
   for (const [group, state] of Object.entries(groups)) {
     if (!state.available) notes.push(`observability ${group} metrics unavailable: ${state.reason}`);
   }
-  const shape = shapes.get(client);
+  const shape = shapeState(client);
   const retentionStart = addDays(today, -RETENTION_DAYS);
   const from = maxDay(range.from, retentionStart);
   const to = minDay(range.to, today);
@@ -216,27 +245,25 @@ export async function collectObservabilitySeries({ client, config, resolved, unr
         make(unknownPoints(days));
         continue;
       }
-      let result = { byDay: new Map(), subDaily: new Set(), rowCount: 0 };
-      const limit = from <= to ? daysInRange(from, to).length : 0;
+      let result = { byDay: new Map(), subDaily: new Set(), rowCount: 0, undated: 0, invalid: 0 };
       if (from <= to) {
         try {
           result = await runQuery(client, { ownerId, projectId, spec, shape, from, to });
         } catch (error) {
-          notes.push(`${label}: ${spec.name} failed: ${errorClass(error, "observability")}`);
+          notes.push(`${label}: ${spec.name} failed: ${errorClass(error, RESOURCE)}`);
           make(unknownPoints(days));
           continue;
         }
       }
+      const unreadable = result.undated + result.invalid;
+      if (unreadable > 0) notes.push(`${label}: ${spec.name} had ${unreadable} unreadable rows, the affected days are unknown`);
       if (result.subDaily.size > 0) notes.push(`${label}: ${spec.name} returned sub-daily rows for ${result.subDaily.size} day(s), those days are unknown`);
-      const points = metricPoints(days, today, retentionStart, result, spec.kind, limit);
-      if (spec.kind !== "p75" && result.rowCount >= limit && limit > 0 && points.some((point, index) => point.value === null && days[index] >= from && days[index] <= to)) {
-        notes.push(`${label}: ${spec.name} returned ${result.rowCount} rows for a limit of ${limit}, days missing from the response are unknown`);
-      }
-      make(points);
+      make(metricPoints(days, today, retentionStart, result));
     }
   }
   if (Object.values(groups).some((state) => state.available)) {
-    notes.push(`observability: production data, UTC days, ${RETENTION_DAYS}-day retention, older days are unknown`);
+    notes.push(`observability: production data, UTC days, ${RETENTION_DAYS}-day retention, older days are unknown, days absent from a response are unknown (no range echo is documented)`);
   }
   return [...series, ...missing];
 }
+

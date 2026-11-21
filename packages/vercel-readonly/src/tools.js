@@ -5,7 +5,7 @@ import { collectWebAnalyticsSeries, windowMonthsFor, windowStartDay } from "./an
 import { summarizeCharges } from "./billing.js";
 import { domainProblems, inspectProjectDomains, probeCertificates } from "./domains.js";
 import { collectObservabilitySeries } from "./observability.js";
-import { errorResult, messageOf, monthWindows, parseRange, textResult, truncatedResult } from "./util.js";
+import { describeError, errorResult, InputError, monthWindows, parseRange, textResult, truncatedResult } from "./util.js";
 
 function resolveProject(config, name) {
   const byKey = config.projects.find((item) => item.key === name);
@@ -14,14 +14,14 @@ function resolveProject(config, name) {
   if (byLabel.length === 1) return byLabel[0];
   const configured = config.projects.map((item) => item.key).join(", ");
   if (byLabel.length > 1) {
-    throw new Error(`Project label "${name}" matches several projects, use one of: ${configured}`);
+    throw new InputError(`Project label "${name}" matches several projects, use one of: ${configured}`);
   }
-  throw new Error(`Project "${name}" is not configured. Configured: ${configured}`);
+  throw new InputError(`Project "${name}" is not configured. Configured: ${configured}`);
 }
 
 export function registerTools(server, { client, config, now = () => new Date() }) {
   const secrets = [config.token];
-  const failure = (error) => errorResult(messageOf(error, secrets));
+  const failure = (error) => errorResult(describeError(error, "tool", secrets));
 
   server.tool(
     "list_projects",
@@ -33,7 +33,7 @@ export function registerTools(server, { client, config, now = () => new Date() }
         try {
           projects.push({ key: entry.key, project: entry.project, ...(await fetchProject(client, entry.key)) });
         } catch (error) {
-          projects.push({ key: entry.key, project: entry.project, error: messageOf(error, secrets) });
+          projects.push({ key: entry.key, project: entry.project, error: describeError(error, "project", secrets) });
         }
       }
       return textResult({ projects });
@@ -96,7 +96,7 @@ export function registerTools(server, { client, config, now = () => new Date() }
   );
 
   const requireFeature = (name) => {
-    if (!config.features.has(name)) throw new Error(`Feature ${name} is disabled (VERCEL_FEATURES)`);
+    if (!config.features.has(name)) throw new InputError(`Feature ${name} is disabled (VERCEL_FEATURES)`);
   };
   const projectInfo = async (name) => {
     const entry = resolveProject(config, name);
@@ -205,7 +205,7 @@ export function registerTools(server, { client, config, now = () => new Date() }
         requireFeature("domains");
         const info = await projectInfo(project);
         const certs = await probeCertificates(client);
-        const result = await inspectProjectDomains({ client, projectId: info.id, certs: certs.certs, cache: new Map(), now: now() });
+        const result = await inspectProjectDomains({ client, projectId: info.id, certs, cache: new Map(), now: now() });
         return textResult({
           key: info.entry.key,
           project: info.entry.project,

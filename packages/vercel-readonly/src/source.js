@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { isExpiredCredential, VercelApiError } from "./client.js";
 import { buildDurationSeconds, deploymentsApiVersion, fetchDeployments, fetchProject } from "./vercel.js";
-import { average, errorClass, isPartialWindow, messageOf, monthWindows, parseRange, pathSegment, percentile, round } from "./util.js";
+import { average, describeError, errorClass, isPartialWindow, monthWindows, parseRange, pathSegment, percentile, round } from "./util.js";
+import { AnyObject, parseBody, PlanName } from "./schemas.js";
 import { collectWebAnalyticsSeries, probeWebAnalytics, unknownWebAnalyticsSeries, webAnalyticsNote, windowMonthsFor, windowStartDay } from "./analytics.js";
 import { collectBillingSeries, probeBilling } from "./billing.js";
 import { collectDomainSeries, probeCertificates, probeDomains } from "./domains.js";
@@ -9,7 +10,6 @@ import { collectObservabilitySeries, probeObservability, resolveOwnerId } from "
 
 export const CONTRACT_VERSION = 1;
 export const MAX_ERROR_CODES = 20;
-const PLANS = new Set(["hobby", "pro", "enterprise"]);
 
 const FAILED_STATE = "ERROR";
 const EXPIRING_DAYS = 14;
@@ -44,16 +44,16 @@ function shapeError(resource) {
 }
 
 function planOf(value) {
-  const plan = typeof value === "string" ? value.toLowerCase() : null;
-  return PLANS.has(plan) ? plan : null;
+  const parsed = PlanName.safeParse(typeof value === "string" ? value.toLowerCase() : value);
+  return parsed.success ? parsed.data : null;
 }
 
 async function checkAccount(client, config) {
   if (config.teamId !== null) {
-    const team = await client.get(`/v2/teams/${pathSegment(config.teamId)}`);
+    const team = parseBody(AnyObject, await client.get(`/v2/teams/${pathSegment(config.teamId)}`), "account");
     return { mode: "team", plan: planOf(team?.billing?.plan) };
   }
-  const result = await client.get("/v2/user");
+  const result = parseBody(AnyObject, await client.get("/v2/user"), "account");
   return { mode: "user", plan: planOf(result?.user?.billing?.plan) };
 }
 
@@ -79,13 +79,13 @@ async function checkProject(client, entry, secrets) {
       latest = newest?.createdAt ?? null;
     } catch (error) {
       facts[`${prefix}.deploymentsOk`] = false;
-      facts[`${prefix}.deploymentsError`] = messageOf(error, secrets);
-      problems.push(`${entry.key}/${entry.project}: deployments query failed: ${messageOf(error, secrets)}`);
+      facts[`${prefix}.deploymentsError`] = describeError(error, "deployments", secrets);
+      problems.push(`${entry.key}/${entry.project}: deployments query failed: ${describeError(error, "deployments", secrets)}`);
     }
   } catch (error) {
     facts[`${prefix}.reachable`] = false;
-    facts[`${prefix}.error`] = messageOf(error, secrets);
-    problems.push(`${entry.key}/${entry.project}: project not reachable: ${messageOf(error, secrets)}`);
+    facts[`${prefix}.error`] = describeError(error, "project", secrets);
+    problems.push(`${entry.key}/${entry.project}: project not reachable: ${describeError(error, "project", secrets)}`);
   }
   return { facts, problems, latest, projectId };
 }
@@ -148,7 +148,7 @@ export async function collectSourceHealth({ client, config }, now = new Date()) 
     details["token.expiryKnown"] = lookup.expiryKnown;
     accountOk = true;
   } catch (error) {
-    const message = messageOf(error, secrets);
+    const message = describeError(error, "account", secrets);
     details["account.error"] = message;
     problems.push(`token verification failed: ${message}`);
     if (isExpiredCredential(error)) credential = { state: "expired", expiresAt: null };
@@ -188,19 +188,21 @@ export async function collectSourceHealth({ client, config }, now = new Date()) 
 }
 
 const UNKNOWN_VALUES = { deployments: null, failed: null, production: null, oom: null, avg: null, p95: null };
+const NO_FLAGS = { partialDeployments: false };
 
 function dimensionsOf(entry, extra = {}) {
   return { project: entry.project, vercelProject: entry.key, ...extra };
 }
 
-function makeSeries(entry, metric, unit, points, field, extra) {
+function makeSeries(entry, metric, unit, points, field, extra, forcePartial = () => false) {
   return {
     metric,
     unit,
     dimensions: dimensionsOf(entry, extra),
     points: points.map((point) => {
       const value = field(point);
-      return { from: point.from, to: point.to, value, completeness: value === null ? "unknown" : point.completeness };
+      if (value === null) return { from: point.from, to: point.to, value, completeness: "unknown" };
+      return { from: point.from, to: point.to, value, completeness: forcePartial(point) ? "partial" : point.completeness };
     }),
   };
 }
@@ -208,7 +210,7 @@ function makeSeries(entry, metric, unit, points, field, extra) {
 function buildSeries(entry, points) {
   const value = (name) => (point) => point.values[name];
   const series = [
-    makeSeries(entry, "deployments", "deployments", points, value("deployments")),
+    makeSeries(entry, "deployments", "deployments", points, value("deployments"), undefined, (point) => point.flags.partialDeployments),
     makeSeries(entry, "failed_deployments", "deployments", points, value("failed")),
     makeSeries(entry, "production_deployments", "deployments", points, value("production")),
     makeSeries(entry, "oom_deployments", "deployments", points, value("oom")),
@@ -232,7 +234,7 @@ function buildSeries(entry, points) {
 }
 
 function emptyStats() {
-  return { deployments: 0, failed: 0, production: 0, oom: 0, durations: [], codes: new Map() };
+  return { deployments: 0, failed: 0, production: 0, oom: 0, durations: [], codes: new Map(), unknownState: 0, unknownTarget: 0, invalidTiming: 0 };
 }
 
 function countPoints(windows, deployments, truncated, today) {
@@ -242,12 +244,15 @@ function countPoints(windows, deployments, truncated, today) {
     const key = item.createdAt.slice(0, 7);
     const entry = stats.get(key) ?? emptyStats();
     entry.deployments += 1;
-    if (item.target === "production") entry.production += 1;
+    if (!item.targetKnown) entry.unknownTarget += 1;
+    else if (item.target === "production") entry.production += 1;
     if (item.oom) entry.oom += 1;
-    if (item.state === FAILED_STATE) {
+    if (!item.stateKnown) entry.unknownState += 1;
+    if (item.stateKnown && item.state === FAILED_STATE) {
       entry.failed += 1;
       if (item.errorCode !== null) entry.codes.set(item.errorCode, (entry.codes.get(item.errorCode) ?? 0) + 1);
     }
+    if (item.timingInvalid) entry.invalidTiming += 1;
     const duration = buildDurationSeconds(item);
     if (duration !== null) entry.durations.push(duration);
     stats.set(key, entry);
@@ -257,30 +262,33 @@ function countPoints(windows, deployments, truncated, today) {
     const windowStart = Date.parse(`${window.from}T00:00:00.000Z`);
     const windowEnd = Date.parse(`${window.to}T23:59:59.999Z`);
     if (window.from > today || (truncated && coverageStart > windowEnd)) {
-      return { ...base, values: UNKNOWN_VALUES, codes: null, completeness: "unknown" };
+      return { ...base, values: UNKNOWN_VALUES, codes: null, flags: NO_FLAGS, completeness: "unknown" };
     }
     const entry = stats.get(window.key) ?? emptyStats();
     const partial = isPartialWindow(window, today) || (truncated && coverageStart > windowStart);
-    const avg = average(entry.durations);
-    const p95 = percentile(entry.durations, 0.95);
+    const stateUnknown = entry.unknownState > 0;
+    const durationsUnknown = stateUnknown || entry.invalidTiming > 0;
+    const avg = durationsUnknown ? null : average(entry.durations);
+    const p95 = durationsUnknown ? null : percentile(entry.durations, 0.95);
     return {
       ...base,
       values: {
         deployments: entry.deployments,
-        failed: entry.failed,
-        production: entry.production,
+        failed: stateUnknown ? null : entry.failed,
+        production: entry.unknownTarget > 0 ? null : entry.production,
         oom: entry.oom,
         avg: avg === null ? null : round(avg),
         p95: p95 === null ? null : round(p95),
       },
-      codes: entry.codes,
+      codes: stateUnknown ? null : entry.codes,
+      flags: { partialDeployments: stateUnknown || entry.unknownTarget > 0 },
       completeness: partial ? "partial" : "complete",
     };
   });
 }
 
 function unknownPoints(windows) {
-  return windows.map((window) => ({ from: window.from, to: window.to, values: UNKNOWN_VALUES, codes: null, completeness: "unknown" }));
+  return windows.map((window) => ({ from: window.from, to: window.to, values: UNKNOWN_VALUES, codes: null, flags: NO_FLAGS, completeness: "unknown" }));
 }
 
 async function projectSeries(client, entry, range, windows, today, notes, secrets) {
@@ -304,9 +312,16 @@ async function projectSeries(client, entry, range, windows, today, notes, secret
     const inRange = result.deployments.filter(
       (item) => item.createdAt.slice(0, 10) >= range.from && item.createdAt.slice(0, 10) <= range.to
     );
+    const unrecognized = (predicate) => inRange.filter(predicate).length;
+    const unknownState = unrecognized((item) => !item.stateKnown);
+    const unknownTarget = unrecognized((item) => !item.targetKnown);
+    const invalidTiming = unrecognized((item) => item.timingInvalid);
+    if (unknownState > 0) notes.push(`${label}: ${unknownState} deployments with an unrecognized state, failed counts, error codes and build durations are unknown for their months`);
+    if (unknownTarget > 0) notes.push(`${label}: ${unknownTarget} deployments with an unrecognized target, production counts are unknown for their months`);
+    if (invalidTiming > 0) notes.push(`${label}: ${invalidTiming} deployments with unreadable build timestamps, build durations are unknown for their months`);
     return { series: buildSeries(entry, countPoints(windows, inRange, result.truncated, today)), info };
   } catch (error) {
-    notes.push(`${label}: deployments query failed: ${messageOf(error, secrets)}`);
+    notes.push(`${label}: deployments query failed: ${describeError(error, "deployments", secrets)}`);
     return { series: buildSeries(entry, unknownPoints(windows)), info };
   }
 }
@@ -325,6 +340,17 @@ export async function accountPlan(client, config) {
   } catch {
     return null;
   }
+}
+
+export function finalizeSeries(series) {
+  return series.map((item) => ({
+    ...item,
+    points: item.points.map((point) =>
+      typeof point.value === "number" && Number.isFinite(point.value)
+        ? point
+        : { from: point.from, to: point.to, value: null, completeness: "unknown" }
+    ),
+  }));
 }
 
 export async function collectSourceSnapshot({ client, config }, { from, to }, now = new Date()) {
@@ -370,20 +396,21 @@ export async function collectSourceSnapshot({ client, config }, { from, to }, no
   if (features.has("observability")) {
     series.push(...(await collectObservabilitySeries({ client, config, resolved, unresolved, range, today, notes, now })));
   }
-  series.sort((a, b) => {
+  const finalSeries = finalizeSeries(series);
+  finalSeries.sort((a, b) => {
     const keyA = seriesKey(a);
     const keyB = seriesKey(b);
     if (keyA < keyB) return -1;
     return keyA > keyB ? 1 : 0;
   });
   const period = { from: `${range.from}T00:00:00.000Z`, to: `${range.to}T23:59:59.000Z` };
-  const revision = createHash("sha256").update(JSON.stringify({ period, series })).digest("hex");
+  const revision = createHash("sha256").update(JSON.stringify({ period, series: finalSeries })).digest("hex");
   return {
     contractVersion: CONTRACT_VERSION,
     revision,
     period,
     generatedAt: now.toISOString(),
-    series,
+    series: finalSeries,
     rawRef: null,
     notes,
   };
@@ -398,7 +425,7 @@ export async function collectCapabilities({ client, config }, now = new Date()) 
     plan = (await checkAccount(client, config)).plan;
     accountOk = true;
   } catch (error) {
-    facts["account.error"] = messageOf(error, secrets);
+    facts["account.error"] = describeError(error, "account", secrets);
   }
   facts["account.plan"] = plan;
   let projectId = null;

@@ -1,16 +1,12 @@
-import { VercelApiError } from "./client.js";
-import { addDays, errorClass, maxDay, minDay, round, safeName } from "./util.js";
+import { addDays, dayOfTimestamp, errorClass, maxDay, minDay, round, safeName } from "./util.js";
+import { ChargeRow, MAX_USD, shapeError as makeShapeError } from "./schemas.js";
 
 export const CHARGES_PATH = "/v1/billing/charges";
 export const MAX_CHARGE_DAYS = 365;
 export const TOP_DIMENSIONS = 8;
 
-function numberOrNull(value) {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
 function shapeError() {
-  return new VercelApiError("unrecognized response shape (billing)", { status: 200 });
+  return makeShapeError("billing");
 }
 
 export function chargesWindow(range, today) {
@@ -23,28 +19,17 @@ export async function fetchCharges(client, from, toExclusive) {
   return client.get(CHARGES_PATH, { from: `${from}T00:00:00.000Z`, to: `${toExclusive}T00:00:00.000Z` }, { format: "jsonl" });
 }
 
-function dayOf(row) {
-  const start = row?.ChargePeriodStart;
-  return typeof start === "string" && /^\d{4}-\d{2}-\d{2}(?:$|T)/.test(start) && !Number.isNaN(Date.parse(start)) ? start.slice(0, 10) : null;
-}
-
-function tagsOf(row) {
-  const tags = row?.Tags;
-  if (typeof tags !== "object" || tags === null || Array.isArray(tags)) return null;
-  for (const key of ["ProjectId", "ProjectName"]) {
-    if (tags[key] !== undefined && typeof tags[key] !== "string") return null;
-  }
-  return tags;
-}
-
 export function readCharge(row) {
-  const day = dayOf(row);
-  if (day === null) return { readable: false, day: null };
-  const billed = numberOrNull(row.BilledCost);
-  const effective = numberOrNull(row.EffectiveCost);
-  const tags = tagsOf(row);
-  if (billed === null || effective === null || tags === null) return { readable: false, day };
-  return { readable: true, day, billed, effective, tags };
+  const day = typeof row === "object" && row !== null ? dayOfTimestamp(row.ChargePeriodStart) : null;
+  const parsed = ChargeRow.safeParse(row);
+  if (!parsed.success) return { readable: false, day };
+  return {
+    readable: true,
+    day,
+    billed: parsed.data.BilledCost,
+    effective: parsed.data.EffectiveCost,
+    tags: parsed.data.Tags,
+  };
 }
 
 export function hasReadableCharge(result) {
@@ -75,7 +60,7 @@ function projectIndex(resolved) {
 }
 
 function matchEntry(index, tags) {
-  if (typeof tags.ProjectId === "string" && index.byId.has(tags.ProjectId)) return index.byId.get(tags.ProjectId);
+  if (typeof tags.ProjectId === "string") return index.byId.get(tags.ProjectId) ?? null;
   if (typeof tags.ProjectName === "string") return index.byName.get(tags.ProjectName) ?? null;
   return null;
 }
@@ -85,6 +70,7 @@ function bump(map, key, billed, effective) {
   entry.billed += billed;
   entry.effective += effective;
   map.set(key, entry);
+  return Math.abs(entry.billed) <= MAX_USD && Math.abs(entry.effective) <= MAX_USD;
 }
 
 function addDimension(state, field, name, month, billed, effective, stats) {
@@ -94,17 +80,21 @@ function addDimension(state, field, name, month, billed, effective, stats) {
     return;
   }
   const byMonth = state[field].get(valid) ?? new Map();
-  bump(byMonth, month, billed, effective);
+  if (!bump(byMonth, month, billed, effective)) stats.overflowMonths.add(month);
   state[field].set(valid, byMonth);
 }
 
 export function aggregateCharges(rows, resolved, window, invalidLines = 0) {
   const index = projectIndex(resolved);
   const perProject = new Map();
-  const stats = { rows: 0, undated: invalidLines, unreadableMonths: new Set(), dated: 0, untagged: 0, untaggedCost: 0, skippedNames: 0 };
+  const stats = { rows: 0, outside: 0, undated: invalidLines, unreadableMonths: new Set(), overflowMonths: new Set(), dated: 0, untagged: 0, untaggedCost: 0, skippedNames: 0 };
   for (const row of rows) {
     const read = readCharge(row);
-    if (read.day !== null && (read.day < window.from || read.day > window.lastDay)) continue;
+    if (read.day !== null && (read.day < window.from || read.day > window.lastDay)) {
+      stats.outside += 1;
+      stats.undated += 1;
+      continue;
+    }
     if (!read.readable) {
       if (read.day === null) stats.undated += 1;
       else {
@@ -125,7 +115,7 @@ export function aggregateCharges(rows, resolved, window, invalidLines = 0) {
     }
     const month = read.day.slice(0, 7);
     const state = perProject.get(entry.key) ?? { total: new Map(), services: new Map(), skus: new Map() };
-    bump(state.total, month, read.billed, read.effective);
+    if (!bump(state.total, month, read.billed, read.effective)) stats.overflowMonths.add(month);
     addDimension(state, "services", row.ServiceName, month, read.billed, read.effective, stats);
     addDimension(state, "skus", row.SkuId, month, read.billed, read.effective, stats);
     perProject.set(entry.key, state);
@@ -134,7 +124,7 @@ export function aggregateCharges(rows, resolved, window, invalidLines = 0) {
 }
 
 function periodUnknown(window, billingWindow, stats) {
-  return stats.undated > 0 || stats.unreadableMonths.has(window.key) || window.to < billingWindow.from || window.from > billingWindow.lastDay;
+  return stats.undated > 0 || stats.unreadableMonths.has(window.key) || stats.overflowMonths.has(window.key) || window.to < billingWindow.from || window.from > billingWindow.lastDay;
 }
 
 function monthPoint(window, billingWindow, today, byMonth, field, truncated, stats) {
@@ -213,7 +203,9 @@ export async function collectBillingSeries({ client, resolved, unresolved = [], 
   if (billingWindow.from > range.from) notes.push(`billing: charges are limited to ${MAX_CHARGE_DAYS} days, earlier months are unknown`);
   const { perProject, stats, unreadable } = aggregateCharges(result.rows, resolved, billingWindow, result.invalid);
   if (unreadable > 0) notes.push(`billing: ${unreadable} unreadable charge rows (date, cost or tags not recognized), the affected periods are unknown`);
+  if (stats.outside > 0) notes.push(`billing: ${stats.outside} charge rows outside the requested range, every period is unknown`);
   if (stats.skippedNames > 0) notes.push(`billing: ${stats.skippedNames} service or SKU names skipped (not valid names)`);
+  if (stats.overflowMonths.size > 0) notes.push(`billing: ${stats.overflowMonths.size} periods exceeded the numeric range and are unknown`);
   if (stats.untagged > 0) {
     notes.push(`billing: ${stats.untagged} charge rows without a project tag (USD ${round(stats.untaggedCost, 2)}) are team-level and not attributed to a project`);
   }
@@ -237,7 +229,7 @@ export async function summarizeCharges({ client, resolved, range, today }) {
       project: item.entry.project,
       months: [...months].sort().map((month) => {
         const value = state?.total.get(month);
-        const unknown = stats.undated > 0 || stats.unreadableMonths.has(month);
+        const unknown = stats.undated > 0 || stats.unreadableMonths.has(month) || stats.overflowMonths.has(month);
         return {
           month,
           billedUsd: unknown ? null : round(value?.billed ?? 0, 6),

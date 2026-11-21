@@ -4,6 +4,7 @@ import { collectSourceHealth, collectSourceSnapshot } from "../src/source.js";
 import { registerTools } from "../src/tools.js";
 import {
   allFeatures,
+  echoed,
   assertSnapshotShape,
   builtDeployment,
   deploymentsPage,
@@ -81,8 +82,8 @@ const NOV_EVENTS = [
 ];
 
 function eventRoute(call) {
-  if (call.path === "/v1/query/web-analytics/events/aggregate") return json({ data: call.query.since.startsWith("2026-10") ? OCT_EVENTS : NOV_EVENTS });
-  if (call.path === "/v1/query/web-analytics/visits/aggregate") return json({ data: [] });
+  if (call.path === "/v1/query/web-analytics/events/aggregate") return echoed(call, call.query.since.startsWith("2026-10") ? OCT_EVENTS : NOV_EVENTS);
+  if (call.path === "/v1/query/web-analytics/visits/aggregate") return echoed(call, []);
   if (call.path === "/v7/deployments") return deploymentsPage([]);
   return healthyRoute(call);
 }
@@ -132,7 +133,7 @@ test("future months are unknown for every deployment series, old and new", async
 test("web_analytics_summary reads the plan with one call and never runs the capability probes", async () => {
   const route = (call) => {
     if (call.path === "/v2/user") return json({ user: { id: "u1", billing: { plan: "pro" } } });
-    if (call.path.startsWith("/v1/query/web-analytics/")) return json({ data: [] });
+    if (call.path.startsWith("/v1/query/web-analytics/")) return echoed(call, []);
     return healthyRoute(call);
   };
   const ctx = makeContext(route, { features: allFeatures(), webAnalyticsWindowMonths: null });

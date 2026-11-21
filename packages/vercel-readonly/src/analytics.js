@@ -1,5 +1,5 @@
-import { VercelApiError } from "./client.js";
 import { addDays, addMonths, chunkRange, dayOfTimestamp, daysInRange, errorClass, maxDay, minDay, safeName } from "./util.js";
+import { Count, EventRow, isValid, parseBody, shapeError, VisitRow, VisitsCount, VisitsPage } from "./schemas.js";
 
 export const VISITS_AGGREGATE_PATH = "/v1/query/web-analytics/visits/aggregate";
 export const VISITS_COUNT_PATH = "/v1/query/web-analytics/visits/count";
@@ -7,6 +7,7 @@ export const EVENTS_AGGREGATE_PATH = "/v1/query/web-analytics/events/aggregate";
 export const TOP_EVENTS = 20;
 const DAILY_CHUNK_DAYS = 90;
 const PLAN_WINDOW_MONTHS = { hobby: 1, pro: 12, enterprise: 24 };
+const RESOURCE = "web analytics";
 
 export function windowMonthsFor({ override, plan }) {
   if (override !== null && override !== undefined) return { months: override, source: "env" };
@@ -20,60 +21,76 @@ export function windowStartDay(today, months) {
   return addMonths(today, -months);
 }
 
-function shapeError() {
-  return new VercelApiError("unrecognized response shape (web analytics)", { status: 200 });
-}
-
-function rowsOf(response) {
-  if (!Array.isArray(response?.data)) throw shapeError();
-  return response.data;
-}
-
-function numberOrNull(value) {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
+function echoCovers(page, since, untilSent) {
+  const echoSince = dayOfTimestamp(page.query?.since);
+  const echoUntil = dayOfTimestamp(page.query?.until);
+  return echoSince !== null && echoUntil !== null && echoSince <= since && echoUntil >= untilSent;
 }
 
 async function aggregate(client, path, projectId, by, since, until, limit) {
-  const response = await client.get(path, { projectId, by, since, until: addDays(until, 1), limit });
-  return rowsOf(response);
+  const untilSent = addDays(until, 1);
+  const page = parseBody(VisitsPage, await client.get(path, { projectId, by, since, until: untilSent, limit }), RESOURCE);
+  return { rows: page.data, covers: echoCovers(page, since, untilSent) };
 }
 
 export async function probeWebAnalytics(client, projectId) {
   try {
-    const response = await client.get(VISITS_COUNT_PATH, { projectId });
-    if (numberOrNull(response?.data?.pageviews) === null) return { available: false, reason: "unrecognized response shape (web analytics)" };
+    parseBody(VisitsCount, await client.get(VISITS_COUNT_PATH, { projectId }), RESOURCE);
     return { available: true, reason: null };
   } catch (error) {
-    return { available: false, reason: errorClass(error, "web analytics") };
+    return { available: false, reason: errorClass(error, RESOURCE) };
   }
 }
 
-function readVisitRows(rows, keyOf) {
+function numberField(value) {
+  if (value === undefined || value === null) return { value: null, bad: false };
+  return isValid(Count, value) ? { value, bad: false } : { value: null, bad: true };
+}
+
+function readVisitRows(rows, keyOf, firstKey, lastKey) {
   const map = new Map();
-  let unreadable = 0;
+  const badKeys = new Set();
+  let undated = 0;
+  let readable = 0;
   for (const row of rows) {
-    const key = keyOf(row?.timestamp);
-    if (key === null) {
-      unreadable += 1;
+    const parsed = VisitRow.safeParse(row);
+    if (!parsed.success) {
+      undated += 1;
+      continue;
+    }
+    readable += 1;
+    const key = keyOf(parsed.data.timestamp);
+    if (key < firstKey || key > lastKey) {
+      if (key > lastKey) continue;
+      readable -= 1;
+      undated += 1;
+      continue;
+    }
+    const pageviews = numberField(parsed.data.pageviews);
+    const visitors = numberField(parsed.data.visitors);
+    if (map.has(key) || badKeys.has(key) || pageviews.bad || visitors.bad) {
+      badKeys.add(key);
+      map.delete(key);
     } else {
-      map.set(key, { pageviews: numberOrNull(row.pageviews), visitors: numberOrNull(row.visitors) });
+      map.set(key, { pageviews: pageviews.value, visitors: visitors.value });
     }
   }
-  if (rows.length > 0 && map.size === 0) throw shapeError();
-  return { map, unreadable };
+  if (rows.length > 0 && readable === 0) throw shapeError(RESOURCE);
+  return { map, badKeys, undated };
 }
 
 const dayKey = (value) => dayOfTimestamp(value);
-const monthKey = (value) => dayOfTimestamp(value)?.slice(0, 7) ?? null;
+const monthKey = (value) => dayOfTimestamp(value).slice(0, 7);
 
-function lookup(map, key, field) {
-  return map.has(key) ? map.get(key)[field] : 0;
+function valueFor(map, key, field, covered) {
+  if (map.has(key)) return map.get(key)[field];
+  return covered ? 0 : null;
 }
 
-function dayPoint(day, today, windowStart, map, unknownDays, field) {
+function dayPoint(day, today, windowStart, state, field) {
   const unknown = { from: day, to: day, value: null, completeness: "unknown" };
-  if (day < windowStart || day > today || unknownDays.has(day)) return unknown;
-  const value = lookup(map, day, field);
+  if (day < windowStart || day > today || state.unknownDays.has(day)) return unknown;
+  const value = valueFor(state.map, day, field, state.coveredDays.has(day));
   if (value === null) return unknown;
   return { from: day, to: day, value, completeness: day === today ? "partial" : "complete" };
 }
@@ -85,26 +102,32 @@ function buildDimensions(entry, extra = {}) {
 async function dailySeries(client, entry, projectId, range, today, windowStart, notes) {
   const since = maxDay(range.from, windowStart);
   const until = minDay(range.to, today);
-  const map = new Map();
-  const unknownDays = new Set();
-  let unreadable = 0;
+  const state = { map: new Map(), unknownDays: new Set(), coveredDays: new Set() };
+  let undated = 0;
+  let bad = 0;
   if (since <= until) {
     for (const chunk of chunkRange(since, until, DAILY_CHUNK_DAYS)) {
-      const read = readVisitRows(await aggregate(client, VISITS_AGGREGATE_PATH, projectId, "day", chunk.from, chunk.to, 100), dayKey);
-      for (const [day, value] of read.map) map.set(day, value);
-      if (read.unreadable > 0) {
-        unreadable += read.unreadable;
-        for (const day of daysInRange(chunk.from, chunk.to)) unknownDays.add(day);
+      const page = await aggregate(client, VISITS_AGGREGATE_PATH, projectId, "day", chunk.from, chunk.to, 100);
+      const read = readVisitRows(page.rows, dayKey, chunk.from, addDays(chunk.to, 1));
+      for (const [day, value] of read.map) state.map.set(day, value);
+      for (const day of read.badKeys) state.unknownDays.add(day);
+      bad += read.badKeys.size;
+      if (read.undated > 0) {
+        undated += read.undated;
+        for (const day of daysInRange(chunk.from, chunk.to)) state.unknownDays.add(day);
       }
+      if (page.covers) for (const day of daysInRange(chunk.from, chunk.to)) state.coveredDays.add(day);
     }
   }
-  if (unreadable > 0) notes.push(`${entry.key}/${entry.project}: ${unreadable} daily web analytics rows without a readable date, the affected days are unknown`);
+  const label = `${entry.key}/${entry.project}`;
+  if (undated > 0) notes.push(`${label}: ${undated} daily web analytics rows without a readable date, the affected days are unknown`);
+  if (bad > 0) notes.push(`${label}: ${bad} daily web analytics rows with unreadable or duplicate values, the affected days are unknown`);
   const days = daysInRange(range.from, range.to);
   const make = (metric, unit, field) => ({
     metric,
     unit,
     dimensions: buildDimensions(entry),
-    points: days.map((day) => dayPoint(day, today, windowStart, map, unknownDays, field)),
+    points: days.map((day) => dayPoint(day, today, windowStart, state, field)),
   });
   return [make("page_views_daily", "pageviews", "pageviews"), make("visitors_daily", "visitors", "visitors")];
 }
@@ -113,30 +136,31 @@ function windowPartial(window, today, windowStart) {
   return window.from !== window.monthStart || window.to !== window.monthEnd || window.to >= today || window.from < windowStart;
 }
 
-function monthlyPoint(window, today, windowStart, map, monthsUnknown, field) {
+function monthlyPoint(window, today, windowStart, state, field) {
   const base = { from: window.from, to: window.to };
-  if (window.to < windowStart || window.from > today || monthsUnknown) return { ...base, value: null, completeness: "unknown" };
-  const value = lookup(map, window.key, field);
-  if (value === null) return { ...base, value: null, completeness: "unknown" };
+  const unknown = { ...base, value: null, completeness: "unknown" };
+  if (window.to < windowStart || window.from > today || state.undated > 0 || state.badKeys.has(window.key)) return unknown;
+  const value = valueFor(state.map, window.key, field, state.covers);
+  if (value === null) return unknown;
   return { ...base, value, completeness: windowPartial(window, today, windowStart) ? "partial" : "complete" };
 }
 
 async function monthlySeries(client, entry, projectId, range, windows, today, windowStart, notes) {
   const since = maxDay(range.from, windowStart);
   const until = minDay(range.to, today);
-  let map = new Map();
-  let unreadable = 0;
+  let state = { map: new Map(), badKeys: new Set(), undated: 0, covers: false };
   if (since <= until) {
-    const read = readVisitRows(await aggregate(client, VISITS_AGGREGATE_PATH, projectId, "month", since, until, 100), monthKey);
-    map = read.map;
-    unreadable = read.unreadable;
+    const page = await aggregate(client, VISITS_AGGREGATE_PATH, projectId, "month", since, until, 100);
+    state = { ...readVisitRows(page.rows, monthKey, since.slice(0, 7), addDays(until, 1).slice(0, 7)), covers: page.covers };
   }
-  if (unreadable > 0) notes.push(`${entry.key}/${entry.project}: ${unreadable} monthly web analytics rows without a readable date, every month is unknown`);
+  const label = `${entry.key}/${entry.project}`;
+  if (state.undated > 0) notes.push(`${label}: ${state.undated} monthly web analytics rows without a readable date, every month is unknown`);
+  if (state.badKeys.size > 0) notes.push(`${label}: ${state.badKeys.size} monthly web analytics rows with unreadable or duplicate values, the affected months are unknown`);
   const make = (metric, unit, field) => ({
     metric,
     unit,
     dimensions: buildDimensions(entry),
-    points: windows.map((window) => monthlyPoint(window, today, windowStart, map, unreadable > 0, field)),
+    points: windows.map((window) => monthlyPoint(window, today, windowStart, state, field)),
   });
   return [make("page_views", "pageviews", "pageviews"), make("visitors", "visitors", "visitors")];
 }
@@ -147,18 +171,23 @@ function readEventRows(rows) {
   let unreadable = 0;
   let others = false;
   for (const row of rows) {
-    const count = numberOrNull(row?.count);
-    if (typeof row?.eventName !== "string" || count === null) {
+    const parsed = EventRow.safeParse(row);
+    if (!parsed.success) {
       unreadable += 1;
-    } else if (row.eventName === "Others") {
+    } else if (parsed.data.eventName === "Others") {
       others = true;
     } else {
-      const name = safeName(row.eventName);
-      if (name === null) skipped += 1;
-      else counts.set(name, (counts.get(name) ?? 0) + count);
+      const name = safeName(parsed.data.eventName);
+      if (name === null) {
+        skipped += 1;
+      } else {
+        const previous = counts.has(name) ? counts.get(name) : 0;
+        const total = previous === null ? null : previous + parsed.data.count;
+        counts.set(name, total !== null && total <= Number.MAX_SAFE_INTEGER ? total : null);
+      }
     }
   }
-  if (rows.length > 0 && unreadable === rows.length) throw shapeError();
+  if (rows.length > 0 && unreadable === rows.length) throw shapeError(RESOURCE);
   return { counts, skipped, unreadable, hidden: rows.length >= TOP_EVENTS || others || skipped > 0 || unreadable > 0 };
 }
 
@@ -169,9 +198,10 @@ async function eventSeries(client, entry, projectId, windows, today, windowStart
   for (const window of windows) {
     const since = maxDay(window.from, windowStart);
     const until = minDay(window.to, today);
-    let read = { counts: new Map(), hidden: false };
+    let read = { counts: new Map(), hidden: false, covers: false };
     if (since <= until) {
-      read = readEventRows(await aggregate(client, EVENTS_AGGREGATE_PATH, projectId, "eventName", since, until, TOP_EVENTS));
+      const page = await aggregate(client, EVENTS_AGGREGATE_PATH, projectId, "eventName", since, until, TOP_EVENTS);
+      read = { ...readEventRows(page.rows), covers: page.covers };
       skipped += read.skipped;
       unreadable += read.unreadable;
     }
@@ -182,7 +212,7 @@ async function eventSeries(client, entry, projectId, windows, today, windowStart
   if (unreadable > 0) notes.push(`${label}: ${unreadable} event rows were unreadable`);
   const totals = new Map();
   for (const { counts } of perWindow) {
-    for (const [name, count] of counts) totals.set(name, (totals.get(name) ?? 0) + count);
+    for (const [name, count] of counts) totals.set(name, (totals.get(name) ?? 0) + (count ?? 0));
   }
   const names = [...totals.entries()]
     .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
@@ -194,10 +224,12 @@ async function eventSeries(client, entry, projectId, windows, today, windowStart
     dimensions: buildDimensions(entry, { eventName: name }),
     points: windows.map((window, index) => {
       const base = { from: window.from, to: window.to };
-      if (window.to < windowStart || window.from > today) return { ...base, value: null, completeness: "unknown" };
-      const { counts, hidden } = perWindow[index];
-      if (!counts.has(name) && hidden) return { ...base, value: null, completeness: "unknown" };
-      return { ...base, value: counts.get(name) ?? 0, completeness: windowPartial(window, today, windowStart) ? "partial" : "complete" };
+      const unknown = { ...base, value: null, completeness: "unknown" };
+      if (window.to < windowStart || window.from > today) return unknown;
+      const { counts, hidden, covers } = perWindow[index];
+      const value = counts.has(name) ? counts.get(name) : !hidden && covers ? 0 : null;
+      if (value === null) return unknown;
+      return { ...base, value, completeness: windowPartial(window, today, windowStart) ? "partial" : "complete" };
     }),
   }));
 }
@@ -232,7 +264,7 @@ export async function collectWebAnalyticsSeries({ client, entry, projectId, rang
       ...(await dailySeries(client, entry, projectId, range, today, windowStart, notes)),
     ];
   } catch (error) {
-    notes.push(`${label}: web analytics unavailable: ${errorClass(error, "web analytics")}`);
+    notes.push(`${label}: web analytics unavailable: ${errorClass(error, RESOURCE)}`);
     return unknownWebAnalyticsSeries(entry, range, windows);
   }
   try {
@@ -244,5 +276,5 @@ export async function collectWebAnalyticsSeries({ client, entry, projectId, rang
 }
 
 export function webAnalyticsNote(windowStart, windowInfo) {
-  return `web analytics: production data, UTC days, reporting window ${windowInfo.months} month(s) (${windowInfo.source}), days before ${windowStart} are unknown`;
+  return `web analytics: production data, UTC days, reporting window ${windowInfo.months} month(s) (${windowInfo.source}), days before ${windowStart} are unknown, days absent from a response count as 0 only when the response echoes the requested range`;
 }

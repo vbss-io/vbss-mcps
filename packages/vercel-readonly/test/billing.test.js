@@ -12,7 +12,6 @@ const ROWS = [
   { ChargePeriodStart: "2026-11-03T00:00:00Z", BilledCost: 4, EffectiveCost: 3, ServiceName: "Functions", SkuId: "sku_fn", Tags: { ProjectName: "prj_bbb222" } },
   { ChargePeriodStart: "2026-11-04T00:00:00Z", BilledCost: 20, EffectiveCost: 10, ServiceName: "Pro Plan", SkuId: "sku_pro", Tags: {} },
   { ChargePeriodStart: "2026-11-04T00:00:00Z", BilledCost: 7, EffectiveCost: 7, ServiceName: "Functions", SkuId: "sku_fn", Tags: { ProjectId: "prj_other" } },
-  { ChargePeriodStart: "2025-01-05T00:00:00Z", BilledCost: 99, EffectiveCost: 99, ServiceName: "Old", Tags: { ProjectId: "prj_web-app" } },
 ];
 
 function context(route, extra = {}) {
@@ -66,7 +65,6 @@ test("snapshot builds cost per project and month with service and SKU dimensions
   assert.deepEqual(find(snapshot, "cost_effective_by_service", "alpha", { service: "Fast Data Transfer" }).points.map((point) => point.value), [1.25, 0]);
   assert.deepEqual(find(snapshot, "cost_effective_by_sku", "beta", { sku: "sku_fn" }).points.map((point) => point.value), [0, 3]);
   assert.equal(find(snapshot, "cost_effective_by_service", "alpha", { service: "Pro Plan" }), undefined);
-  assert.equal(find(snapshot, "cost_effective_by_service", "alpha", { service: "Old" }), undefined);
   assert.ok(snapshot.notes.some((note) => /1 charge rows without a project tag \(USD 10\) are team-level/.test(note)));
   assert.equal(snapshot.notes.some((note) => /unreadable/.test(note)), false);
 });
@@ -206,11 +204,43 @@ test("a charge row without a readable period, or a line that is not JSON, makes 
   }
 });
 
-test("rows outside the requested window never count as unreadable", async () => {
-  const outside = { ...GOOD, ChargePeriodStart: "2025-01-05T00:00:00Z", BilledCost: "x" };
-  const snapshot = await collectSourceSnapshot(context(billingRoute([GOOD, outside])), RANGE, NOW);
-  assert.equal(find(snapshot, "cost_billed", "alpha").points[0].value, 1);
-  assert.equal(snapshot.notes.some((note) => /unreadable/.test(note)), false);
+test("a charge row outside the requested range means the response does not match the request: every period is unknown", async () => {
+  for (const outside of [{ ...GOOD, ChargePeriodStart: "2025-01-05T00:00:00Z" }, { ...GOOD, ChargePeriodStart: "2027-01-05T00:00:00Z", BilledCost: "x" }]) {
+    const snapshot = await collectSourceSnapshot(context(billingRoute([GOOD, outside])), RANGE, NOW);
+    const costs = snapshot.series.filter((item) => item.metric.startsWith("cost_"));
+    assert.ok(costs.every((item) => item.points.every((point) => point.value === null && point.completeness === "unknown")));
+    assert.ok(snapshot.notes.includes("billing: 1 charge rows outside the requested range, every period is unknown"));
+  }
+  const onlyOutside = await collectSourceSnapshot(context(billingRoute([{ ...GOOD, ChargePeriodStart: "2020-11-03T00:00:00Z" }])), RANGE, NOW);
+  assert.ok(onlyOutside.series.filter((item) => item.metric === "cost_billed").every((item) => item.points.every((point) => point.value === null)));
+});
+
+test("tags without a project key are unreadable, and a ProjectId decides the project even when a ProjectName matches another", async () => {
+  const odd = await collectSourceSnapshot(context(billingRoute([GOOD, { ...GOOD, Tags: { projectname: "web-app" } }])), RANGE, NOW);
+  assert.equal(find(odd, "cost_billed", "alpha").points[0].value, null);
+  assert.ok(odd.notes.some((note) => /1 unreadable charge rows/.test(note)));
+  const conflicting = await collectSourceSnapshot(
+    context(billingRoute([GOOD, { ...GOOD, BilledCost: 50, EffectiveCost: 50, Tags: { ProjectId: "prj_other", ProjectName: "web-app" } }])),
+    RANGE,
+    NOW
+  );
+  assert.equal(find(conflicting, "cost_billed", "alpha").points[0].value, 1);
+  const team = await collectSourceSnapshot(context(billingRoute([GOOD, { ...GOOD, Tags: {} }])), RANGE, NOW);
+  assert.equal(find(team, "cost_billed", "alpha").points[0].value, 1);
+});
+
+test("negative costs are unreadable except credits and adjustments, and sums beyond the range are unknown", async () => {
+  const negative = await collectSourceSnapshot(context(billingRoute([GOOD, { ...GOOD, BilledCost: -3, EffectiveCost: -3 }])), RANGE, NOW);
+  assert.equal(find(negative, "cost_billed", "alpha").points[0].value, null);
+  const credit = await collectSourceSnapshot(context(billingRoute([GOOD, { ...GOOD, BilledCost: -3, EffectiveCost: -3, ChargeCategory: "Credit" }])), RANGE, NOW);
+  assert.equal(find(credit, "cost_billed", "alpha").points[0].value, -2);
+  for (const huge of [1e308, 9e14]) {
+    const rows = [{ ...GOOD, BilledCost: huge, EffectiveCost: huge }, { ...GOOD, BilledCost: huge, EffectiveCost: huge }];
+    const snapshot = await collectSourceSnapshot(context(billingRoute(rows)), RANGE, NOW);
+    assert.deepEqual(find(snapshot, "cost_billed", "alpha").points[0], { from: "2026-10-01", to: "2026-10-31", value: null, completeness: "unknown" });
+  }
+  const overflow = await collectSourceSnapshot(context(billingRoute([{ ...GOOD, BilledCost: 9e14, EffectiveCost: 9e14 }, { ...GOOD, BilledCost: 9e14, EffectiveCost: 9e14 }])), RANGE, NOW);
+  assert.ok(overflow.notes.includes("billing: 1 periods exceeded the numeric range and are unknown"));
 });
 
 test("when every charge row is unreadable the feature is unavailable with an unrecognized response shape", async () => {

@@ -124,7 +124,7 @@ test("errorClass names the failure class and resource without any API text or id
   assert.equal(errorClass(api(200), "domains"), "unrecognized response shape (domains)");
   assert.equal(errorClass(api(503), "domains"), "vercel error 503 (domains)");
   assert.equal(errorClass(new VercelApiError("boom"), "domains"), "network error (domains)");
-  assert.equal(errorClass(new Error("x"), "domains"), "domains error");
+  assert.equal(errorClass(new Error("Cannot read properties of null"), "domains"), "unexpected response (domains)");
   assert.ok(!errorClass(api(500), "domains").includes("prj_secret123"));
   assert.equal(isGateError(api(402)), true);
   assert.equal(isGateError(api(500)), false);

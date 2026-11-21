@@ -10,7 +10,7 @@ import {
   windowStartDay,
 } from "../src/analytics.js";
 import { collectSourceSnapshot } from "../src/source.js";
-import { assertSnapshotShape, healthyRoute, json, makeContext, NOW, TEAM, TOKEN, vercelFail } from "./helpers.js";
+import { assertSnapshotShape, echoed, healthyRoute, json, makeContext, NOW, TEAM, TOKEN, vercelFail } from "./helpers.js";
 
 const RANGE = { from: "2026-10-01", to: "2026-11-18" };
 const ONE_PROJECT = [{ key: "web-app", project: "alpha" }];
@@ -35,8 +35,8 @@ const EVENT_ROWS = [
 function waRoute(overrides = {}) {
   return (call) => {
     if (overrides[call.path]) return overrides[call.path](call);
-    if (call.path === VISITS_AGGREGATE_PATH) return json({ version: 1, data: call.query.by === "month" ? MONTH_ROWS : DAY_ROWS });
-    if (call.path === EVENTS_AGGREGATE_PATH) return json({ version: 1, data: EVENT_ROWS });
+    if (call.path === VISITS_AGGREGATE_PATH) return echoed(call, call.query.by === "month" ? MONTH_ROWS : DAY_ROWS);
+    if (call.path === EVENTS_AGGREGATE_PATH) return echoed(call, EVENT_ROWS);
     if (call.path === "/v7/deployments") return json({ deployments: [], pagination: { count: 0, next: null, prev: null } });
     return healthyRoute(call);
   };
@@ -111,7 +111,7 @@ test("analytics queries send the project id, the dimension, an exclusive-safe un
 });
 
 test("long ranges query the daily series in chunks of 90 days", async () => {
-  const ctx = context(waRoute({ [VISITS_AGGREGATE_PATH]: (call) => json({ data: call.query.by === "month" ? [] : [] }) }));
+  const ctx = context(waRoute({ [VISITS_AGGREGATE_PATH]: (call) => echoed(call, []) }));
   await collectSourceSnapshot(ctx, { from: "2025-11-20", to: "2026-11-18" }, NOW);
   const daily = ctx.calls.filter((call) => call.path === VISITS_AGGREGATE_PATH && call.query.by === "day");
   assert.equal(daily.length, 5);
@@ -196,12 +196,9 @@ test("unavailable or unrecognized visit data yields unknown analytics series and
 test("a row without a number is unknown for that field only", async () => {
   const route = waRoute({
     [VISITS_AGGREGATE_PATH]: (call) =>
-      json({
-        data:
-          call.query.by === "month"
+      echoed(call,           call.query.by === "month"
             ? [{ timestamp: "2026-10-01T00:00:00.000Z", pageviews: 5 }]
-            : [{ timestamp: "2026-11-17T00:00:00.000Z", pageviews: "n/a", visitors: 2 }],
-      }),
+            : [{ timestamp: "2026-11-17T00:00:00.000Z", visitors: 2 }],),
   });
   const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
   assertSnapshotShape(snapshot);
@@ -216,12 +213,9 @@ test("a row without a number is unknown for that field only", async () => {
 test("a row without a recognizable date makes its period unknown instead of zero, with a count note", async () => {
   const route = waRoute({
     [VISITS_AGGREGATE_PATH]: (call) =>
-      json({
-        data:
-          call.query.by === "month"
+      echoed(call,           call.query.by === "month"
             ? [{ timestamp: "2026-10-01T00:00:00.000Z", pageviews: 5, visitors: 4 }, { date: "2026-11", pageviews: 9, visitors: 9 }]
-            : [{ timestamp: "2026-11-17T00:00:00.000Z", pageviews: 3, visitors: 2 }, { timestamp: "17/11/2026", pageviews: 1, visitors: 1 }, { pageviews: 1 }],
-      }),
+            : [{ timestamp: "2026-11-17T00:00:00.000Z", pageviews: 3, visitors: 2 }, { timestamp: "17/11/2026", pageviews: 1, visitors: 1 }, { pageviews: 1 }],),
   });
   const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
   assertSnapshotShape(snapshot);
@@ -234,9 +228,10 @@ test("a row without a recognizable date makes its period unknown instead of zero
 test("only the chunk that returned an unreadable row has unknown days", async () => {
   const route = waRoute({
     [VISITS_AGGREGATE_PATH]: (call) => {
-      if (call.query.by === "month") return json({ data: [] });
-      if (call.query.since === "2025-11-20") return json({ data: [{ timestamp: "2025-11-21T00:00:00Z", pageviews: 1, visitors: 1 }, { nothing: true }] });
-      return json({ data: [{ timestamp: "2026-05-01T00:00:00Z", pageviews: 8, visitors: 5 }] });
+      if (call.query.by === "month") return echoed(call, []);
+      if (call.query.since === "2025-11-20") return echoed(call, [{ timestamp: "2025-11-21T00:00:00Z", pageviews: 1, visitors: 1 }, { nothing: true }]);
+      const inside = call.query.since <= "2026-05-01" && "2026-05-01" < call.query.until;
+      return echoed(call, inside ? [{ timestamp: "2026-05-01T00:00:00Z", pageviews: 8, visitors: 5 }] : []);
     },
   });
   const snapshot = await collectSourceSnapshot(context(route), { from: "2025-11-20", to: "2026-11-18" }, NOW);
@@ -261,7 +256,7 @@ test("event rows that hide names make absent events unknown: skipped names, the 
   ];
   for (const [rows, note] of cases) {
     const route = waRoute({
-      [EVENTS_AGGREGATE_PATH]: (call) => json({ data: call.query.since.startsWith("2026-10") ? rows : [{ eventName: "late", count: 1 }] }),
+      [EVENTS_AGGREGATE_PATH]: (call) => echoed(call, call.query.since.startsWith("2026-10") ? rows : [{ eventName: "late", count: 1 }]),
     });
     const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
     const signup = snapshot.series.find((item) => item.metric === "custom_events" && item.dimensions.eventName === "signup");
@@ -291,4 +286,108 @@ test("probeWebAnalytics reports availability and the class of a failure", async 
   assert.deepEqual(await probeWebAnalytics(shape.client, "prj_a"), { available: false, reason: "unrecognized response shape (web analytics)" });
   const denied = makeContext(() => vercelFail(403, "no"));
   assert.deepEqual(await probeWebAnalytics(denied.client, "prj_a"), { available: false, reason: "permission denied (web analytics)" });
+});
+
+function plain(call, data) {
+  return json({ version: 1, data });
+}
+
+test("without a range echo every day, month and event absent from the response is unknown, never 0", async () => {
+  const route = waRoute({
+    [VISITS_AGGREGATE_PATH]: (call) => plain(call, call.query.by === "month" ? MONTH_ROWS : DAY_ROWS),
+    [EVENTS_AGGREGATE_PATH]: (call) => plain(call, EVENT_ROWS),
+  });
+  const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+  assertSnapshotShape(snapshot);
+  assert.deepEqual(find(snapshot, "page_views").points.map((point) => point.value), [100, 30]);
+  const daily = find(snapshot, "page_views_daily").points;
+  assert.equal(daily.find((point) => point.from === "2026-11-17").value, 10);
+  assert.deepEqual(daily.find((point) => point.from === "2026-10-05"), { from: "2026-10-05", to: "2026-10-05", value: null, completeness: "unknown" });
+  const signup = snapshot.series.find((item) => item.metric === "custom_events" && item.dimensions.eventName === "signup");
+  assert.deepEqual(signup.points.map((point) => point.value), [5, 5]);
+  const sparse = waRoute({
+    [VISITS_AGGREGATE_PATH]: (call) => plain(call, call.query.by === "month" ? [MONTH_ROWS[0]] : []),
+  });
+  const second = await collectSourceSnapshot(context(sparse), RANGE, NOW);
+  assert.deepEqual(find(second, "page_views").points.map((point) => point.value), [100, null]);
+  assert.ok(find(second, "visitors_daily").points.every((point) => point.value === null && point.completeness === "unknown"));
+});
+
+test("an echo that does not cover the requested range, or has no usable dates, does not license zeros", async () => {
+  const clamped = waRoute({
+    [VISITS_AGGREGATE_PATH]: (call) => json({ query: { since: "2026-10-18", until: call.query.until }, data: [] }),
+  });
+  const first = await collectSourceSnapshot(context(clamped), RANGE, NOW);
+  assert.ok(find(first, "page_views_daily").points.every((point) => point.value === null));
+  const garbage = waRoute({
+    [VISITS_AGGREGATE_PATH]: () => json({ query: { since: "soon", until: 5 }, data: [] }),
+  });
+  const second = await collectSourceSnapshot(context(garbage), RANGE, NOW);
+  assert.ok(find(second, "visitors").points.every((point) => point.value === null));
+  const covering = waRoute({
+    [VISITS_AGGREGATE_PATH]: (call) => json({ query: { since: "2020-01-01", until: "2030-01-01" }, data: [] }),
+  });
+  const third = await collectSourceSnapshot(context(covering), RANGE, NOW);
+  assert.ok(find(third, "page_views_daily").points.every((point) => point.value === 0));
+});
+
+test("a row with a present but invalid number is unreadable: negative, string, non-finite or beyond the safe range", async () => {
+  for (const bad of [-5, "5", 1e308, 2 ** 60, {}, true, []]) {
+    const route = waRoute({
+      [VISITS_AGGREGATE_PATH]: (call) =>
+        echoed(
+          call,
+          call.query.by === "month"
+            ? [{ timestamp: "2026-10-01T00:00:00Z", pageviews: bad, visitors: 4 }, { timestamp: "2026-11-01T00:00:00Z", pageviews: 3, visitors: 2 }]
+            : [{ timestamp: "2026-11-17T00:00:00Z", pageviews: 3, visitors: bad }, { timestamp: "2026-11-16T00:00:00Z", pageviews: 1, visitors: 1 }]
+        ),
+    });
+    const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+    assertSnapshotShape(snapshot);
+    const months = find(snapshot, "visitors").points;
+    assert.equal(months[0].value, null);
+    assert.equal(months[1].value, 2);
+    const days = find(snapshot, "page_views_daily").points;
+    assert.equal(days.find((point) => point.from === "2026-11-17").value, null);
+    assert.equal(days.find((point) => point.from === "2026-11-16").value, 1);
+    assert.ok(snapshot.notes.includes("web-app/alpha: 1 monthly web analytics rows with unreadable or duplicate values, the affected months are unknown"));
+    assert.ok(snapshot.notes.includes("web-app/alpha: 1 daily web analytics rows with unreadable or duplicate values, the affected days are unknown"));
+  }
+});
+
+test("duplicate period rows are unreadable", async () => {
+  const route = waRoute({
+    [VISITS_AGGREGATE_PATH]: (call) =>
+      echoed(
+        call,
+        call.query.by === "month"
+          ? [{ timestamp: "2026-10-01T00:00:00Z", pageviews: 1, visitors: 1 }, { timestamp: "2026-10-01T00:00:00Z", pageviews: 2, visitors: 2 }]
+          : []
+      ),
+  });
+  const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+  assert.equal(find(snapshot, "page_views").points[0].value, null);
+});
+
+test("event counts that overflow when summed are unknown", async () => {
+  const route = waRoute({
+    [EVENTS_AGGREGATE_PATH]: (call) =>
+      echoed(call, [{ eventName: "signup", count: Number.MAX_SAFE_INTEGER }, { eventName: "signup", count: 5 }, { eventName: "signup", count: 5 }]),
+  });
+  const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+  const signup = snapshot.series.find((item) => item.metric === "custom_events" && item.dimensions.eventName === "signup");
+  assert.ok(signup.points.every((point) => point.value === null && point.completeness === "unknown"));
+});
+
+test("the visits schema fails the whole feature on a body without a data array, or on a count probe without pageviews", async () => {
+  for (const body of [{}, { data: null }, { data: "x" }, { data: { rows: [] } }, [], "text"]) {
+    const route = waRoute({ [VISITS_AGGREGATE_PATH]: () => json(body) });
+    const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+    assert.ok(snapshot.notes.includes("web-app/alpha: web analytics unavailable: unrecognized response shape (web analytics)"), JSON.stringify(body));
+    assert.ok(find(snapshot, "page_views").points.every((point) => point.value === null));
+  }
+  for (const data of [{ pageviews: -1 }, { pageviews: "3" }, {}, null]) {
+    const probe = makeContext(() => json({ data }));
+    assert.equal((await probeWebAnalytics(probe.client, "prj_a")).available, false);
+  }
 });

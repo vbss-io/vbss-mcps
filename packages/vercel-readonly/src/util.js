@@ -36,16 +36,24 @@ export function redact(text, secrets = []) {
   return output.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, `$1${REDACTED}`);
 }
 
+export class InputError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "InputError";
+  }
+}
+
 export function pathSegment(value) {
   const text = String(value);
   if (text === "" || text === "." || text === "..") {
-    throw new Error(`Invalid path segment "${text}"`);
+    throw new InputError(`Invalid path segment "${text}"`);
   }
   return encodeURIComponent(text);
 }
 
-export function messageOf(error, secrets = []) {
-  return redact(error?.message ? error.message : String(error), secrets);
+export function describeError(error, resource = "request", secrets = []) {
+  if (error?.name === "VercelApiError" || error?.name === "InputError") return redact(error.message, secrets);
+  return `unexpected response (${resource})`;
 }
 
 export function parseRetryAfter(value, nowMs = Date.now()) {
@@ -79,13 +87,13 @@ const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 export function normalizeDay(value, label) {
   if (typeof value !== "string" || value.trim() === "") {
-    throw new Error(`${label} is required (ISO date)`);
+    throw new InputError(`${label} is required (ISO date)`);
   }
   const text = value.trim();
   const day = DAY_PATTERN.test(text) ? text : text.slice(0, 10);
   const parsed = new Date(`${day}T00:00:00Z`);
   if (!DAY_PATTERN.test(day) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) {
-    throw new Error(`Invalid ${label}: "${value}"`);
+    throw new InputError(`Invalid ${label}: "${value}"`);
   }
   return day;
 }
@@ -96,11 +104,11 @@ export function parseRange(from, to) {
   const fromDay = normalizeDay(from, "from");
   const toDay = normalizeDay(to, "to");
   if (toDay < fromDay) {
-    throw new Error(`Invalid date range: to (${to}) is before from (${from})`);
+    throw new InputError(`Invalid date range: to (${to}) is before from (${from})`);
   }
   const spanDays = (Date.parse(`${toDay}T00:00:00Z`) - Date.parse(`${fromDay}T00:00:00Z`)) / 86400000 + 1;
   if (spanDays > MAX_RANGE_DAYS) {
-    throw new Error(`Date range spans ${spanDays} days, the maximum is ${MAX_RANGE_DAYS}`);
+    throw new InputError(`Date range spans ${spanDays} days, the maximum is ${MAX_RANGE_DAYS}`);
   }
   return { from: fromDay, to: toDay };
 }
@@ -199,7 +207,7 @@ export function validHostname(value) {
   if (typeof value !== "string" || value.length > 253) return false;
   const host = value.startsWith("*.") ? value.slice(2) : value;
   const labels = host.split(".");
-  return labels.every((label) => HOSTNAME_LABEL.test(label));
+  return labels.every((label) => HOSTNAME_LABEL.test(label) && !tokenLike(label));
 }
 
 export function hostnameOrNull(value) {
@@ -260,7 +268,7 @@ export function statusClass(status) {
 }
 
 export function errorClass(error, resource) {
-  if (error?.name !== "VercelApiError") return `${resource} error`;
+  if (error?.name !== "VercelApiError") return `unexpected response (${resource})`;
   const status = error.status ?? null;
   if (status === null) return `network error (${resource})`;
   if (status === 200) return `unrecognized response shape (${resource})`;

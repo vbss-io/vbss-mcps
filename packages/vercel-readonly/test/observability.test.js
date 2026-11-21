@@ -100,7 +100,7 @@ test("snapshot detects the request shape and builds daily series per project", a
   const day = (metric, date) => find(snapshot, metric).points.find((point) => point.from === date);
   assert.deepEqual(day("function_invocations", "2026-11-17"), { from: "2026-11-17", to: "2026-11-17", value: 100, completeness: "complete" });
   assert.deepEqual(day("function_invocations", "2026-11-18"), { from: "2026-11-18", to: "2026-11-18", value: 40, completeness: "partial" });
-  assert.equal(day("function_invocations", "2026-11-15").value, 0);
+  assert.deepEqual(day("function_invocations", "2026-11-15"), { from: "2026-11-15", to: "2026-11-15", value: null, completeness: "unknown" });
   assert.equal(day("function_errors_5xx", "2026-11-17").value, 2);
   assert.equal(day("fast_data_transfer_out", "2026-11-17").value, 5000);
   assert.equal(find(snapshot, "fast_data_transfer_out").unit, "bytes");
@@ -192,23 +192,23 @@ test("an endpoint that rejects every candidate shape is reported as unrecognized
   assert.ok(snapshot.notes.includes("observability core metrics unavailable: unrecognized request shape (observability)"));
   for (const series of obsSeries(snapshot)) assertAllUnknown(series);
   assert.equal(obsSeries(snapshot).length, 7);
-  assert.equal(ctx.calls.filter((call) => call.method === "POST").length, 4);
+  assert.equal(ctx.calls.filter((call) => call.method === "POST").length, 3);
 });
 
 test("a rejected shape is remembered for six hours so health and snapshots do not resend the probes", async () => {
   const ctx = context(obsRoute({ shape: { granularity: { never: true } } }));
   const posts = () => ctx.calls.filter((call) => call.method === "POST").length;
   await collectSourceHealth(ctx, NOW);
-  assert.equal(posts(), 4);
+  assert.equal(posts(), 3);
   const health = await collectSourceHealth(ctx, new Date(NOW.getTime() + 3600 * 1000));
   await collectSourceSnapshot(ctx, RANGE, new Date(NOW.getTime() + 2 * 3600 * 1000));
-  assert.equal(posts(), 4);
+  assert.equal(posts(), 3);
   assert.equal(health.details["capability.observability"], "unavailable: unrecognized request shape (observability)");
   await collectSourceSnapshot(ctx, RANGE, new Date(NOW.getTime() + REJECTION_TTL_MS + 1000));
-  assert.equal(posts(), 8);
+  assert.equal(posts(), 6);
   const other = context(obsRoute({ shape: { granularity: { never: true } } }));
   await collectSourceSnapshot(other, RANGE, NOW);
-  assert.equal(other.calls.filter((call) => call.method === "POST").length, 4);
+  assert.equal(other.calls.filter((call) => call.method === "POST").length, 3);
 });
 
 test("access errors are remembered for an hour, transient failures are not", async () => {
@@ -336,7 +336,7 @@ test("days older than the 30 day retention or in the future are unknown and cost
   assert.ok(find(future, "web_vitals_lcp_p75_ms").points.every((point) => point.value === null));
   const mixed = await collectSourceSnapshot(context(obsRoute()), { from: "2026-10-10", to: "2026-10-20" }, NOW);
   assert.equal(find(mixed, "function_invocations").points.find((point) => point.from === "2026-10-18").value, null);
-  assert.equal(find(mixed, "function_invocations").points.find((point) => point.from === "2026-10-19").value, 0);
+  assert.equal(find(mixed, "function_invocations").points.find((point) => point.from === "2026-10-19").value, null);
 });
 
 test("without a team the owner is the account id, and an unusable account makes every series unknown", async () => {
@@ -386,37 +386,119 @@ test("every query carries an explicit limit covering the window", async () => {
   assert.ok(probes.length > 0 && probes.every((call) => call.body.limit === 1));
 });
 
-test("missing days are zero only when the response was smaller than the limit", async () => {
-  const sub = (call) => {
-    const hours = Array.from({ length: 31 }, (_, index) => ({
-      timestamp: "2026-11-17T" + String(index % 24).padStart(2, "0") + ":00:00Z",
-      [call.body.aggregation]: 1,
-    }));
-    return json({ data: hours });
-  };
-  const probeDay = (call) => call.body.endTime === "2026-11-18T00:00:00.000Z" && call.body.startTime === "2026-11-17T00:00:00.000Z";
+test("days absent from the response are unknown, never 0, whatever the response size", async () => {
+  const snapshot = await collectSourceSnapshot(context(obsRoute()), RANGE, NOW);
+  const invocations = find(snapshot, "function_invocations").points;
+  assert.equal(invocations.find((point) => point.from === "2026-11-17").value, 100);
+  assert.deepEqual(invocations.find((point) => point.from === "2026-11-10"), { from: "2026-11-10", to: "2026-11-10", value: null, completeness: "unknown" });
+  assert.ok(invocations.every((point) => point.value !== 0));
+  assert.ok(snapshot.notes.some((note) => /days absent from a response are unknown/.test(note)));
+  const full = Array.from({ length: 31 }, (_, index) => ({ timestamp: new Date(Date.parse("2026-10-19T00:00:00Z") + index * 86400000).toISOString(), value: 0 }));
+  const zeros = obsRoute({ overrides: { [QUERY_PATH]: (call) => (call.body.limit === 1 ? obsRoute()(call) : json({ data: full })) } });
+  const explicit = await collectSourceSnapshot(context(zeros), RANGE, NOW);
+  assert.ok(find(explicit, "function_invocations").points.filter((point) => point.from >= "2026-10-19").every((point) => point.value === 0));
+});
+
+test("observability rows are validated strictly: timestamps, finite non-negative numbers, positive percentiles", async () => {
+  const cases = [
+    { timestamp: 1e20, value: 1 },
+    { timestamp: "17/11/2026", value: 1 },
+    { timestamp: true, value: 1 },
+    { value: 1 },
+    null,
+    "row",
+    { time: "2026-11-17T00:00:00Z", value: 1 },
+  ];
+  for (const bad of cases) {
+    const route = obsRoute({
+      overrides: {
+        [QUERY_PATH]: (call) => (call.body.limit === 1 ? obsRoute()(call) : json({ data: [{ timestamp: "2026-11-16T00:00:00Z", value: 3 }, bad] })),
+      },
+    });
+    const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+    assertSnapshotShape(snapshot);
+    for (const series of obsSeries(snapshot)) assertAllUnknown(series);
+    assert.ok(snapshot.notes.some((note) => /had 1 unreadable rows, the affected days are unknown/.test(note)), JSON.stringify(bad));
+  }
+});
+
+test("a dated row with an invalid value makes only its day unknown, and overflowing sums are unknown", async () => {
+  const bads = [-7, "5", 1e308, 2 ** 60, {}, true];
+  for (const bad of bads) {
+    const route = obsRoute({
+      overrides: {
+        [QUERY_PATH]: (call) =>
+          call.body.limit === 1
+            ? obsRoute()(call)
+            : json({ data: [{ timestamp: "2026-11-16T00:00:00Z", value: 3 }, { timestamp: "2026-11-17T00:00:00Z", value: bad }] }),
+      },
+    });
+    const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+    const points = find(snapshot, "function_invocations").points;
+    assert.equal(points.find((point) => point.from === "2026-11-16").value, 3);
+    assert.deepEqual(points.find((point) => point.from === "2026-11-17"), { from: "2026-11-17", to: "2026-11-17", value: null, completeness: "unknown" });
+  }
+  const huge = obsRoute({
+    overrides: {
+      [QUERY_PATH]: (call) =>
+        call.body.limit === 1
+          ? obsRoute()(call)
+          : json({ data: [{ timestamp: "2026-11-17T00:00:00Z", value: Number.MAX_SAFE_INTEGER }, { timestamp: "2026-11-17T06:00:00Z", value: Number.MAX_SAFE_INTEGER }] }),
+    },
+  });
+  const overflow = await collectSourceSnapshot(context(huge), RANGE, NOW);
+  assert.equal(find(overflow, "function_invocations").points.find((point) => point.from === "2026-11-17").value, null);
+});
+
+test("a zero or negative p75 is unreadable while a zero count is a real value", async () => {
   const route = obsRoute({
-    overrides: { [QUERY_PATH]: (call) => (probeDay(call) ? obsRoute()(call) : call.body.metric.endsWith("lcp_ms") ? obsRoute()(call) : sub(call)) },
+    overrides: {
+      [QUERY_PATH]: (call) => {
+        if (call.body.limit === 1) return obsRoute()(call);
+        return json({ data: [{ timestamp: "2026-11-17T00:00:00Z", value: 0 }] });
+      },
+    },
   });
   const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
-  const invocations = find(snapshot, "function_invocations").points;
-  assert.equal(invocations.find((point) => point.from === "2026-11-17").value, 31);
-  assert.deepEqual(invocations.find((point) => point.from === "2026-11-10"), { from: "2026-11-10", to: "2026-11-10", value: null, completeness: "unknown" });
-  assert.ok(snapshot.notes.includes("web-app/alpha: function_invocations returned 31 rows for a limit of 31, days missing from the response are unknown"));
-  const trusted = await collectSourceSnapshot(context(obsRoute()), RANGE, NOW);
-  assert.equal(find(trusted, "function_invocations").points.find((point) => point.from === "2026-11-10").value, 0);
-  assert.equal(trusted.notes.some((note) => /days missing from the response/.test(note)), false);
+  assert.equal(find(snapshot, "function_invocations").points.find((point) => point.from === "2026-11-17").value, 0);
+  assert.equal(find(snapshot, "web_vitals_lcp_p75_ms").points.find((point) => point.from === "2026-11-17").value, null);
+});
+
+test("the documented rows key must hold an array: a data object next to an empty series array is a shape error", async () => {
+  for (const body of [{ data: { points: [{ timestamp: "2026-11-17", value: 4 }] }, series: [] }, { error: { message: "x" }, rows: [] }, { rows: "x" }, {}, "text", 5, { data: null }]) {
+    const route = obsRoute({ overrides: { [QUERY_PATH]: (call) => (call.body.limit === 1 ? obsRoute()(call) : json(body)) } });
+    const snapshot = await collectSourceSnapshot(context(route), RANGE, NOW);
+    assert.ok(snapshot.notes.some((note) => /failed: unrecognized response shape \(observability\)/.test(note)), JSON.stringify(body));
+    for (const series of obsSeries(snapshot)) assertAllUnknown(series);
+  }
+});
+
+test("a speed-only success exercises the granularity but never records an unexercised count aggregation", async () => {
+  const route = obsRoute({ gate: { core: () => vercelFail(402, "plus") } });
+  const ctx = context(route);
+  await collectSourceSnapshot(ctx, RANGE, NOW);
+  assert.deepEqual(observabilityShape(ctx.client), { granularity: DAILY, countAggregation: null });
+  const speedBodies = ctx.calls.filter((call) => call.method === "POST" && call.body.metric.startsWith("vercel.speed_insights") && call.body.limit === 1).map((call) => JSON.stringify(call.body));
+  assert.equal(new Set(speedBodies).size, speedBodies.length);
+});
+
+test("the p75 probe is sent once per window, never once per count aggregation candidate", async () => {
+  const ctx = context(obsRoute({ shape: { granularity: { never: true } } }));
+  await collectSourceSnapshot(ctx, RANGE, NOW);
+  const probes = ctx.calls.filter((call) => call.method === "POST").map((call) => JSON.stringify(call.body));
+  assert.equal(new Set(probes).size, probes.length);
+  assert.equal(ctx.calls.filter((call) => call.method === "POST" && call.body.aggregation === "p75").length, 1);
 });
 
 test("parseObservabilityRows reads the usual envelopes, epoch timestamps and every value key", () => {
   const day = "2026-11-17";
-  const ms = Date.parse(`${day}T00:00:00Z`);
+  const ms = Date.parse(day + "T00:00:00Z");
   const value = (response, aggregation, kind) => parseObservabilityRows(response, aggregation, kind).byDay.get(day);
   for (const envelope of [(rows) => rows, (rows) => ({ data: rows }), (rows) => ({ rows }), (rows) => ({ results: rows }), (rows) => ({ series: rows })]) {
-    assert.equal(value(envelope([{ timestamp: `${day}T00:00:00Z`, value: 7 }]), "sum"), 7);
+    assert.equal(value(envelope([{ timestamp: day + "T00:00:00Z", value: 7 }]), "sum"), 7);
   }
-  assert.equal(value([{ time: ms, sum: 3 }], "sum"), 3);
-  assert.equal(value([{ bucket: ms / 1000, count: 4 }], "count"), 4);
+  assert.equal(value([{ timestamp: ms, sum: 3 }], "sum"), 3);
+  assert.equal(value([{ timestamp: ms / 1000, count: 4 }], "count"), 4);
   assert.equal(value([{ timestamp: ms, p75: 9 }], "p75", "p75"), 9);
   assert.equal(value([{ timestamp: ms, other: 1 }], "sum"), null);
   assert.equal(parseObservabilityRows({ data: [] }, "sum").byDay.size, 0);
