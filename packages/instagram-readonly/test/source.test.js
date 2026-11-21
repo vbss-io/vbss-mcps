@@ -427,7 +427,8 @@ test("source_snapshot truncates the media listing, marking the cut month partial
   assert.equal(published[0].completeness, "unknown");
   assert.equal(published[0].value, null);
   const january = published.find((point) => point.from === "2026-01-01");
-  assert.equal(january.completeness, "partial");
+  assert.deepEqual([january.value, january.completeness], [null, "unknown"]);
+  assert.equal(published.find((point) => point.from === "2026-02-01").completeness, "complete");
   assert.equal(published.find((point) => point.from === "2026-06-01").completeness, "complete");
   assert.ok(snapshot.notes.some((note) => /media list truncated at 300 posts/.test(note)));
   const mediaCalls = ctx.calls.filter((call) => call.path === MEDIA_PATH);

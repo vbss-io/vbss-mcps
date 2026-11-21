@@ -87,6 +87,7 @@ async function checkAccount(ctx, account, now, today) {
         problems.push(`${account.key}/${account.project}: token refresh failed: ${session.refreshError}`);
       }
       profile = await fetchProfile(ctx.client, token);
+      facts[`${prefix}.profileFieldsMissing`] = profile.missing.length > 0 ? profile.missing.join(",") : null;
       if (profile.invalid.length > 0) problems.push(`${account.key}/${account.project}: profile fields unrecognized (${profile.invalid.join(", ")})`);
       await ctx.store.recordTotals(account.key, today, profile);
       try {
@@ -231,6 +232,9 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
   let truncated = false;
   let invalidRows = 0;
   let emptyWithNext = 0;
+  let ordered = true;
+  let previousMs = Infinity;
+  let oldestDay = "9999-12-31";
   const seenCursors = new Set();
   for (let pages = 1; ; pages++) {
     const page = await fetchMediaPage(ctx.client, {
@@ -243,7 +247,11 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
     });
     invalidRows += page.invalid;
     for (const item of page.items) {
-      const day = dayInZone(Date.parse(item.timestamp), timeZone);
+      const itemMs = Date.parse(item.timestamp);
+      if (itemMs > previousMs) ordered = false;
+      previousMs = itemMs;
+      const day = dayInZone(itemMs, timeZone);
+      if (day < oldestDay) oldestDay = day;
       if (day >= range.from && day <= range.to && !posts.some((post) => post.id === item.id)) {
         posts.push({ id: item.id, timestamp: item.timestamp, day, insights: null, flag: splitFlag(item) });
       }
@@ -294,17 +302,17 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
   if (withoutInsights > 0) notes.push(`${label}: ${withoutInsights} posts without insights are left out of the post_* sums`);
   if (invalidInsights > 0) notes.push(`${label}: ${invalidInsights} posts with unrecognized insights are left out of the post_* sums`);
   if (invalidRows > 0) notes.push(`${label}: ${invalidRows} media rows unrecognized, the monthly post series are reported as unknown`);
-  if (truncated) notes.push(`${label}: media list truncated at ${posts.length} posts, older months are partial or unknown`);
-  const oldestDay = posts.reduce((min, post) => (post.day < min ? post.day : min), "9999-12-31");
-  return { posts, truncated, oldestDay, unreliable: invalidRows > 0 };
+  if (truncated) notes.push(`${label}: media list truncated at ${posts.length} posts, months not fully covered are reported as unknown`);
+  if (truncated && !ordered) notes.push(`${label}: media list was not newest-first, every monthly series is reported as unknown`);
+  return { posts, truncated, oldestDay, ordered, unreliable: invalidRows > 0 };
 }
 
 function monthlyPoints(windows, media, today, nowMs) {
   return windows.map((window) => {
     const base = { from: window.from, to: window.to };
     if (media === null || media.unreliable || window.from > today) return unknownPoint(window.from, window.to);
-    if (media.truncated && window.to < media.oldestDay) return unknownPoint(window.from, window.to);
-    const partialWindow = isPartialWindow(window, today) || (media.truncated && window.from < media.oldestDay);
+    if (media.truncated && (!media.ordered || window.from <= media.oldestDay)) return unknownPoint(window.from, window.to);
+    const partialWindow = isPartialWindow(window, today);
     const inMonth = media.posts.filter((post) => post.day >= window.from && post.day <= window.to);
     const recent = inMonth.some((post) => nowMs - Date.parse(post.timestamp) < RECENT_POST_DAYS * 86400000);
     return { ...base, posts: inMonth, partialWindow, recent };
@@ -363,6 +371,7 @@ export async function collectSourceSnapshot(ctx, { from, to }, now = new Date())
       await ctx.tokens.withToken(account, async (token, session) => {
         if (session.datesUnreadable) notes.push(`${label}: token dates unreadable`);
         const profile = await fetchProfile(ctx.client, token);
+        if (profile.missing.length > 0) notes.push(`${label}: profile fields missing (${profile.missing.join(", ")}), reported as unknown`);
         if (profile.invalid.length > 0) notes.push(`${label}: profile fields unrecognized (${profile.invalid.join(", ")}), reported as unknown`);
         await ctx.store.recordTotals(account.key, today, profile);
         if (days.length > 0) daily = await collectDaily(ctx, account, token, profile.userId, { from: range.from, to: dayEnd }, today, notes, label);

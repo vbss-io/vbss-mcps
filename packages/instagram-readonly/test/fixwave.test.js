@@ -86,7 +86,7 @@ test("empty pages that keep carrying next cursors end as truncated, never as zer
   const looped = await collectSourceSnapshot(second, RANGE, NOW);
   assert.deepEqual(repeated.seen, [null, "SAME"]);
   assert.ok(looped.notes.some((note) => /media list truncated/.test(note)));
-  assert.equal(findSeries(looped, "posts_published").points[0].completeness, "partial");
+  assert.equal(findSeries(looped, "posts_published").points[0].completeness, "unknown");
 
   let calls = 0;
   const endless = (call) => (call.path === MEDIA ? json(empty(`E${(calls += 1)}`)) : undefined);

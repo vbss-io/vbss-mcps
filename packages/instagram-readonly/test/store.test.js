@@ -189,11 +189,11 @@ test("history: one file per day, rewritten in place, listed, read and capped", a
   for (let index = 0; index < HISTORY_CAP_DAYS + 3; index++) {
     fs.files.set(at("history", "cap", `${addDays("2020-01-01", index)}.json`), "{}");
   }
-  await store.recordTotals("cap", "2030-01-01", { followers: 1 });
+  await store.recordTotals("cap", "2026-11-18", { followers: 1 });
   const days = await store.historyDays("cap");
   assert.equal(days.length, HISTORY_CAP_DAYS);
   assert.equal(days[0], addDays("2020-01-01", 4));
-  assert.equal(days.at(-1), "2030-01-01");
+  assert.equal(days.at(-1), "2026-11-18");
 });
 
 test("daily cache keeps one file per metric per day and prunes the oldest days", async () => {

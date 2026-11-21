@@ -77,8 +77,12 @@ export function parseProfile(body) {
   const id = ProfileId.safeParse(idCandidate);
   if (!id.success) throw shapeError("profile");
   const invalid = [];
+  const missing = [];
   const counted = (field, value) => {
-    if (!present(value)) return null;
+    if (!present(value)) {
+      missing.push(field);
+      return null;
+    }
     const parsed = countOrNull(value);
     if (parsed === null) invalid.push(field);
     return parsed;
@@ -93,6 +97,7 @@ export function parseProfile(body) {
     follows: counted("follows_count", raw.follows_count),
     mediaCount: counted("media_count", raw.media_count),
     invalid,
+    missing,
   };
 }
 

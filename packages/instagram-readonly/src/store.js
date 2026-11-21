@@ -13,6 +13,8 @@ export const ORPHAN_MS = 2 * 60000;
 export const TRANSIENT_ATTEMPTS = 6;
 
 const TRANSIENT_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const HISTORY_FIELDS = ["followers", "follows", "mediaCount"];
+const DAY_MS = 86400000;
 const DAY_FILE = /^(\d{4}-\d{2}-\d{2})\.json$/;
 const SEGMENT = /^\d{5,25}$/;
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{1,24}$/;
@@ -93,12 +95,16 @@ export function createStore({
     return true;
   }
 
-  async function writeJsonRaw(rel, data) {
+  async function writeJsonRaw(rel, data, finalize = null) {
     await ensureParent(rel);
     const target = abs(rel);
     const temp = `${target}.${pid}.${random()}.tmp`;
     try {
       await fs.writeFile(temp, `${JSON.stringify(data)}\n`, { encoding: "utf8", mode: 0o600 });
+      if (finalize !== null) {
+        const latest = await finalize();
+        if (JSON.stringify(latest) !== JSON.stringify(data)) await fs.writeFile(temp, `${JSON.stringify(latest)}\n`, { encoding: "utf8", mode: 0o600 });
+      }
       await retryTransient(() => fs.rename(temp, target));
     } catch (error) {
       await fs.rm(temp, { force: true }).catch(() => {});
@@ -225,27 +231,34 @@ export function createStore({
 
   const recordTotals = guarded(async (key, day, totals) => {
     const rel = `history/${key}/${day}.json`;
-    const existing = parseHistoryRow(await readJsonRaw(rel));
-    const merged = {};
-    for (const field of ["followers", "follows", "mediaCount"]) {
-      const fresh = countOrNull(totals[field]);
-      merged[field] = fresh !== null ? fresh : (existing?.[field] ?? null);
-    }
-    if (Object.values(merged).every((value) => value === null)) return;
-    await writeJsonRaw(rel, merged);
+    const fresh = {};
+    for (const field of HISTORY_FIELDS) fresh[field] = countOrNull(totals[field]);
+    if (Object.values(fresh).every((value) => value === null)) return;
+    const merge = async () => {
+      const existing = parseHistoryRow(await readJsonRaw(rel));
+      const merged = {};
+      for (const field of HISTORY_FIELDS) merged[field] = fresh[field] !== null ? fresh[field] : (existing?.[field] ?? null);
+      return merged;
+    };
+    await writeJsonRaw(rel, await merge(), merge);
     await prune(`history/${key}`, HISTORY_CAP_DAYS, byName);
   });
 
-  const historyDays = guarded(async (key) =>
-    (await listRaw(`history/${key}`))
+  const latestHistoryDay = () => new Date(now() + DAY_MS).toISOString().slice(0, 10);
+
+  const historyDays = guarded(async (key) => {
+    const limit = latestHistoryDay();
+    return (await listRaw(`history/${key}`))
       .map((name) => DAY_FILE.exec(name)?.[1])
-      .filter((day) => day !== undefined && isPlausibleDay(day))
-      .sort()
-  );
+      .filter((day) => day !== undefined && isPlausibleDay(day) && day <= limit)
+      .sort();
+  });
 
   const readHistory = guarded(async (key, days) => {
     const history = {};
+    const limit = latestHistoryDay();
     for (const day of days) {
+      if (day > limit) continue;
       const row = await readJsonRaw(`history/${key}/${day}.json`);
       const parsed = parseHistoryRow(row);
       if (parsed !== null) history[day] = parsed;

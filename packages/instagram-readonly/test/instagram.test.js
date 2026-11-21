@@ -35,6 +35,7 @@ test("fetchProfile maps the fields and uses user_id for the endpoints", async ()
     follows: 80,
     mediaCount: 42,
     invalid: [],
+    missing: [],
   });
   assert.equal(calls[0].path, "/v27.0/me");
   assert.equal(calls[0].query.fields, "user_id,username,account_type,followers_count,follows_count,media_count");
