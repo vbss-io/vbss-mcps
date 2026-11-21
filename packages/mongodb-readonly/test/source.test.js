@@ -582,7 +582,8 @@ test("source_health honours the zone for the date window", async () => {
   });
   await server.call("source_health");
   const latest = pipelines.find((pipeline) => pipeline.some((stage) => "$sort" in stage));
-  assert.deepEqual(latest[0].$match.createdAt.$gte, new Date("2026-08-20T03:00:00Z"));
+  const window = latest[0].$match.createdAt ?? latest[0].$match.$and[0].createdAt;
+  assert.deepEqual(window.$gte, new Date("2026-08-20T03:00:00Z"));
 });
 
 test("source_health flags a metric whose dimensions exceed maxDistinct as a problem", async () => {
