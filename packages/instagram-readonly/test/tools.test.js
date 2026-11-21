@@ -32,6 +32,7 @@ import {
   findSeries,
   validState,
   withRoute,
+  mid,
 } from "./helpers.js";
 
 function register(route, options = {}) {
@@ -61,7 +62,7 @@ test("list_accounts returns profile totals and reports a failing account inline"
     media_count: 42,
   });
   assert.equal(accounts[1].key, "indigo");
-  assert.match(accounts[1].error, /HTTP 400/);
+  assert.match(accounts[1].error, /bad request/);
   assert.ok(!JSON.stringify(accounts).includes(STATE_TOKEN));
 });
 
@@ -105,7 +106,7 @@ test("account_insights refuses windows over 30 days and removed or unknown metri
 test("account_insights reports a failing metric inline and resolves accounts by project label", async () => {
   const { server } = register(withRoute(insightsOnly("views", () => igFail(400, `nope ${STATE_TOKEN}`))));
   const output = parseText(await server.call("account_insights", { account: "proj-retro", metrics: ["views", "reach"], since: "2026-11-10", until: "2026-11-12" }));
-  assert.match(output.metrics[0].error, /HTTP 400/);
+  assert.match(output.metrics[0].error, /bad request/);
   assert.ok(!JSON.stringify(output).includes(STATE_TOKEN));
   assert.equal(output.metrics[1].points.length, 3);
 });
@@ -130,13 +131,13 @@ test("account resolution rejects unknown and ambiguous accounts", async () => {
 
 test("list_media returns metadata and insights without captions or other people's data", async () => {
   const items = [
-    { ...mediaItem("m1", "2026-11-16T10:00:00+0000"), caption: "private caption", username: "other_person" },
-    mediaItem("m2", "2026-11-10T10:00:00+0000", { media_type: "CAROUSEL_ALBUM" }),
+    { ...mediaItem(mid(1), "2026-11-16T10:00:00+0000"), caption: "private caption", username: "other_person" },
+    mediaItem(mid(2), "2026-11-10T10:00:00+0000", { media_type: "CAROUSEL_ALBUM" }),
   ];
   const route = withRoute(
     (call) => (call.path === `/v27.0/${USER_ID}/media` ? json(mediaBody(items, "NEXT")) : undefined),
     (call) => {
-      if (call.path === "/v27.0/m2/insights") {
+      if (call.path === `/v27.0/${mid(2)}/insights`) {
         const metrics = call.query.metric.split(",");
         if (metrics.length > 1) return igFail(400, "unsupported");
         if (metrics[0] === "views") return igFail(400, "views unsupported for albums");
@@ -149,7 +150,7 @@ test("list_media returns metadata and insights without captions or other people'
   const output = parseText(await server.call("list_media", { account: "ridgeline", limit: 2, since: "2026-11-01" }));
   assert.equal(output.count, 2);
   assert.equal(output.moreAvailable, true);
-  assert.deepEqual(Object.keys(output.media[0]).sort(), ["comments_count", "id", "insights", "like_count", "media_product_type", "media_type", "permalink", "timestamp", "unsupported_insights"]);
+  assert.deepEqual(Object.keys(output.media[0]).sort(), ["comments_count", "id", "insights", "invalid_insights", "like_count", "media_product_type", "media_type", "permalink", "timestamp", "unsupported_insights"]);
   assert.equal(output.media[0].insights.reach, 100);
   assert.deepEqual(output.media[0].unsupported_insights, []);
   assert.deepEqual(output.media[1].insights, { reach: 3, views: null, saved: 3, shares: 3, total_interactions: 3 });
@@ -165,7 +166,7 @@ test("list_media skips insights for an empty metric list, validates metrics and 
   const { server, ctx } = register(healthyRoute);
   const bare = parseText(await server.call("list_media", { account: "ridgeline", limit: 2, metrics: [] }));
   assert.equal(bare.media[0].insights, undefined);
-  assert.ok(!ctx.calls.some((call) => call.path.endsWith("/insights") && call.path.includes("/m")));
+  assert.ok(!ctx.calls.some((call) => call.path.endsWith("/insights") && call.path.includes("/179")));
   const bad = await server.call("list_media", { account: "ridgeline", limit: 2, metrics: ["impressions"] });
   assert.match(bad.content[0].text, /not available/);
   const unknown = await server.call("list_media", { account: "ridgeline", limit: 2, metrics: ["bogus"] });
@@ -179,11 +180,11 @@ test("list_media skips insights for an empty metric list, validates metrics and 
 });
 
 test("list_media keeps a post when its insights call fails and fails on an expired token", async () => {
-  const flaky = register(withRoute((call) => (call.path === "/v27.0/m1/insights" ? new Response("boom", { status: 500 }) : undefined)));
+  const flaky = register(withRoute((call) => (call.path === `/v27.0/${mid(1)}/insights` ? new Response("boom", { status: 500 }) : undefined)));
   const output = parseText(await flaky.server.call("list_media", { account: "ridgeline", limit: 2 }));
-  assert.match(output.media[0].insights_error, /HTTP 500/);
+  assert.match(output.media[0].insights_error, /instagram error 500/);
   assert.equal(output.media[1].insights.reach, 100);
-  const expired = register(withRoute((call) => (call.path === "/v27.0/m1/insights" ? igFail(400, "Session has expired", { code: 190 }) : undefined)));
+  const expired = register(withRoute((call) => (call.path === `/v27.0/${mid(1)}/insights` ? igFail(400, "Session has expired", { code: 190 }) : undefined)));
   const result = await expired.server.call("list_media", { account: "ridgeline", limit: 2 });
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /generate a new token/);

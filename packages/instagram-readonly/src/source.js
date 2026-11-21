@@ -15,6 +15,7 @@ import {
   dayInZone,
   daysBetween,
   isPartialWindow,
+  isPlausibleDay,
   messageOf,
   monthWindows,
   parseRange,
@@ -28,6 +29,7 @@ export const CONTRACT_VERSION = 1;
 export const MAX_SNAPSHOT_MEDIA = 300;
 export const RECENT_POST_DAYS = 7;
 export const INSIGHTS_LAG_DAYS = 2;
+export const MAX_MEDIA_PAGES = 40;
 
 export const FINAL_POST_AGE_MS = 7 * 86400000;
 export const MEDIA_CACHE_REFRESH_MS = 7 * 86400000;
@@ -78,15 +80,23 @@ async function checkAccount(ctx, account, now, today) {
       facts[`${prefix}.token.expiryKnown`] = session.expiryKnown;
       facts[`${prefix}.token.refreshed`] = session.refreshed;
       facts[`${prefix}.token.refreshDiscarded`] = session.refreshDiscarded;
+      facts[`${prefix}.token.datesUnreadable`] = session.datesUnreadable;
+      if (session.datesUnreadable) problems.push(`${account.key}/${account.project}: token dates unreadable`);
       if (session.refreshError !== null) {
         facts[`${prefix}.token.refreshError`] = session.refreshError;
         problems.push(`${account.key}/${account.project}: token refresh failed: ${session.refreshError}`);
       }
       profile = await fetchProfile(ctx.client, token);
+      facts[`${prefix}.profileFieldsMissing`] = profile.missing.length > 0 ? profile.missing.join(",") : null;
+      if (profile.invalid.length > 0) problems.push(`${account.key}/${account.project}: profile fields unrecognized (${profile.invalid.join(", ")})`);
       await ctx.store.recordTotals(account.key, today, profile);
       try {
         const page = await fetchMediaPage(ctx.client, { token, userId: profile.userId, limit: 1 });
         latest = page.items[0]?.timestamp ?? null;
+        if (page.invalid > 0) {
+          problems.push(`${account.key}/${account.project}: media response had ${page.invalid} unrecognized rows`);
+          facts[`${prefix}.mediaOk`] = false;
+        }
       } catch (error) {
         if (isExpiredCredential(error)) throw error;
         problems.push(`${account.key}/${account.project}: media query failed: ${messageOf(error, secrets)}`);
@@ -199,6 +209,7 @@ async function collectDaily(ctx, account, token, userId, range, today, notes, la
     try {
       const result = await fetchDailyMetric(ctx.client, { token, userId, metric: item.apiMetric, from, to, timeZone, today }, cache);
       results.set(item.metric, result.days);
+      if (result.invalid > 0) notes.push(`${label}: ${result.invalid} ${item.metric} rows unrecognized, the affected days are reported as unknown`);
       if (result.days.size === 0) notes.push(`${label}: ${item.metric} returned no data for ${from}..${to}, reported as unknown`);
     } catch (error) {
       if (isExpiredCredential(error)) throw error;
@@ -219,7 +230,13 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
   const posts = [];
   let after = null;
   let truncated = false;
-  for (;;) {
+  let invalidRows = 0;
+  let emptyWithNext = 0;
+  let ordered = true;
+  let previousMs = Infinity;
+  let oldestDay = "9999-12-31";
+  const seenCursors = new Set();
+  for (let pages = 1; ; pages++) {
     const page = await fetchMediaPage(ctx.client, {
       token,
       userId,
@@ -228,24 +245,39 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
       until: toEpochSeconds(zonedDayEndMs(range.to, timeZone)),
       after,
     });
+    invalidRows += page.invalid;
     for (const item of page.items) {
-      const day = dayInZone(Date.parse(item.timestamp), timeZone);
-      if (day >= range.from && day <= range.to) posts.push({ id: item.id, timestamp: item.timestamp, day, insights: null, flag: splitFlag(item) });
+      const itemMs = Date.parse(item.timestamp);
+      if (itemMs > previousMs) ordered = false;
+      previousMs = itemMs;
+      const day = dayInZone(itemMs, timeZone);
+      if (day < oldestDay) oldestDay = day;
+      if (day >= range.from && day <= range.to && !posts.some((post) => post.id === item.id)) {
+        posts.push({ id: item.id, timestamp: item.timestamp, day, insights: null, flag: splitFlag(item) });
+      }
     }
     after = page.nextAfter;
-    if (after === null || page.items.length === 0) break;
-    if (posts.length >= MAX_SNAPSHOT_MEDIA) {
+    if (page.brokenPaging) {
       truncated = true;
       break;
     }
+    if (after === null) break;
+    emptyWithNext = page.items.length === 0 ? emptyWithNext + 1 : 0;
+    if (emptyWithNext >= 2 || seenCursors.has(after) || posts.length >= MAX_SNAPSHOT_MEDIA || pages >= MAX_MEDIA_PAGES) {
+      truncated = true;
+      break;
+    }
+    seenCursors.add(after);
   }
   const cached = await ctx.store.readMediaCache(account.key, posts.map((post) => post.id));
   const fresh = {};
   let withoutInsights = 0;
+  let invalidInsights = 0;
   for (const post of posts) {
     const finalized = nowMs - Date.parse(post.timestamp) > FINAL_POST_AGE_MS;
     const hit = cached[post.id];
-    if (finalized && hit && nowMs - Date.parse(hit.fetchedAt) < MEDIA_CACHE_REFRESH_MS) {
+    const cacheAge = hit ? nowMs - Date.parse(hit.fetchedAt) : NaN;
+    if (finalized && cacheAge >= 0 && cacheAge < MEDIA_CACHE_REFRESH_MS) {
       post.insights = hit.values;
       continue;
     }
@@ -258,7 +290,8 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
       });
       if (result.split) await ctx.store.setFlag(account.key, post.flag);
       post.insights = result.values;
-      if (finalized) fresh[post.id] = { fetchedAt: new Date(nowMs).toISOString(), publishedAt: post.timestamp, values: result.values };
+      if (result.invalid.length > 0) invalidInsights += 1;
+      else if (finalized) fresh[post.id] = { fetchedAt: new Date(nowMs).toISOString(), publishedAt: post.timestamp, values: result.values };
     } catch (error) {
       if (isExpiredCredential(error)) throw error;
       withoutInsights += 1;
@@ -267,17 +300,19 @@ async function collectMedia(ctx, account, token, userId, range, notes, label, no
   }
   if (Object.keys(fresh).length > 0) await ctx.store.writeMediaCache(account.key, fresh);
   if (withoutInsights > 0) notes.push(`${label}: ${withoutInsights} posts without insights are left out of the post_* sums`);
-  if (truncated) notes.push(`${label}: media list truncated at ${posts.length} posts, older months are partial or unknown`);
-  const oldestDay = posts.reduce((min, post) => (post.day < min ? post.day : min), "9999-12-31");
-  return { posts, truncated, oldestDay };
+  if (invalidInsights > 0) notes.push(`${label}: ${invalidInsights} posts with unrecognized insights are left out of the post_* sums`);
+  if (invalidRows > 0) notes.push(`${label}: ${invalidRows} media rows unrecognized, the monthly post series are reported as unknown`);
+  if (truncated) notes.push(`${label}: media list truncated at ${posts.length} posts, months not fully covered are reported as unknown`);
+  if (truncated && !ordered) notes.push(`${label}: media list was not newest-first, every monthly series is reported as unknown`);
+  return { posts, truncated, oldestDay, ordered, unreliable: invalidRows > 0 };
 }
 
 function monthlyPoints(windows, media, today, nowMs) {
   return windows.map((window) => {
     const base = { from: window.from, to: window.to };
-    if (media === null) return unknownPoint(window.from, window.to);
-    if (media.truncated && window.to < media.oldestDay) return unknownPoint(window.from, window.to);
-    const partialWindow = isPartialWindow(window, today) || (media.truncated && window.from < media.oldestDay);
+    if (media === null || media.unreliable || window.from > today) return unknownPoint(window.from, window.to);
+    if (media.truncated && (!media.ordered || window.from <= media.oldestDay)) return unknownPoint(window.from, window.to);
+    const partialWindow = isPartialWindow(window, today);
     const inMonth = media.posts.filter((post) => post.day >= window.from && post.day <= window.to);
     const recent = inMonth.some((post) => nowMs - Date.parse(post.timestamp) < RECENT_POST_DAYS * 86400000);
     return { ...base, posts: inMonth, partialWindow, recent };
@@ -295,9 +330,22 @@ function monthlySeriesPoints(prepared, field) {
     const known = posts.filter((post) => post.insights?.[field] !== null && post.insights?.[field] !== undefined);
     if (known.length === 0) return unknownPoint(from, to);
     const value = known.reduce((sum, post) => sum + post.insights[field], 0);
+    if (!Number.isSafeInteger(value)) return unknownPoint(from, to);
     const partial = partialWindow || recent || known.length < posts.length;
     return { from, to, value, completeness: partial ? "partial" : "complete" };
   });
+}
+
+function finalPoint(point) {
+  const valid =
+    point.value !== null &&
+    point.completeness !== "unknown" &&
+    Number.isSafeInteger(point.value) &&
+    point.value >= 0 &&
+    isPlausibleDay(point.from) &&
+    isPlausibleDay(point.to);
+  if (valid) return point;
+  return unknownPoint(point.from, point.to);
 }
 
 function seriesKey(series) {
@@ -320,8 +368,11 @@ export async function collectSourceSnapshot(ctx, { from, to }, now = new Date())
     let daily = null;
     let media = null;
     try {
-      await ctx.tokens.withToken(account, async (token) => {
+      await ctx.tokens.withToken(account, async (token, session) => {
+        if (session.datesUnreadable) notes.push(`${label}: token dates unreadable`);
         const profile = await fetchProfile(ctx.client, token);
+        if (profile.missing.length > 0) notes.push(`${label}: profile fields missing (${profile.missing.join(", ")}), reported as unknown`);
+        if (profile.invalid.length > 0) notes.push(`${label}: profile fields unrecognized (${profile.invalid.join(", ")}), reported as unknown`);
         await ctx.store.recordTotals(account.key, today, profile);
         if (days.length > 0) daily = await collectDaily(ctx, account, token, profile.userId, { from: range.from, to: dayEnd }, today, notes, label);
         try {
@@ -365,14 +416,15 @@ export async function collectSourceSnapshot(ctx, { from, to }, now = new Date())
     if (keyA < keyB) return -1;
     return keyA > keyB ? 1 : 0;
   });
-  const period = { from: `${range.from}T00:00:00.000Z`, to: `${range.to}T23:59:59.000Z` };
-  const revision = createHash("sha256").update(JSON.stringify({ period, series })).digest("hex");
+  const period = { from: new Date(zonedDayStartMs(range.from, timeZone)).toISOString(), to: new Date(zonedDayEndMs(range.to, timeZone)).toISOString() };
+  const finalSeries = series.map((item) => ({ ...item, points: item.points.map(finalPoint) }));
+  const revision = createHash("sha256").update(JSON.stringify({ period, series: finalSeries })).digest("hex");
   return {
     contractVersion: CONTRACT_VERSION,
     revision,
     period,
     generatedAt: now.toISOString(),
-    series,
+    series: finalSeries,
     rawRef: null,
     notes,
   };

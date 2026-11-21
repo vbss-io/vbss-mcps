@@ -58,7 +58,8 @@ test("credentialFor classifies unknown, valid, expiring and expired", () => {
   assert.equal(credentialFor(iso(EXPIRING_MS), nowMs).state, "expiring");
   assert.equal(credentialFor(iso(1000), nowMs).state, "expiring");
   assert.equal(credentialFor(iso(0), nowMs).state, "expired");
-  assert.equal(credentialFor("garbage", nowMs).state, "expired");
+  assert.deepEqual(credentialFor("garbage", nowMs), { state: "unknown", expiresAt: null });
+  assert.deepEqual(credentialFor(7, nowMs), { state: "unknown", expiresAt: null });
 });
 
 test("a seed seen for the first time is adopted as token 1 with an unknown expiry and is not refreshed before 24 hours", async () => {
@@ -119,7 +120,7 @@ test("a refresh that fails for a reason other than an invalid token keeps the ex
   assert.deepEqual(first.credential, { state: "unknown", expiresAt: null });
   assert.equal(first.expiryKnown, false);
   assert.equal(first.token, SEED);
-  assert.match(first.refreshError, /HTTP 500/);
+  assert.match(first.refreshError, /instagram error 500/);
   assert.ok(!first.refreshError.includes(SEED));
   const marker = JSON.parse(ctx.fs.files.get(at("refresh", "ridgeline", "1.failed")));
   assert.equal(marker.attempt, 0);
@@ -128,7 +129,7 @@ test("a refresh that fails for a reason other than an invalid token keeps the ex
   advance(ctx, 30 * 60 * 1000);
   const throttled = await ctx.tokens.ensureFresh(account);
   assert.equal(refreshCalls(ctx).length, 1);
-  assert.match(throttled.refreshError, /HTTP 500/);
+  assert.match(throttled.refreshError, /instagram error 500/);
   advance(ctx, REFRESH_RETRY_MS);
   fail = false;
   const retried = await ctx.tokens.ensureFresh(account);

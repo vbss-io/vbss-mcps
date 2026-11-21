@@ -1,7 +1,8 @@
 import { isExpiredCredential } from "./client.js";
 import { refreshToken } from "./instagram.js";
 import { ORPHAN_MS } from "./store.js";
-import { messageOf, sha256 } from "./util.js";
+import { knownErrorClass } from "./schemas.js";
+import { messageOf, OwnError, parseGraphTime, sha256 } from "./util.js";
 
 const HOUR_MS = 3600000;
 const DAY_MS = 86400000;
@@ -12,7 +13,7 @@ export const CLAIM_DEAD_MS = ORPHAN_MS;
 export const SEED_RETRIES = 5;
 export const EXPIRING_MS = 14 * DAY_MS;
 
-export class TokenExpiredError extends Error {
+export class TokenExpiredError extends OwnError {
   constructor(account) {
     super(
       `Instagram token of account "${account.key}" is expired or invalid: generate a new token in the Meta app dashboard (Instagram > API setup with Instagram login > Generate token), set ${account.envName} and restart the MCP server`
@@ -23,19 +24,26 @@ export class TokenExpiredError extends Error {
 }
 
 export function credentialFor(expiresAt, nowMs) {
-  if (expiresAt === null) return { state: "unknown", expiresAt: null };
-  const expiresMs = Date.parse(expiresAt);
-  if (Number.isNaN(expiresMs) || expiresMs <= nowMs) return { state: "expired", expiresAt };
-  if (expiresMs - nowMs <= EXPIRING_MS) return { state: "expiring", expiresAt };
-  return { state: "valid", expiresAt };
+  const expiresMs = parseGraphTime(expiresAt);
+  if (Number.isNaN(expiresMs)) return { state: "unknown", expiresAt: null };
+  const canonical = new Date(expiresMs).toISOString();
+  if (expiresMs <= nowMs) return { state: "expired", expiresAt: canonical };
+  if (expiresMs - nowMs <= EXPIRING_MS) return { state: "expiring", expiresAt: canonical };
+  return { state: "valid", expiresAt: canonical };
+}
+
+export function datesReadable(token, nowMs) {
+  const obtained = parseGraphTime(token.obtainedAt);
+  if (Number.isNaN(obtained) || obtained > nowMs + DAY_MS) return false;
+  return token.expiresAt === undefined || token.expiresAt === null || !Number.isNaN(parseGraphTime(token.expiresAt));
 }
 
 function isDue(token, nowMs) {
-  const obtained = Date.parse(token.obtainedAt);
-  const ageMs = Number.isNaN(obtained) ? 0 : nowMs - obtained;
+  if (!datesReadable(token, nowMs)) return true;
+  const ageMs = nowMs - parseGraphTime(token.obtainedAt);
   if (!(ageMs > REFRESH_MIN_AGE_MS)) return false;
-  const expires = typeof token.expiresAt === "string" ? Date.parse(token.expiresAt) : null;
-  if (expires === null) return true;
+  const expires = parseGraphTime(token.expiresAt);
+  if (Number.isNaN(expires)) return true;
   return expires - nowMs <= REFRESH_WINDOW_MS;
 }
 
@@ -113,7 +121,7 @@ export function createTokenManager({ store, client, now = () => new Date() }) {
 
   async function currentOrWait(key) {
     const current = (await readCurrent(key)) ?? (await store.waitFor(() => readCurrent(key)));
-    if (!current) throw new Error("no Instagram token is available in the state directory");
+    if (!current) throw new OwnError("no Instagram token is available in the state directory");
     return current;
   }
 
@@ -132,7 +140,7 @@ export function createTokenManager({ store, client, now = () => new Date() }) {
     if (failed && failed.attempt === latest[1]) {
       const age = (await store.ageMs(`refresh/${key}/${seq}.failed`)) ?? 0;
       const allowed = age >= REFRESH_RETRY_MS;
-      return { allowed, index: latest[1] + 1, name: attemptName(seq, latest[1] + 1), inFlight: false, error: allowed ? null : failed.error ?? null };
+      return { allowed, index: latest[1] + 1, name: attemptName(seq, latest[1] + 1), inFlight: false, error: allowed || failed.error === undefined || failed.error === null ? null : knownErrorClass(failed.error) };
     }
     const age = (await store.ageMs(`refresh/${key}/${latest[0]}`)) ?? 0;
     const allowed = age >= CLAIM_DEAD_MS;
@@ -144,6 +152,7 @@ export function createTokenManager({ store, client, now = () => new Date() }) {
   }
 
   async function runRefresh(account, current, attempt) {
+    const unreadable = !datesReadable(current, now().getTime());
     const nowIso = now().toISOString();
     try {
       const next = await refreshToken(client, current.token);
@@ -158,7 +167,7 @@ export function createTokenManager({ store, client, now = () => new Date() }) {
       });
       return { refreshed: created, discarded: !created, error: null };
     } catch (error) {
-      if (isExpiredCredential(error)) {
+      if (isExpiredCredential(error) && !unreadable) {
         await invalidate(account, current.seq);
         return { refreshed: false, discarded: false, error: null };
       }
@@ -212,6 +221,7 @@ export function createTokenManager({ store, client, now = () => new Date() }) {
       refreshed,
       refreshDiscarded,
       refreshError,
+      datesUnreadable: !datesReadable(current, now().getTime()),
     };
   }
 

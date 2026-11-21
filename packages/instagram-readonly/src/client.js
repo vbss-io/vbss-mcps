@@ -1,11 +1,12 @@
-import { defaultSleep, messageOf, parseRetryAfter, redact, withRetry } from "./util.js";
+import { defaultSleep, OwnError, parseRetryAfter, redact, withRetry } from "./util.js";
 
 export const BASE_URL = "https://graph.instagram.com";
 
 const RATE_LIMIT_CODES = new Set([4, 17, 32, 613]);
 const EXPIRED_TOKEN_CODE = 190;
+const PERMISSION_CODES = new Set([10]);
 
-export class InstagramApiError extends Error {
+export class InstagramApiError extends OwnError {
   constructor(message, { status = null, code = null, expiredToken = false, retryable = false, retryAfterMs = null } = {}) {
     super(message);
     this.name = "InstagramApiError";
@@ -15,6 +16,15 @@ export class InstagramApiError extends Error {
     this.retryable = retryable;
     this.retryAfterMs = retryAfterMs;
   }
+}
+
+function errorClass(status, code, resource, expired) {
+  if (expired) return "unauthorized";
+  if (status === 429 || RATE_LIMIT_CODES.has(code)) return "rate limited";
+  if (status === 403 || PERMISSION_CODES.has(code) || (code !== null && code >= 200 && code <= 299)) return `permission denied (${resource})`;
+  if (status === 404) return "not found";
+  if (status === 400) return "bad request";
+  return `instagram error ${status}`;
 }
 
 export function isExpiredCredential(error) {
@@ -43,7 +53,7 @@ export function createClient({ fetchImpl = globalThis.fetch, baseUrl = BASE_URL,
     return redact(text, [...secrets]);
   }
 
-  async function send(method, path, { token, query, versioned = true } = {}) {
+  async function send(method, path, { token, query, versioned = true, resource = "request" } = {}) {
     if (method !== "GET") {
       throw new InstagramApiError(`Method ${method} ${path} is not allowed: this client is read-only`);
     }
@@ -65,7 +75,7 @@ export function createClient({ fetchImpl = globalThis.fetch, baseUrl = BASE_URL,
     try {
       response = await fetchImpl(url.toString(), init);
     } catch (error) {
-      throw new InstagramApiError(`request failed: ${scrub(messageOf(error))}`);
+      throw new InstagramApiError("network error");
     }
     let payload = null;
     try {
@@ -75,23 +85,22 @@ export function createClient({ fetchImpl = globalThis.fetch, baseUrl = BASE_URL,
       if (error instanceof SyntaxError) {
         payload = null;
       } else {
-        throw new InstagramApiError(`failed to read response: ${scrub(messageOf(error))}`, { status: response.status });
+        throw new InstagramApiError("network error", { status: response.status });
       }
     }
     if (!response.ok) {
-      const detail = payload?.error?.message ?? (response.statusText || "request failed");
-      const code = Number.isInteger(payload?.error?.code) ? payload.error.code : null;
-      const suffix = code === null ? "" : ` (code ${code})`;
-      throw new InstagramApiError(`HTTP ${response.status}: ${scrub(detail)}${suffix}`, {
+      const code = Number.isSafeInteger(payload?.error?.code) ? payload.error.code : null;
+      const expired = code === EXPIRED_TOKEN_CODE || response.status === 401;
+      throw new InstagramApiError(errorClass(response.status, code, resource, expired), {
         status: response.status,
         code,
-        expiredToken: code === EXPIRED_TOKEN_CODE || response.status === 401,
+        expiredToken: expired,
         retryable: response.status === 429 || response.status >= 500 || RATE_LIMIT_CODES.has(code),
         retryAfterMs: parseRetryAfter(response.headers?.get?.("retry-after")),
       });
     }
     if (payload === null) {
-      throw new InstagramApiError("response was not valid JSON", { status: response.status });
+      throw new InstagramApiError(`unexpected response (${resource})`, { status: response.status });
     }
     return payload;
   }
