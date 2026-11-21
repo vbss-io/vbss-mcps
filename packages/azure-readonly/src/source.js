@@ -60,7 +60,9 @@ async function checkTarget(clientManager, { org, subscriptionId }, pacing, budge
       facts[`${prefix}.costQueryOk`] = false;
       facts[`${prefix}.costErrorCode`] = codeOf(error);
       facts[`${prefix}.costError`] = costClass;
-      problems.push(`${org}/${subscriptionId}: cost query failed (${codeOf(error) ?? "no code"}): ${costClass}`);
+      if (costClass !== "throttled") {
+        problems.push(`${org}/${subscriptionId}: cost query failed (${codeOf(error) ?? "no code"}): ${costClass}`);
+      }
     }
   } else {
     facts[`${prefix}.costQueryOk`] = false;

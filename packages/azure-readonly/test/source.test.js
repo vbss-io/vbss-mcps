@@ -362,3 +362,16 @@ test("source_snapshot notes an unfollowable nextLink without suggesting a narrow
   assert.ok(note);
   assert.doesNotMatch(note, /truncated after|narrow/i);
 });
+
+test("source_health keeps a throttled cost query out of problems", async () => {
+  const { manager } = makeManager([cliOrg("acme", [SUB_A])], {
+    usage: async () => {
+      throw Object.assign(new Error("Too many requests. Please retry."), { code: "429", statusCode: 429 });
+    },
+  });
+  const health = await collectSourceHealth(manager, NOW, fastSettings(NEUTRAL_SETTINGS));
+  assert.equal(health.ok, true);
+  assert.deepEqual(health.problems, []);
+  assert.equal(health.details[`acme.${SUB_A}.costQueryOk`], false);
+  assert.equal(health.details[`acme.${SUB_A}.costError`], "throttled");
+});
