@@ -8,6 +8,7 @@ import {
   NON_DATE_LIMIT,
   metricKey,
   overriddenDimensions,
+  overriddenMatch,
 } from "./metrics.js";
 import { addDays, buildWindows, isPartial, monthEnd, monthStart, parseRange, todayIn } from "./period.js";
 
@@ -154,6 +155,8 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
     for (const metric of config.metrics) {
       const overridden = overriddenDimensions(metric);
       if (overridden.length > 0) details[`${key}.${metricKey(metric)}.overriddenDimensions`] = overridden.join(",");
+      const matchOverridden = overriddenMatch(metric);
+      if (matchOverridden.length > 0) details[`${key}.${metricKey(metric)}.overriddenMatch`] = matchOverridden.join(",");
     }
     if (!config.allowlist) problems.push(`${key}: no allowlist: metrics may read any database`);
     if (!status.connected) {

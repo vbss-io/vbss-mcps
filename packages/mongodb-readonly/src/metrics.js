@@ -39,6 +39,23 @@ const ALLOWED_OPERATORS = new Set([
 const COMPARISON_CONDITIONS = new Set(["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$exists", "$type"]);
 const COND_BRANCHES = new Set(["if", "then", "else"]);
 const DENIED_TOKENS = ["ip", "cep", "rg", "dob", "ssn", "pix", "cpf", "cnpj"];
+const MATCH_VALUE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const MATCH_IN_LIMIT = 20;
+const NEVER_MATCH_FRAGMENTS = [
+  "email",
+  "name",
+  "nome",
+  "user",
+  "login",
+  "phone",
+  "cpf",
+  "cnpj",
+  "document",
+  "address",
+  "birth",
+  "password",
+  "token",
+];
 const DENIED_FRAGMENTS = [
   "email",
   "mail",
@@ -93,6 +110,7 @@ const metricSchema = z
     maxDistinct: z.number().int().min(1).max(200).default(50),
     minGroupSize: z.number().int().min(1).max(1000).default(5),
     allowDimensions: z.array(fieldPath).max(5).default([]),
+    allowMatch: z.array(fieldPath).max(1).default([]),
     project: z.string().trim().min(1).max(100).optional(),
     granularity: z.enum(["month", "day"]),
   })
@@ -115,15 +133,24 @@ function words(segment) {
     .map((word) => word.toLowerCase());
 }
 
-function sensitiveSegment(segment) {
-  const normalized = segment.toLowerCase().replace(/[^a-z0-9]/g, "");
-  if (normalized === "uid" || /ids?$/.test(normalized)) return "identifier field";
+function normalizeSegment(segment) {
+  return segment.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function identifierRule(normalized) {
+  return normalized === "uid" || /ids?$/.test(normalized);
+}
+
+function personalDataRule(segment, normalized) {
   const edgeToken = DENIED_TOKENS.some((token) => normalized.startsWith(token) || normalized.endsWith(token));
-  if (edgeToken || /ipv[46]/.test(normalized) || words(segment).some((word) => DENIED_TOKENS.includes(word))) {
-    return "identifier or personal data field";
-  }
-  if (DENIED_FRAGMENTS.some((fragment) => normalized.includes(fragment))) return "identifier or personal data field";
-  return null;
+  if (edgeToken || /ipv[46]/.test(normalized) || words(segment).some((word) => DENIED_TOKENS.includes(word))) return true;
+  return DENIED_FRAGMENTS.some((fragment) => normalized.includes(fragment));
+}
+
+function sensitiveSegment(segment) {
+  const normalized = normalizeSegment(segment);
+  if (identifierRule(normalized)) return "identifier field";
+  return personalDataRule(segment, normalized) ? "identifier or personal data field" : null;
 }
 
 function fieldProblem(field) {
@@ -144,6 +171,23 @@ export function dimensionProblem(field) {
 
 export function overriddenDimensions(metric) {
   return metric.allowDimensions.filter((field) => dimensionProblem(field) !== null);
+}
+
+export function matchFieldProblem(field) {
+  for (const segment of field.split(".")) {
+    const normalized = normalizeSegment(segment);
+    if (NEVER_MATCH_FRAGMENTS.some((fragment) => normalized.includes(fragment))) {
+      return `"${segment}" looks like personal data and can never be allowed in allowMatch`;
+    }
+    if (personalDataRule(segment, normalized)) {
+      return `"${segment}" is not a plain identifier field; allowMatch only lifts the rule for names ending in id or ids`;
+    }
+  }
+  return null;
+}
+
+export function overriddenMatch(metric) {
+  return metric.allowMatch.filter((field) => fieldProblem(field) !== null);
 }
 
 function isPlainObject(value) {
@@ -231,6 +275,53 @@ function queryProblem(node, fields) {
   });
 }
 
+function matchLiteralProblem(value) {
+  if (typeof value === "string") return MATCH_VALUE.test(value) ? null : `string values must match ${MATCH_VALUE}`;
+  if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) return null;
+  return "values must be literal strings, numbers or booleans";
+}
+
+function literalValues(values) {
+  const problem = firstProblem(values, matchLiteralProblem);
+  return problem ? { problem } : { values };
+}
+
+function matchValues(condition) {
+  if (!isPlainObject(condition)) return literalValues([condition]);
+  const entries = Object.entries(condition);
+  const [operator, argument] = entries[0] ?? [];
+  if (entries.length !== 1 || (operator !== "$eq" && operator !== "$in")) {
+    return { problem: "only a literal, $eq or $in of literals is allowed (no ranges, $expr, $ne, $nin or $exists)" };
+  }
+  if (operator === "$eq") return literalValues([argument]);
+  if (!Array.isArray(argument) || argument.length === 0 || argument.length > MATCH_IN_LIMIT) {
+    return { problem: `$in takes an array of 1 to ${MATCH_IN_LIMIT} literals` };
+  }
+  return literalValues(argument);
+}
+
+function allowMatchProblem(metric) {
+  for (const field of metric.allowMatch) {
+    if (metric.dimensions.includes(field)) {
+      return `field "${field}" cannot be both a dimension and an allowMatch field in metric "${metric.name}"`;
+    }
+    const reason = matchFieldProblem(field);
+    if (reason) return `field "${field}" is not allowed in allowMatch of metric "${metric.name}": ${reason}`;
+    if (!isPlainObject(metric.match) || !Object.hasOwn(metric.match, field)) {
+      return `field "${field}" must appear in the match of metric "${metric.name}" as a top-level condition`;
+    }
+    const { problem } = matchValues(metric.match[field]);
+    if (problem) return `field "${field}" in the match of metric "${metric.name}": ${problem}`;
+  }
+  return null;
+}
+
+function withoutTenantMatch(metric) {
+  if (!metric.match) return metric;
+  const rest = Object.entries(metric.match).filter(([key]) => !metric.allowMatch.includes(key));
+  return { ...metric, match: Object.fromEntries(rest) };
+}
+
 function inspectPart(metric, part) {
   const fields = [];
   if (metric[part] === undefined) return { fields, problem: null };
@@ -246,15 +337,43 @@ const SHARED_COLLECTION_FIELDS = [
   "dateField",
   "maxDistinct",
   "allowDimensions",
+  "allowMatch",
   "project",
 ];
+const SHARED_COLLECTION_RULE =
+  "metrics on the same collection may differ only in name, unit and valueExpr (and, when both declare the same allowMatch field, in that field's value and in project)";
+
+function tenantScoped(a, b) {
+  return a.allowMatch.length === 1 && b.allowMatch.length === 1 && a.allowMatch[0] === b.allowMatch[0];
+}
+
+function sharedView(metric) {
+  const { project, ...rest } = withoutTenantMatch(metric);
+  return rest;
+}
+
+function tenantOverlap(a, b) {
+  const [field] = a.allowMatch;
+  const left = new Set(matchValues(a.match[field]).values);
+  const right = new Set(matchValues(b.match[field]).values);
+  const common = [...right].filter((value) => left.has(value)).length;
+  const identical = common === left.size && common === right.size;
+  return common > 0 && !identical;
+}
 
 function shapeDifference(a, b) {
   const comparable = (metric, field) => {
     const value = metric[field];
     return JSON.stringify(Array.isArray(value) ? [...value].sort() : value ?? null);
   };
-  return SHARED_COLLECTION_FIELDS.find((field) => comparable(a, field) !== comparable(b, field)) ?? null;
+  const relaxed = tenantScoped(a, b);
+  const [left, right] = relaxed ? [sharedView(a), sharedView(b)] : [a, b];
+  const field = SHARED_COLLECTION_FIELDS.find((item) => comparable(left, item) !== comparable(right, item));
+  if (field) return `differ in ${field}; ${SHARED_COLLECTION_RULE}`;
+  if (relaxed && tenantOverlap(a, b)) {
+    return `share some allowMatch values of "${a.allowMatch[0]}"; the values of metrics on the same collection must be disjoint or identical`;
+  }
+  return null;
 }
 
 export function metricKey(metric) {
@@ -300,8 +419,11 @@ export function parseMetricsDefinition(raw, envName) {
     if (dateReason) {
       fail(index, "dateField", `field "${metric.dateField}" is not allowed in metric "${metric.name}": ${dateReason}`);
     }
+    const tenantProblem = allowMatchProblem(metric);
+    if (tenantProblem) fail(index, "allowMatch", tenantProblem);
+    const inspected = withoutTenantMatch(metric);
     for (const part of ["valueExpr", "match"]) {
-      const { fields, problem } = inspectPart(metric, part);
+      const { fields, problem } = inspectPart(inspected, part);
       if (problem) fail(index, part, `${problem} in metric "${metric.name}"`);
       for (const field of fields) {
         const reason = fieldProblem(field);
@@ -309,16 +431,18 @@ export function parseMetricsDefinition(raw, envName) {
       }
     }
     const collection = `${metric.database}.${metric.collection}`;
-    const owner = collections.get(collection);
-    const difference = owner ? shapeDifference(owner, metric) : null;
-    if (difference) {
-      fail(
-        index,
-        "collection",
-        `metrics "${metricKey(owner)}" and "${metricKey(metric)}" both use collection "${collection}" but differ in ${difference}; metrics on the same collection may differ only in name, unit and valueExpr`
-      );
+    const owners = collections.get(collection) ?? [];
+    for (const owner of owners) {
+      const difference = shapeDifference(owner, metric);
+      if (difference) {
+        fail(
+          index,
+          "collection",
+          `metrics "${metricKey(owner)}" and "${metricKey(metric)}" both use collection "${collection}" but ${difference}`
+        );
+      }
     }
-    if (!owner) collections.set(collection, metric);
+    collections.set(collection, [...owners, metric]);
   });
   return result.data.metrics;
 }
