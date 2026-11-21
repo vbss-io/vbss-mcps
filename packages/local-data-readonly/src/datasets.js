@@ -31,12 +31,12 @@ export async function resolveInside(realRoot, relativePath) {
     throw new OwnError("invalid path");
   }
   if (path.isAbsolute(relativePath) || /^[A-Za-z]:/.test(relativePath)) {
-    throw new OwnError(`path must be relative to the data directory: ${relativePath}`);
+    throw new OwnError(`path must be relative to the data directory: ${shownPath(relativePath)}`);
   }
   const joined = path.resolve(realRoot, relativePath);
-  if (!isInside(realRoot, joined)) throw new OwnError(`path escapes the data directory: ${relativePath}`);
+  if (!isInside(realRoot, joined)) throw new OwnError(`path escapes the data directory: ${shownPath(relativePath)}`);
   const real = await realpath(joined);
-  if (!isInside(realRoot, real)) throw new OwnError(`path escapes the data directory: ${relativePath}`);
+  if (!isInside(realRoot, real)) throw new OwnError(`path escapes the data directory: ${shownPath(relativePath)}`);
   return real;
 }
 
