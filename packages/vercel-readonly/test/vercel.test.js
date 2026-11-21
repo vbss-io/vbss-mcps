@@ -123,11 +123,13 @@ test("fetchDeployments normalizes fields and skips entries without a creation ti
   });
 });
 
-test("fetchDeployments tolerates a response without a deployments list", async () => {
-  const { client } = makeContext(() => json({}));
-  const result = await fetchDeployments(client, "prj_1");
-  assert.deepEqual(result.deployments, []);
-  assert.equal(result.truncated, false);
+test("fetchDeployments rejects a page without a deployments array instead of treating it as empty", async () => {
+  for (const body of [{}, { deployments: null }, { deployments: "abc" }, { deployments: { a: 1 } }, { items: [] }, [], { deployments: [], pagination: { next: "soon" } }]) {
+    const { client } = makeContext(() => json(body));
+    await assert.rejects(fetchDeployments(client, "prj_1"), /unrecognized response shape \(deployments\)/, JSON.stringify(body));
+  }
+  const empty = makeContext(() => json({ deployments: [] }));
+  assert.deepEqual((await fetchDeployments(empty.client, "prj_1")).deployments, []);
 });
 
 test("fetchProject refuses dot segments and keeps lookalikes encoded", async () => {

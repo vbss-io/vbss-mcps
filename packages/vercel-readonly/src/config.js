@@ -32,6 +32,33 @@ export function parseProjects(value) {
   return projects;
 }
 
+export const FEATURES = ["web-analytics", "billing", "domains", "observability"];
+
+export function parseFeatures(value) {
+  const text = String(value ?? "").trim();
+  if (text === "") return new Set(FEATURES);
+  if (text.toLowerCase() === "none") return new Set();
+  const selected = new Set();
+  for (const item of text.split(",")) {
+    const name = item.trim().toLowerCase();
+    if (!FEATURES.includes(name)) {
+      throw new Error(`Invalid VERCEL_FEATURES entry "${item.trim()}", expected a comma-separated subset of ${FEATURES.join(", ")} or "none"`);
+    }
+    selected.add(name);
+  }
+  return selected;
+}
+
+export function parseWindowMonths(value) {
+  const text = String(value ?? "").trim();
+  if (text === "") return null;
+  const months = Number(text);
+  if (!Number.isInteger(months) || months < 1 || months > 36) {
+    throw new Error("VERCEL_WEB_ANALYTICS_WINDOW_MONTHS must be an integer between 1 and 36");
+  }
+  return months;
+}
+
 export function loadConfig(env = process.env) {
   const token = (env.VERCEL_TOKEN ?? "").trim();
   if (!token) {
@@ -41,5 +68,11 @@ export function loadConfig(env = process.env) {
   if (teamId !== null && !ID_PATTERN.test(teamId)) {
     throw new Error("VERCEL_TEAM_ID contains invalid characters");
   }
-  return { token, teamId, projects: parseProjects(env.VERCEL_PROJECTS) };
+  return {
+    token,
+    teamId,
+    projects: parseProjects(env.VERCEL_PROJECTS),
+    features: parseFeatures(env.VERCEL_FEATURES),
+    webAnalyticsWindowMonths: parseWindowMonths(env.VERCEL_WEB_ANALYTICS_WINDOW_MONTHS),
+  };
 }

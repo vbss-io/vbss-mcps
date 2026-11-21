@@ -4,7 +4,8 @@ import {
   defaultSleep,
   errorResult,
   isPartialWindow,
-  messageOf,
+  describeError,
+  InputError,
   monthWindows,
   normalizeDay,
   parseRange,
@@ -38,9 +39,14 @@ test("redact removes secrets and bearer tokens but ignores short secrets", () =>
   assert.ok(output.includes(" at ab"));
 });
 
-test("messageOf redacts error messages and stringifies non-errors", () => {
-  assert.equal(messageOf(new Error("bad tokenvalue1"), ["tokenvalue1"]), `bad ${REDACTED}`);
-  assert.equal(messageOf("plain"), "plain");
+test("describeError keeps class and input messages, redacts secrets and hides every other error text", () => {
+  assert.equal(describeError(new InputError("bad tokenvalue1"), "x", ["tokenvalue1"]), `bad ${REDACTED}`);
+  const api = new Error("HTTP 403: permission denied");
+  api.name = "VercelApiError";
+  assert.equal(describeError(api, "x"), "HTTP 403: permission denied");
+  assert.equal(describeError(new TypeError("Cannot read properties of null (reading 'id')"), "billing"), "unexpected response (billing)");
+  assert.equal(describeError("plain"), "unexpected response (request)");
+  assert.equal(describeError(null, "domains"), "unexpected response (domains)");
 });
 
 test("parseRetryAfter reads seconds, http dates and rejects garbage", () => {
