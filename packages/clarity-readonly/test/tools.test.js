@@ -79,7 +79,8 @@ test("live_insights allowlists every dimension value", async () => {
     Browser: "Chrome",
   });
   assert.doesNotMatch(JSON.stringify(result), /token=zz|frag|b=1|email/);
-  assert.deepEqual(result.dropped, { blocks: 0, rows: 0, fields: 0 });
+  assert.deepEqual(result.dropped, { blocks: 0, rows: 0, fields: 0, unrecognized: 0, deviceLabels: 0 });
+  assert.deepEqual(result.notices, []);
 });
 
 test("live_insights resolves a project by label and rejects unknown, duplicate dimensions", async () => {

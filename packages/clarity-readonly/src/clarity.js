@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  DEVICES,
   MAX_COUNT,
   MAX_PAGES_PER_SESSION,
   MAX_PERCENT,
@@ -43,6 +44,7 @@ export const BLOCK_NAMES = [
   "QuickbackClick",
   "ScriptErrorCount",
   "ErrorClickCount",
+  "PageTitle",
 ];
 export const MAX_BLOCKS = 64;
 export const MAX_DROPPED = 1e6;
@@ -66,11 +68,14 @@ const StoredBlock = z.object({
   rows: z.array(z.unknown()).max(ROW_CAP),
   rejectedRows: z.number().int().min(0).max(MAX_DROPPED),
   truncated: z.boolean(),
+  unrecognized: z.boolean(),
 });
 const Dropped = z.object({
   blocks: z.number().int().min(0).max(MAX_DROPPED),
   rows: z.number().int().min(0).max(MAX_DROPPED),
   fields: z.number().int().min(0).max(MAX_DROPPED),
+  unrecognized: z.number().int().min(0).max(MAX_DROPPED).default(0),
+  deviceLabels: z.number().int().min(0).max(MAX_DROPPED).default(0),
 });
 
 export function metricValue(metric, value) {
@@ -85,6 +90,9 @@ function sanitizeBlock(metric, information, labelRule) {
   const rows = [];
   let rejectedRows = Math.max(0, information.length - ROW_CAP);
   let fields = 0;
+  let recognized = 0;
+  let unknown = 0;
+  let deviceLabels = 0;
   for (const raw of information.slice(0, ROW_CAP)) {
     const result = sanitizeRow(raw, labelRule);
     if (result === null) {
@@ -93,15 +101,18 @@ function sanitizeBlock(metric, information, labelRule) {
     }
     rows.push(result.row);
     fields += result.invalidFields;
+    recognized += result.recognizedNumeric;
+    unknown += result.unknownNumeric;
+    deviceLabels += result.deviceLabels;
   }
-  return { block: { metric, rows, rejectedRows, truncated: information.length >= ROW_CAP }, fields };
+  const unrecognized = recognized === 0 && unknown > 0;
+  return { block: { metric, rows, rejectedRows, truncated: information.length >= ROW_CAP, unrecognized }, fields, deviceLabels };
 }
 
 export function parseBlocks(payload, dimensions = []) {
   const parsed = Payload.safeParse(payload);
   if (!parsed.success) throw shapeError();
-  const dropped = { blocks: Math.max(0, parsed.data.length - MAX_BLOCKS), rows: 0, fields: 0 };
-  const labelRule = labelRuleFor(dimensions);
+  const dropped = { blocks: Math.max(0, parsed.data.length - MAX_BLOCKS), rows: 0, fields: 0, unrecognized: 0, deviceLabels: 0 };
   const candidates = new Map();
   for (const item of parsed.data.slice(0, MAX_BLOCKS)) {
     const shape = BlockShape.safeParse(item);
@@ -118,9 +129,11 @@ export function parseBlocks(payload, dimensions = []) {
       dropped.blocks += occurrences.length;
       continue;
     }
-    const { block, fields } = sanitizeBlock(metric, occurrences[0], labelRule);
+    const { block, fields, deviceLabels } = sanitizeBlock(metric, occurrences[0], labelRuleFor(metric, dimensions));
     dropped.rows += block.rejectedRows;
     dropped.fields += fields;
+    dropped.deviceLabels += deviceLabels;
+    if (block.unrecognized) dropped.unrecognized += 1;
     blocks.push(block);
   }
   return { blocks, dropped };
@@ -128,7 +141,6 @@ export function parseBlocks(payload, dimensions = []) {
 
 export function validateStoredBlocks(stored, dimensions = []) {
   if (!Array.isArray(stored) || stored.length > MAX_BLOCKS) return null;
-  const labelRule = labelRuleFor(dimensions);
   const seen = new Set();
   const blocks = [];
   for (const item of stored) {
@@ -136,17 +148,33 @@ export function validateStoredBlocks(stored, dimensions = []) {
     if (!shape.success || seen.has(shape.data.metric)) return null;
     seen.add(shape.data.metric);
     const rows = [];
+    const labelRule = labelRuleFor(shape.data.metric, dimensions);
     for (const raw of shape.data.rows) {
       const result = sanitizeRow(raw, labelRule);
       if (result === null || result.invalidFields > 0) return null;
       rows.push(result.row);
     }
-    const block = { metric: shape.data.metric, rows, rejectedRows: shape.data.rejectedRows, truncated: shape.data.truncated };
+    const block = { metric: shape.data.metric, rows, rejectedRows: shape.data.rejectedRows,
+      truncated: shape.data.truncated,
+      unrecognized: shape.data.unrecognized,
+    };
     if (JSON.stringify(block) !== JSON.stringify(item)) return null;
     blocks.push(block);
   }
   return blocks;
 }
+
+export function noticesOf(blocks, dropped) {
+  const notices = blocks.filter((block) => block.unrecognized).map((block) => `block ${block.metric} has no recognized fields`);
+  if (dropped.deviceLabels > 0) notices.push(`${dropped.deviceLabels} device label(s) not recognized`);
+  return notices;
+}
+
+export function unrecognizedBlocksOf(blocks) {
+  return blocks.filter((block) => block.unrecognized).map((block) => block.metric);
+}
+
+export const RECOGNIZED_DEVICES = new Set(DEVICES.filter((name) => name !== "Unknown"));
 
 export function validateDropped(stored) {
   const parsed = Dropped.safeParse(stored);
@@ -184,7 +212,7 @@ export function extractTotals(blocks) {
 }
 
 function labelOf(row) {
-  const label = pick(row, "Device", "name");
+  const label = pick(row, "Device") ?? pick(row, "name");
   return typeof label === "string" ? label : null;
 }
 
@@ -193,6 +221,7 @@ export function extractDevices(blocks) {
   if (!traffic || traffic.rejectedRows > 0 || traffic.truncated || traffic.rows.length === 0) return null;
   const devices = {};
   const unlabeled = [];
+  let labeledRows = 0;
   for (const row of traffic.rows) {
     const name = labelOf(row);
     const sessions = numeric(pick(row, "totalSessionCount"));
@@ -200,6 +229,7 @@ export function extractDevices(blocks) {
       unlabeled.push(sessions);
       continue;
     }
+    labeledRows += 1;
     const known = Object.hasOwn(devices, name);
     if (sessions === null || (known && devices[name] === null)) {
       devices[name] = null;
@@ -209,10 +239,10 @@ export function extractDevices(blocks) {
     devices[name] = total > MAX_COUNT ? null : total;
   }
   const names = Object.keys(devices);
-  if (names.length === 0) return null;
+  if (!names.some((name) => RECOGNIZED_DEVICES.has(name))) return null;
   if (unlabeled.length === 0) return devices;
   const values = names.map((name) => devices[name]);
-  if (unlabeled.length > 1 || unlabeled[0] === null || values.includes(null)) return null;
+  if (labeledRows < 2 || unlabeled.length > 1 || unlabeled[0] === null || values.includes(null)) return null;
   const sum = values.reduce((total, value) => total + value, 0);
   return sum === unlabeled[0] ? devices : null;
 }

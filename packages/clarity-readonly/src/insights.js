@@ -1,4 +1,4 @@
-import { extractDevices, extractTotals, parseBlocks } from "./clarity.js";
+import { extractDevices, extractTotals, parseBlocks, unrecognizedBlocksOf } from "./clarity.js";
 import { HARD_DAILY_LIMIT } from "./config.js";
 import { signatureOf } from "./state.js";
 import { SafeError, addDays, localDay, messageOf } from "./util.js";
@@ -99,10 +99,12 @@ export function createService({ config, state, clients, now = () => new Date() }
     let devices = null;
     let note = null;
     const dropped = { ...totalsResult.dropped };
+    const unrecognizedBlocks = new Set(unrecognizedBlocksOf(totalsResult.blocks));
     try {
       const deviceResult = await fetchBlocks(entry, { numOfDays: 1, dimensions: ["Device"] }, { allowCache: false, purpose: "collect-device" });
       devices = extractDevices(deviceResult.blocks);
       for (const field of Object.keys(dropped)) dropped[field] += deviceResult.dropped[field];
+      for (const name of unrecognizedBlocksOf(deviceResult.blocks)) unrecognizedBlocks.add(name);
     } catch (error) {
       note = `device breakdown unavailable: ${messageOf(error, secrets)}`;
     }
@@ -114,6 +116,7 @@ export function createService({ config, state, clients, now = () => new Date() }
         totals: extractTotals(totalsResult.blocks),
         devices,
         dropped,
+        unrecognizedBlocks: [...unrecognizedBlocks],
       });
       await bestEffort(() => state.prune(entry.key, today));
     } catch (error) {

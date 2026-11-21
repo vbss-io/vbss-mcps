@@ -199,17 +199,53 @@ test("sanitizeRow keeps only allowlisted fields and silently drops the rest", ()
   assert.equal(sanitizeRow("x"), null);
 });
 
-test("sanitizeRow uses name as the label of a single-dimension block, sanitized by that dimension", () => {
-  const rule = labelRuleFor(["Browser"]);
-  assert.deepEqual(sanitizeRow({ name: "Chrome 120", totalSessionCount: 4 }, rule).row, { name: "Chrome", totalSessionCount: 4 });
-  assert.deepEqual(sanitizeRow({ name: BARE }, rule).row, { name: "other" });
-  assert.deepEqual(sanitizeRow({ name: "PC" }, labelRuleFor(["Device"])).row, { name: "PC" });
-  assert.equal(sanitizeRow({ name: "PC", Browser: "Chrome" }, rule), null);
-  assert.equal(sanitizeRow({ name: "PC" }, null).droppedFields, 1);
-  assert.equal(labelRuleFor(["Browser", "OS"]), null);
-  assert.equal(labelRuleFor([]), null);
-  assert.equal(labelRuleFor(["Nope"]), null);
-  assert.equal(labelRuleFor(undefined), null);
+test("name is the label of a block and follows the block allowlist, or the single requested dimension", () => {
+  assert.deepEqual(sanitizeRow({ name: "Chrome 120", totalSessionCount: 4 }, labelRuleFor("Browser", [])).row, { name: "Chrome", totalSessionCount: 4 });
+  assert.deepEqual(sanitizeRow({ name: BARE }, labelRuleFor("Browser", [])).row, { name: "other" });
+  assert.deepEqual(sanitizeRow({ name: "windows 10" }, labelRuleFor("OS", ["Browser"])).row, { name: "Windows" });
+  assert.deepEqual(sanitizeRow({ name: "pc" }, labelRuleFor("Device", [])).row, { name: "PC" });
+  assert.deepEqual(sanitizeRow({ name: "brazil" }, labelRuleFor("Country", [])).row, { name: "Brazil" });
+  assert.deepEqual(sanitizeRow({ name: "https://a.test/x?y=1" }, labelRuleFor("ReferrerUrl", [])).row, { name: "https://a.test/x" });
+  assert.deepEqual(sanitizeRow({ name: "https://a.test/p/123?y=1", visitsCount: 2 }, labelRuleFor("PopularPages", [])).row, { name: "https://a.test/p/123", visitsCount: 2 });
+  assert.deepEqual(sanitizeRow({ name: INJECTION, visitsCount: 5 }, labelRuleFor("PageTitle", [])).row, { visitsCount: 5 });
+  assert.deepEqual(sanitizeRow({ name: "Mobile", totalSessionCount: 1 }, labelRuleFor("Traffic", ["Device"])).row, { name: "Mobile", totalSessionCount: 1 });
+  assert.equal(sanitizeRow({ name: "PC" }, labelRuleFor("Traffic", [])).droppedFields, 1);
+  assert.equal(sanitizeRow({ name: "PC" }, labelRuleFor("Traffic", ["Browser", "OS"])).droppedFields, 1);
+  assert.equal(labelRuleFor("Traffic", ["Nope"]), null);
+  assert.equal(labelRuleFor("Traffic", undefined), null);
+});
+
+test("a row keeps both its name label and the requested dimension, each sanitized", () => {
+  const rule = labelRuleFor("Traffic", ["Browser"]);
+  assert.deepEqual(sanitizeRow({ name: "Chrome 1", Browser: BARE }, rule).row, { name: "Chrome", Browser: "other" });
+  assert.equal(sanitizeRow({ name: "a", NAME: "b" }, rule), null);
+});
+
+test("device labels that are remapped to other are counted, a literal other is not", () => {
+  assert.equal(sanitizeRow({ Device: "Smart TV" }).deviceLabels, 1);
+  assert.equal(sanitizeRow({ Device: "Other" }).deviceLabels, 0);
+  assert.equal(sanitizeRow({ Device: "PC" }).deviceLabels, 0);
+  assert.equal(sanitizeRow({ name: "TV", Device: "Fridge" }, labelRuleFor("Device", [])).deviceLabels, 2);
+  assert.equal(sanitizeRow({ Browser: "Nope" }).deviceLabels, 0);
+});
+
+test("unknown numeric fields are tracked separately from recognized ones", () => {
+  const result = sanitizeRow({ sessions_total: 5, other_num: "7", note: "x", totalSessionCount: 1 });
+  assert.equal(result.unknownNumeric, 2);
+  assert.equal(result.recognizedNumeric, 1);
+  assert.equal(sanitizeRow({ sessions_total: 5 }).recognizedNumeric, 0);
+});
+
+test("hostnames allow at most 8 digits and no all-digit label; paths allow at most 8 digits", () => {
+  assert.equal(sanitizeUrl("https://a1234.b1234.test/x"), "https://a1234.b1234.test/x");
+  assert.equal(sanitizeUrl("https://a12345.test/x"), "(invalid url)");
+  assert.equal(sanitizeUrl("https://a123.b123.c123.test/x"), "(invalid url)");
+  assert.equal(sanitizeUrl("https://123.example.test/x"), "(invalid url)");
+  assert.equal(sanitizeUrl("https://a.123.test/x"), "(invalid url)");
+  assert.equal(sanitizeUrl("https://a.test/a1234/b1234/c1/d2"), "https://a.test/a1234/b1234/:id/:id");
+  assert.equal(sanitizeUrl("https://a.test/a1234/b1234/c"), "https://a.test/a1234/b1234/c");
+  assert.equal(sanitizeUrl("https://a.test/a123/b123/c12/d"), "https://a.test/a123/b123/c12/d");
+  assert.equal(sanitizeUrl("https://a.test/a123/b123/c123/d1"), "https://a.test/a123/b123/:id/d1");
 });
 
 test("sanitizeRow keeps missing dimension values as null and rejects the row on a wrong type", () => {

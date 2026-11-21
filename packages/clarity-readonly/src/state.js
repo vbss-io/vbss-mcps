@@ -130,13 +130,29 @@ export function createState({ store, config, now = () => new Date(), pid = proce
     return normalizeAttempt(await store.readJson(`attempt/${key}.json`), now().getTime());
   }
 
-  async function historyDays(key) {
+  async function historyFileDays(key) {
     await init();
-    const today = localDay(now(), config.timezone);
     return (await store.list(`history/${key}`))
       .map((name) => HISTORY_FILE_PATTERN.exec(name)?.[1])
-      .filter((day) => isRealDay(day) && day <= today)
+      .filter((day) => isRealDay(day))
       .sort();
+  }
+
+  async function scanHistory(key) {
+    const today = localDay(now(), config.timezone);
+    const valid = [];
+    const invalidDays = [];
+    for (const day of await historyFileDays(key)) {
+      if (day > today) continue;
+      const normalized = normalizeHistoryEntry(await store.readJson(`history/${key}/${day}.json`), now().getTime());
+      if (normalized === null) invalidDays.push(day);
+      else valid.push({ day, normalized });
+    }
+    return { valid, invalidDays };
+  }
+
+  async function historyDays(key) {
+    return (await scanHistory(key)).valid.map((item) => item.day);
   }
 
   async function writeHistory(key, day, entry) {
@@ -151,23 +167,21 @@ export function createState({ store, config, now = () => new Date(), pid = proce
 
   async function historyRange(key, from, to) {
     const entries = {};
-    let invalid = 0;
-    for (const day of await historyDays(key)) {
+    const scan = await scanHistory(key);
+    let invalid = scan.invalidDays.filter((day) => day >= from && day <= to).length;
+    let remapped = 0;
+    for (const { day, normalized } of scan.valid) {
       if (day < from || day > to) continue;
-      const normalized = normalizeHistoryEntry(await store.readJson(`history/${key}/${day}.json`), now().getTime());
-      if (normalized === null) {
-        invalid += 1;
-        continue;
-      }
       entries[day] = normalized.entry;
       invalid += normalized.invalid;
+      remapped += normalized.remapped;
     }
-    return { entries, invalid };
+    return { entries, invalid, remapped };
   }
 
   async function prune(key, today) {
     const historyCutoff = addDays(today, -MAX_HISTORY_DAYS);
-    for (const day of await historyDays(key)) {
+    for (const day of await historyFileDays(key)) {
       if (day < historyCutoff) await store.unlink(`history/${key}/${day}.json`);
     }
     const cutoff = addDays(today, -AUXILIARY_KEEP_DAYS);

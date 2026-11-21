@@ -11,6 +11,7 @@ export const MAX_PAGES_PER_SESSION = 1000;
 export const MAX_PERCENT = 100;
 export const MAX_DIGITS_PER_VALUE = 4;
 export const MAX_HOST_DIGITS = 8;
+export const MAX_PATH_DIGITS = 8;
 export const MAX_HOST_DIGIT_RUN = 4;
 export const MAX_PATH_SEGMENTS = 6;
 export const MAX_HOST_LENGTH = 100;
@@ -138,9 +139,9 @@ export const sanitizeCountry = closedNames(COUNTRIES, { stripVersion: false });
 
 function validHost(host) {
   if (host.length === 0 || host.length > MAX_HOST_LENGTH || isTokenLike(host)) return false;
-  if (/\d{5}/.test(host) || digitCount(host) > MAX_HOST_DIGITS) return false;
+  if (new RegExp(`\\d{${MAX_HOST_DIGIT_RUN + 1}}`).test(host) || digitCount(host) > MAX_HOST_DIGITS) return false;
   const labels = host.split(".");
-  return labels.every((label) => HOST_LABEL.test(label)) && !/^\d+$/.test(labels[labels.length - 1]);
+  return labels.every((label) => HOST_LABEL.test(label) && !/^\d+$/.test(label));
 }
 
 function sanitizeSegment(segment) {
@@ -151,11 +152,18 @@ function sanitizeSegment(segment) {
 }
 
 function cleanPath(path) {
+  let digits = 0;
   const segments = path
     .split("/")
     .filter(Boolean)
     .slice(0, MAX_PATH_SEGMENTS)
-    .map(sanitizeSegment);
+    .map(sanitizeSegment)
+    .map((segment) => {
+      const count = digitCount(segment);
+      if (digits + count > MAX_PATH_DIGITS) return ID_SEGMENT;
+      digits += count;
+      return segment;
+    });
   return segments.length === 0 ? "" : `/${segments.join("/")}`;
 }
 
@@ -202,13 +210,15 @@ function numeric({ max }) {
   };
 }
 
-function dimension(sanitizer) {
+function dimension(sanitizer, { device = false } = {}) {
   return (value) => {
     if (value === null || value === undefined || (typeof value === "string" && value.trim() === "")) {
       return { value: null, invalid: false };
     }
     if (typeof value !== "string") return { reject: true };
-    return { value: sanitizer(value), invalid: false };
+    const sanitized = sanitizer(value);
+    const remapped = device && sanitized === OTHER_VALUE && value.trim().toLowerCase() !== OTHER_VALUE;
+    return { value: sanitized, invalid: false, remapped };
   };
 }
 
@@ -226,7 +236,7 @@ const DIMENSION_RULES = new Map(
     ["channel", "channel", sanitizeChannel],
     ["url", "url", sanitizeUrl],
     ["referrerurl", "url", sanitizeUrl],
-  ].map(([key, group, sanitizer]) => [key, { group, apply: dimension(sanitizer) }])
+  ].map(([key, group, sanitizer]) => [key, { group, apply: dimension(sanitizer, { device: group === "device" }) }])
 );
 
 const RULES = new Map([
@@ -244,15 +254,36 @@ const RULES = new Map([
     ["totaltime", "totalTime", numeric(COUNT)],
     ["activetime", "activeTime", numeric(COUNT)],
     ["visitscount", "visits", numeric(COUNT)],
-  ].map(([key, group, apply]) => [key, { group, apply }]),
+  ].map(([key, group, apply]) => [key, { group, apply, numeric: true }]),
 ]);
 
 const KEY_SHAPE = /^[A-Za-z/]{1,40}$/;
 const TITLE_KEY = /title/i;
 const LABEL_KEY = "name";
+const LABEL_GROUP = "label";
+const DROPPED_LABEL = { group: LABEL_GROUP, drop: true };
+const BLOCK_LABELS = new Map([
+  ["Browser", "browser"],
+  ["Device", "device"],
+  ["OS", "os"],
+  ["Country", "country"],
+  ["ReferrerUrl", "url"],
+  ["PopularPages", "url"],
+]);
 
-export function labelRuleFor(dimensions) {
-  return Array.isArray(dimensions) && dimensions.length === 1 ? (DIMENSION_RULES.get(String(dimensions[0]).toLowerCase()) ?? null) : null;
+function asLabel(rule) {
+  return rule === undefined ? null : { group: LABEL_GROUP, apply: rule.apply };
+}
+
+export function labelRuleFor(metric, dimensions) {
+  if (metric === "PageTitle") return DROPPED_LABEL;
+  const byBlock = BLOCK_LABELS.get(metric);
+  if (byBlock !== undefined) return asLabel(DIMENSION_RULES.get(byBlock));
+  return Array.isArray(dimensions) && dimensions.length === 1 ? asLabel(DIMENSION_RULES.get(String(dimensions[0]).toLowerCase())) : null;
+}
+
+function numericLike(value) {
+  return typeof value === "number" || (typeof value === "string" && toNumber(value) !== null);
 }
 
 export function sanitizeRow(row, labelRule = null) {
@@ -261,20 +292,27 @@ export function sanitizeRow(row, labelRule = null) {
   const seen = new Set();
   let droppedFields = 0;
   let invalidFields = 0;
+  let recognizedNumeric = 0;
+  let unknownNumeric = 0;
+  let deviceLabels = 0;
   for (const [key, value] of Object.entries(row)) {
     if (TITLE_KEY.test(key)) continue;
     const lower = key.toLowerCase();
     const rule = KEY_SHAPE.test(key) ? (lower === LABEL_KEY ? labelRule : RULES.get(lower)) : null;
     if (rule === null || rule === undefined) {
       droppedFields += 1;
+      if (numericLike(value)) unknownNumeric += 1;
       continue;
     }
+    if (rule.drop) continue;
     if (seen.has(rule.group)) return null;
     seen.add(rule.group);
     const result = rule.apply(value);
     if (result.reject) return null;
     if (result.invalid) invalidFields += 1;
+    if (result.remapped) deviceLabels += 1;
+    if (rule.numeric) recognizedNumeric += 1;
     output[key] = result.value;
   }
-  return { row: output, droppedFields, invalidFields };
+  return { row: output, droppedFields, invalidFields, recognizedNumeric, unknownNumeric, deviceLabels };
 }

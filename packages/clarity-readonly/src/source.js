@@ -146,11 +146,18 @@ export async function collectSourceSnapshot({ service, config }, { from, to }, n
     const problem = collectionProblem(entry, result);
     if (problem !== null) notes.push(problem);
     if (result.note) notes.push(`${label}: ${result.note}`);
-    const { entries: history, invalid } = await service.history(entry, range);
-    const rejected = days.reduce((sum, day) => sum + (history[day]?.dropped ? history[day].dropped.blocks + history[day].dropped.rows + history[day].dropped.fields : 0), 0);
+    const { entries: history, invalid, remapped } = await service.history(entry, range);
+    const stored = days.map((day) => history[day]).filter(Boolean);
+    const sum = (pick) => stored.reduce((total, item) => total + (item.dropped ? pick(item.dropped) : 0), 0);
+    const rejected = sum((dropped) => dropped.blocks + dropped.rows + dropped.fields);
     if (rejected > 0) {
       notes.push(`${label}: ${rejected} payload item(s) (blocks, rows or fields) failed validation during collection and were dropped or reported as unknown`);
     }
+    for (const name of new Set(stored.flatMap((item) => item.unrecognizedBlocks))) {
+      notes.push(`${label}: block ${name} has no recognized fields`);
+    }
+    const deviceLabels = sum((dropped) => dropped.deviceLabels) + remapped;
+    if (deviceLabels > 0) notes.push(`${label}: ${deviceLabels} device label(s) not recognized`);
     if (invalid > 0) {
       notes.push(`${label}: ${invalid} stored history entr${invalid === 1 ? "y or field" : "ies or fields"} failed validation, reported as unknown`);
     }

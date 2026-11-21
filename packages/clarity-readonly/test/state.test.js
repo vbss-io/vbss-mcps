@@ -227,7 +227,7 @@ test("history is one file per day, listed sorted, read by range and capped at 10
   await ctx.state.writeHistory(KEY, "2026-11-14", entryOf(2));
   fs.files.set(`${STATE_DIR}/history/${KEY}/notes.txt`, "ignored");
   fs.files.set(`${STATE_DIR}/history/${KEY}/2026-11-15.json`, "{broken");
-  assert.deepEqual(await ctx.state.historyDays(KEY), ["2026-11-14", "2026-11-15", "2026-11-16"]);
+  assert.deepEqual(await ctx.state.historyDays(KEY), ["2026-11-14", "2026-11-16"]);
   assert.deepEqual(Object.keys((await ctx.state.historyRange(KEY, "2026-11-14", "2026-11-16")).entries), ["2026-11-14", "2026-11-16"]);
   assert.deepEqual(Object.keys((await ctx.state.historyRange(KEY, "2026-11-15", "2026-11-15")).entries), []);
   assert.equal((await ctx.state.readHistory(KEY, "2026-11-14")).totals.sessions, 2);

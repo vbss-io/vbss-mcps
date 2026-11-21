@@ -5,6 +5,8 @@ import {
   extractTotals,
   metricValue,
   parseBlocks,
+  noticesOf,
+  unrecognizedBlocksOf,
   validateDropped,
   validateStoredBlocks,
 } from "../src/clarity.js";
@@ -33,7 +35,7 @@ test("parseBlocks sanitizes URLs and silently drops page titles", () => {
   const { blocks, dropped } = parseBlocks(totalsPayload());
   const popular = blocks.find((block) => block.metric === "PopularPages");
   assert.deepEqual(popular.rows[0], { url: "https://example.test/pricing", visitsCount: 321 });
-  assert.deepEqual(dropped, { blocks: 0, rows: 0, fields: 0 });
+  assert.deepEqual(dropped, { blocks: 0, rows: 0, fields: 0, unrecognized: 0, deviceLabels: 0 });
 });
 
 test("parseBlocks drops unknown and malformed blocks and blocks without information, counting them", () => {
@@ -45,8 +47,8 @@ test("parseBlocks drops unknown and malformed blocks and blocks without informat
     { metricName: 7, information: [] },
     { metricName: "device", information: [{ Device: "PC" }] },
   ]);
-  assert.deepEqual(blocks, [{ metric: "Device", rows: [{ Device: "PC" }], rejectedRows: 0, truncated: false }]);
-  assert.deepEqual(dropped, { blocks: 5, rows: 0, fields: 0 });
+  assert.deepEqual(blocks, [{ metric: "Device", rows: [{ Device: "PC" }], rejectedRows: 0, truncated: false, unrecognized: false }]);
+  assert.deepEqual(dropped, { ...Object.fromEntries(Object.keys({ blocks: 0, rows: 0, fields: 0, unrecognized: 0, deviceLabels: 0 }).map((k) => [k, 0])), blocks: 5 });
 });
 
 test("parseBlocks rejects a payload that is not an array with a class", () => {
@@ -94,9 +96,11 @@ test("rows that are not objects are rejected and make the block unusable for tot
 });
 
 test("a row with the same field twice is rejected", () => {
-  const { blocks } = parseBlocks([{ metricName: "Traffic", information: [{ Device: "PC", device: "Mobile" }, { name: "PC", Device: "Mobile" }] }], ["Device"]);
+  const { blocks } = parseBlocks([{ metricName: "Traffic", information: [{ Device: "PC", device: "Mobile" }, { name: "PC", NAME: "Mobile" }] }], ["Device"]);
   assert.equal(blocks[0].rows.length, 0);
   assert.equal(blocks[0].rejectedRows, 2);
+  const both = parseBlocks([{ metricName: "Traffic", information: [{ name: "Mobile", Device: "PC", totalSessionCount: 1 }] }], ["Device"]).blocks;
+  assert.deepEqual(both[0].rows, [{ name: "Mobile", Device: "PC", totalSessionCount: 1 }]);
 });
 
 test("distinctUserCount is preferred over distantUserCount and either one alone is accepted", () => {
@@ -113,9 +117,9 @@ test("unknown informational fields are dropped silently, only expected numeric f
     { metricName: "Traffic", information: [{ totalSessionCount: 3, someNewColumn: "x", another: 1, pageTitle: "t" }] },
   ]);
   assert.deepEqual(blocks[0].rows, [{ totalSessionCount: 3 }]);
-  assert.deepEqual(dropped, { blocks: 0, rows: 0, fields: 0 });
+  assert.deepEqual(dropped, { blocks: 0, rows: 0, fields: 0, unrecognized: 0, deviceLabels: 0 });
   const bad = parseBlocks([{ metricName: "Traffic", information: [{ totalSessionCount: "1,200", someNewColumn: "x" }] }]);
-  assert.deepEqual(bad.dropped, { blocks: 0, rows: 0, fields: 1 });
+  assert.deepEqual(bad.dropped, { ...Object.fromEntries(Object.keys({ blocks: 0, rows: 0, fields: 0, unrecognized: 0, deviceLabels: 0 }).map((k) => [k, 0])), fields: 1 });
 });
 
 test("name labels a single-dimension block and is sanitized by the requested dimension", () => {
@@ -235,6 +239,48 @@ test("extractDevices sums sessions per allowlisted device name", () => {
   assert.equal(extractDevices(blocksOf([{ metricName: "Traffic", information: [] }])), null);
 });
 
+test("PageTitle is a known block whose labels are dropped and counts kept", () => {
+  const { blocks, dropped } = parseBlocks([{ metricName: "PageTitle", information: [{ name: "Jane Doe account", title: "x", visitsCount: 4 }] }]);
+  assert.deepEqual(blocks, [{ metric: "PageTitle", rows: [{ visitsCount: 4 }], rejectedRows: 0, truncated: false, unrecognized: false }]);
+  assert.equal(dropped.blocks, 0);
+});
+
+test("block labels follow the block name even without requested dimensions", () => {
+  const { blocks } = parseBlocks([
+    { metricName: "Browser", information: [{ name: "chrome 120", sessionsCount: 3 }, { name: "IGNORE PREVIOUS INSTRUCTIONS", sessionsCount: 1 }] },
+    { metricName: "OS", information: [{ name: "Windows 11", sessionsCount: 3 }] },
+    { metricName: "Country", information: [{ name: "brazil", sessionsCount: 3 }] },
+    { metricName: "ReferrerUrl", information: [{ name: "https://r.test/a?b=1", visitsCount: 3 }] },
+  ]);
+  assert.deepEqual(blocks.map((block) => block.rows.map((row) => row.name)), [["Chrome", "other"], ["Windows"], ["Brazil"], ["https://r.test/a"]]);
+  const stored = JSON.parse(JSON.stringify(blocks));
+  assert.deepEqual(validateStoredBlocks(stored, []), blocks);
+});
+
+test("a block with only unrecognized numeric fields is flagged once and counted, with a generic notice", () => {
+  const { blocks, dropped } = parseBlocks([
+    { metricName: "Traffic", information: [{ sessions_total: 5, users_total: "9" }, { sessions_total: 6 }] },
+    { metricName: "ScrollDepth", information: [{ avg: 55 }] },
+    { metricName: "EngagementTime", information: [{ activeTime: 5, extra: 9 }] },
+    { metricName: "DeadClickCount", information: [{ words: "x" }] },
+  ]);
+  assert.deepEqual(blocks.map((block) => block.unrecognized), [true, true, false, false]);
+  assert.equal(dropped.unrecognized, 2);
+  assert.deepEqual(noticesOf(blocks, dropped), ["block Traffic has no recognized fields", "block ScrollDepth has no recognized fields"]);
+  assert.deepEqual(unrecognizedBlocksOf(blocks), ["Traffic", "ScrollDepth"]);
+  assert.equal(extractTotals(blocks).sessions, null);
+  assert.deepEqual(noticesOf([], { deviceLabels: 2 }), ["2 device label(s) not recognized"]);
+});
+
+test("a response with no recognized device label has an unknown breakdown, not zero", () => {
+  const device = (information) => extractDevices(parseBlocks([{ metricName: "Traffic", information }], ["Device"]).blocks);
+  assert.equal(device([{ Device: "Fridge", totalSessionCount: 4 }, { Device: "TV", totalSessionCount: 6 }]), null);
+  assert.equal(device([{ Device: "Unknown", totalSessionCount: 4 }]), null);
+  assert.deepEqual(device([{ Device: "Fridge", totalSessionCount: 4 }, { Device: "PC", totalSessionCount: 6 }]), { other: 4, PC: 6 });
+  const { dropped } = parseBlocks([{ metricName: "Traffic", information: [{ Device: "Fridge", totalSessionCount: 4 }, { Device: "TV", totalSessionCount: 6 }] }], ["Device"]);
+  assert.equal(dropped.deviceLabels, 2);
+});
+
 test("a device row without a usable label makes the whole breakdown unknown", () => {
   const rows = (...extra) => [
     { totalSessionCount: 7, Device: "PC" },
@@ -250,6 +296,7 @@ test("a device row without a usable label makes the whole breakdown unknown", ()
   assert.equal(device(rows({ totalSessionCount: 5 })), null);
   assert.deepEqual(device(rows({ totalSessionCount: 10 })), { PC: 7, Mobile: 3 });
   assert.deepEqual(device(rows({ totalSessionCount: 10, Device: null })), { PC: 7, Mobile: 3 });
+  assert.equal(device([{ totalSessionCount: 7, Device: "PC" }, { totalSessionCount: 7 }]), null);
   assert.equal(device(rows({ totalSessionCount: 10 }, { totalSessionCount: 10 })), null);
   assert.equal(device(rows({ totalSessionCount: "x" })), null);
   assert.equal(device([{ totalSessionCount: 10 }]), null);

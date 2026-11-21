@@ -241,13 +241,12 @@ test("hostile state: history entries with bad shapes, years and numbers are vali
   const pc = snapshot.series.find((series) => series.dimensions.device === "PC" && series.dimensions.project === "alpha");
   const pcByDay = Object.fromEntries(pc.points.map((point) => [point.from, point.value]));
   assert.equal(pcByDay["2026-11-16"], 30);
-  assert.equal(pcByDay["2026-11-10"], 0);
+  assert.equal(pcByDay["2026-11-10"], null);
   assert.equal(pcByDay["2026-11-09"], null);
   assert.equal(pcByDay["2026-11-08"], null);
   assert.ok(snapshot.notes.some((note) => /failed validation/.test(note)));
   assert.equal(snapshot.series.some((series) => series.dimensions.device === INJECTION), false);
-  const other = snapshot.series.find((series) => series.dimensions.device === "other" && series.dimensions.project === "alpha");
-  assert.equal(other.points.find((point) => point.from === "2026-11-10").value, 5);
+  assert.ok(snapshot.notes.some((note) => /device label\(s\) not recognized/.test(note)));
   assert.ok(!(await ctx.state.historyDays("indigo")).includes("9999-01-01"));
   assert.ok(!(await ctx.state.historyDays("indigo")).includes("2026-13-45"));
 });
@@ -266,11 +265,67 @@ test("history written by 1.0.0 keeps its values on upgrade, with device names ma
   assert.equal(invalid, 0);
   assert.equal(entries["2026-11-17"].totals.sessions, 1200);
   assert.deepEqual(entries["2026-11-17"].devices, { PC: 701, Mobile: 450, Tablet: 40, other: 8, Unknown: 2 });
+  assert.equal((await ctx.service.history(ENTRY, { from: "2026-11-01", to: "2026-11-30" })).remapped, 1);
   assert.equal(entries["2026-11-17"].dropped, null);
   const snapshot = assertSnapshotHonest(await collectSourceSnapshot(ctx, { from: "2026-11-17", to: "2026-11-17" }, ctx.clock.now()));
   const device = (name) => snapshot.series.find((series) => series.dimensions.device === name && series.dimensions.project === "alpha").points[0].value;
   assert.equal(device("PC"), 701);
   assert.equal(device("other"), 8);
+});
+
+test("renamed or unknown fields and device labels are visible as counted notes", async () => {
+  const route = (call) =>
+    json(
+      call.query.dimension1 === "Device"
+        ? [{ metricName: "Traffic", information: [{ Device: "Fridge", totalSessionCount: 4 }, { Device: "PC", totalSessionCount: 6 }] }]
+        : [{ metricName: "Traffic", information: [{ sessions_total: 12 }] }, { metricName: "ScrollDepth", information: [{ averageScrollDepth: 50 }] }]
+    );
+  const ctx = makeContext({ route });
+  const snapshot = await collectSourceSnapshot(ctx, { from: "2026-11-17", to: "2026-11-18" }, ctx.clock.now());
+  assert.ok(snapshot.notes.includes("indigo/alpha: block Traffic has no recognized fields"));
+  assert.ok(snapshot.notes.some((note) => /^indigo\/alpha: \d+ device label\(s\) not recognized$/.test(note)));
+  assert.equal(snapshot.notes.filter((note) => /block Traffic has no recognized fields/.test(note) && note.startsWith("indigo")).length, 1);
+  const stored = await ctx.state.readHistory("indigo", "2026-11-17");
+  assert.deepEqual(stored.unrecognizedBlocks, ["Traffic"]);
+  assert.equal(stored.dropped.deviceLabels, 1);
+  assertClean(snapshot);
+  const live = setup({ route });
+  const result = parseText(await live.server.call("live_insights", { project: "indigo", numOfDays: 1, dimensions: [] }));
+  assert.deepEqual(result.notices, ["block Traffic has no recognized fields"]);
+  const device = parseText(await live.server.call("live_insights", { project: "indigo", numOfDays: 1, dimensions: ["Device"] }));
+  assert.deepEqual(device.notices, ["1 device label(s) not recognized"]);
+});
+
+test("stored history: an unrecognizedBlocks list outside the fixed names is invalid, and device maps without a known device are unknown", async () => {
+  const fs = makeFs();
+  const base = { collectedAt: "2026-11-16T10:00:00.000Z", window: "last-24h", totals: { sessions: 3 } };
+  seedHistory(fs, "indigo", "2026-11-16", { ...base, devices: { Fridge: 3 }, unrecognizedBlocks: [INJECTION] });
+  seedHistory(fs, "indigo", "2026-11-15", { ...base, devices: {}, unrecognizedBlocks: ["Traffic"] });
+  seedHistory(fs, "indigo", "2026-11-14", { ...base, devices: { PC: 3, TV: 1, Other: 2 } });
+  const ctx = makeContext({ fs });
+  const { entries, invalid, remapped } = await ctx.service.history(ENTRY, { from: "2026-11-01", to: "2026-11-30" });
+  assert.equal(invalid, 1);
+  assert.equal(remapped, 2);
+  assert.equal(entries["2026-11-16"].devices, null);
+  assert.deepEqual(entries["2026-11-16"].unrecognizedBlocks, []);
+  assert.equal(entries["2026-11-15"].devices, null);
+  assert.deepEqual(entries["2026-11-15"].unrecognizedBlocks, ["Traffic"]);
+  assert.deepEqual(entries["2026-11-14"].devices, { PC: 3, other: 3 });
+});
+
+test("history files that fail validation do not count for coverage or historyDays", async () => {
+  const fs = makeFs();
+  seedHistory(fs, "indigo", "2026-11-17", { collectedAt: "2026-11-18T02:00:00.000Z", totals: { sessions: 3 }, devices: null });
+  seedFile(fs, "history/indigo/2026-11-10.json", "{broken");
+  seedHistory(fs, "indigo", "2026-11-12", { collectedAt: INJECTION, totals: {} });
+  const ctx = makeContext({ fs });
+  assert.deepEqual(await ctx.state.historyDays("indigo"), ["2026-11-17"]);
+  const status = await ctx.service.status(ENTRY);
+  assert.equal(status.firstHistoryDay, "2026-11-17");
+  assert.equal(status.historyDays, 1);
+  const range = await ctx.service.history(ENTRY, { from: "2026-11-01", to: "2026-11-30" });
+  assert.equal(range.invalid, 2);
+  assert.deepEqual(Object.keys(range.entries), ["2026-11-17"]);
 });
 
 test("history files dated after today are ignored, including for coverage", async () => {
@@ -352,7 +407,7 @@ test("hostile state: cache entries are re-validated and a poisoned one is a miss
     dropped: { blocks: 0, rows: 0, fields: 0 },
     ...extra,
   });
-  const clean = [{ metric: "Traffic", rows: [{ totalSessionCount: 5 }], rejectedRows: 0, truncated: false }];
+  const clean = [{ metric: "Traffic", rows: [{ totalSessionCount: 5 }], rejectedRows: 0, truncated: false, unrecognized: false }];
   const poisoned = [
     cacheOf([{ ...clean[0], rows: [{ totalSessionCount: 5, url: INJECTION }] }]),
     cacheOf([{ ...clean[0], rows: [{ totalSessionCount: INJECTION }] }]),
@@ -385,7 +440,7 @@ test("hostile state: a poisoned cache is not served when the budget is exhausted
   const ctx = makeContext({ fs });
   await ctx.state.writeCache("indigo", "1|", {
     fetchedAt: "2026-11-18T10:00:00.000Z",
-    blocks: [{ metric: "Traffic", rows: [{ url: INJECTION }], rejectedRows: 0, truncated: false }],
+    blocks: [{ metric: "Traffic", rows: [{ url: INJECTION }], rejectedRows: 0, truncated: false, unrecognized: false }],
     dropped: { blocks: 0, rows: 0, fields: 0 },
   });
   const { server } = setup({ fs });

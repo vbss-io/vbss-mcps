@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { DIMENSIONS } from "./clarity.js";
+import { DIMENSIONS, noticesOf } from "./clarity.js";
 import { collectSourceHealth, collectSourceSnapshot } from "./source.js";
 import { SafeError, errorResult, messageOf, parseRange, textResult, truncatedResult } from "./util.js";
 
@@ -73,6 +73,7 @@ export function registerTools(server, { service, config, now = () => new Date() 
           warning: "this tool spends the project's daily Clarity API budget",
           budget: { used: status.requestsToday, limit: status.budget, left: status.budgetLeft },
           dropped: result.dropped,
+          notices: noticesOf(result.blocks, result.dropped),
           metrics: result.blocks,
         });
       } catch (error) {
