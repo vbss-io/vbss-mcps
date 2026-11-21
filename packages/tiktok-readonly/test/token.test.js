@@ -137,7 +137,7 @@ test("the refresh call is a single attempt: a 429 is not retried and leaves a fa
   assert.equal(session.seq, 1);
   const view = viewOf(ctx);
   assert.equal(view.tokens.length, 1);
-  assert.match(ctx.tokens.lastEvent("retro").error, /HTTP 429/);
+  assert.match(ctx.tokens.lastEvent("retro").error, /rate limited/);
   assert.equal(JSON.parse(ctx.fs.files.get(at("refresh", "retro", "1.failed"))).attempt, 0);
   assert.deepEqual(view.invalid, []);
 });
@@ -150,7 +150,7 @@ test("after a failure the next attempt waits 5 minutes, then goes through the nu
   const early = await ctx.tokens.ensureAccess(account);
   assert.equal(calls, 1);
   assert.equal(early.seq, 1);
-  assert.match(ctx.tokens.lastEvent("retro").error, /HTTP 503/);
+  assert.match(ctx.tokens.lastEvent("retro").error, /tiktok error 503/);
   ctx.clock.ms += 1000;
   ctx.fs.files.set(at("tokens", "retro", "000001.json"), JSON.stringify(expiredAccess()));
   const retried = await ctx.tokens.ensureAccess(account);
@@ -161,7 +161,7 @@ test("after a failure the next attempt waits 5 minutes, then goes through the nu
 
 test("when the access token is already dead a failing refresh answers with a temporary problem, not a call", async () => {
   const ctx = makeContext(() => tokenFail(503, "server_error", "down"), { files: defaultFiles(chain("retro", expiredAccess())) });
-  await assert.rejects(ctx.tokens.withToken(account, async () => "never"), (error) => error instanceof RefreshPendingError && error.code === "refresh_pending" && /failed \(HTTP 503/.test(error.message) && /next attempt at/.test(error.message) && !/no TikTok call was made/.test(error.message));
+  await assert.rejects(ctx.tokens.withToken(account, async () => "never"), (error) => error instanceof RefreshPendingError && error.code === "refresh_pending" && /failed \(tiktok error 503/.test(error.message) && /next attempt at/.test(error.message) && !/no TikTok call was made/.test(error.message));
   assert.equal(tokenCalls(ctx).length, 1);
   assert.equal(ctx.calls.length, 1);
 });
@@ -173,13 +173,13 @@ test("retries are unbounded but backed off 5 minutes, 15 minutes, then 1 hour, a
     const ctx = makeContext(() => tokenOk(), { files: defaultFiles(chain("retro", expiredAccess())) });
     stamp(ctx, "refresh/retro/1", 5 * 3600000);
     for (let index = 1; index <= attempt; index++) stamp(ctx, `refresh/retro/1.retry${index}`, 5 * 3600000);
-    ctx.fs.files.set(at("refresh", "retro", "1.failed"), JSON.stringify({ attempt, at: "x", error: "HTTP 503: down" }));
+    ctx.fs.files.set(at("refresh", "retro", "1.failed"), JSON.stringify({ attempt, at: "x", error: "tiktok error 503" }));
     ctx.fs.mtimes.set(at("refresh", "retro", "1.failed"), ctx.clock.ms - (wait - 1000));
     const blocked = await ctx.tokens.ensureAccess(account);
     assert.equal(blocked.accessToken, null);
     assert.deepEqual(blocked.credential, { state: "unknown", expiresAt: row().refreshExpiresAt });
     assert.equal(blocked.pending.called, false);
-    assert.match(blocked.pending.detail, new RegExp(`HTTP 503: down, next attempt at ${iso(ctx.clock.ms + 1000)}`));
+    assert.match(blocked.pending.detail, new RegExp(`tiktok error 503, next attempt at ${iso(ctx.clock.ms + 1000)}`));
     assert.equal(ctx.calls.length, 0);
     const error = await ctx.tokens.withToken(account, async () => "never").catch((caught) => caught);
     assert.ok(error instanceof RefreshPendingError);
@@ -514,7 +514,7 @@ test("saveAuthorization creates the next free seq and beats an in-flight refresh
   assert.equal(view.current.source, "auth");
   assert.equal(view.current.refreshHash, sha("rft.helper-refresh-aaaa"));
   assert.equal(await ctx.tokens.saveAuthorization(account, helperResponse), 3);
-  await assert.rejects(ctx.tokens.saveAuthorization(account, { access_token: "act.no-refresh-aaaa" }), /did not return a refresh token/);
+  await assert.rejects(ctx.tokens.saveAuthorization(account, { access_token: "act.no-refresh-aaaa", expires_in: 3600 }), (error) => error.message === "unrecognized response shape (oauth token)");
 });
 
 test("a dead claim is rescued through a numbered retry; if the winner had consumed the token the retry gets invalid_grant and marks the seq", async () => {
@@ -576,7 +576,7 @@ test("a 429 after a 70 second wait leaves a failed marker that blocks every othe
   const blocked = await other.tokens.ensureAccess(account);
   assert.equal(other.calls.length, 0);
   assert.equal(blocked.seq, 1);
-  assert.match(other.tokens.lastEvent("retro").error, /HTTP 429/);
+  assert.match(other.tokens.lastEvent("retro").error, /rate limited/);
   clock.ms += BACKOFF_MS[0];
   await other.tokens.ensureAccess(account);
   assert.equal(other.calls.length, 1);
@@ -595,10 +595,72 @@ test("the CredentialError and RefreshPendingError messages never expose tokens",
   void ROTATED;
 });
 
-test("a chain whose every file is unreadable counts as missing", async () => {
-  const ctx = makeContext(() => tokenOk(), { files: { [at("tokens", "retro", "000001.json")]: '{"refreshToken":' } });
-  assert.equal(await ctx.tokens.readCurrent("retro"), null);
-  assert.deepEqual(await ctx.tokens.inspect(account), { state: "unknown", expiresAt: null });
+test("a chain whose top file is unparseable is pending for 30 seconds, then damaged and terminal, never missing", async () => {
+  const top = at("tokens", "retro", "000001.json");
+  const ctx = makeContext(() => tokenOk(), { files: { [top]: '{"refreshToken":' } });
+  const pending = await ctx.tokens.readCurrent("retro");
+  assert.equal(pending.pending, true);
+  assert.equal(pending.seq, 1);
+  assert.deepEqual(await ctx.tokens.inspect(account), { state: "unknown", expiresAt: null, pendingSeq: 1 });
+  await assert.rejects(
+    ctx.tokens.withToken(account, async () => "never"),
+    (error) => error instanceof RefreshPendingError && /not readable yet/.test(error.message) && !/auth helper/.test(error.message)
+  );
+  assert.equal(ctx.calls.length, 0);
+  assert.deepEqual(viewOf(ctx).refresh, []);
+  ctx.fs.mtimes.set(top, ctx.clock.ms - 30001);
+  const current = await ctx.tokens.readCurrent("retro");
+  assert.equal(current.damaged, true);
+  assert.equal(current.seq, 1);
+  assert.deepEqual(await ctx.tokens.inspect(account), { state: "expired", expiresAt: NOW.toISOString(), damagedSeq: 1 });
+  await assert.rejects(ctx.tokens.withToken(account, async () => "never"), (error) => error instanceof CredentialError && /token chain damaged at seq 1: run the auth helper/.test(error.message));
+  assert.equal(ctx.calls.length, 0);
+  const complete = makeContext(() => tokenOk(), { files: { [top]: "[]" } });
+  assert.equal((await complete.tokens.readCurrent("retro")).damaged, true);
+});
+
+test("a seed is never adopted above a pending or damaged top file, and the marker is not consumed", async () => {
+  const seed = "rft.above-above-above-0001";
+  const accounts = [{ ...ACCOUNTS[0], seedRefreshToken: seed }];
+  for (const [content, ageMs, expectedState] of [['{"refreshToken":', 0, "unknown"], ["", 29000, "unknown"], ['{"refreshToken":', 31000, "expired"], ["[]", 0, "expired"]]) {
+    const files = defaultFiles(chain("retro", row({ refreshExpiresAt: iso(NOW_MS - 1000) })));
+    files[at("tokens", "retro", "000002.json")] = content;
+    const ctx = makeContext(() => tokenOk(), { files, accounts });
+    ctx.fs.mtimes.set(at("tokens", "retro", "000002.json"), ctx.clock.ms - ageMs);
+    const credential = await ctx.tokens.inspect(accounts[0]);
+    assert.equal(credential.state, expectedState);
+    await ctx.tokens.inspect(accounts[0]);
+    assert.ok(!ctx.fs.files.has(at("tokens", "retro", "000003.json")), content);
+    assert.deepEqual(viewOf(ctx).seeds, []);
+    assert.equal(ctx.calls.length, 0);
+  }
+});
+
+test("a slow auth helper write of 1.6 seconds never lets a seed or a refresh overwrite it, and its row ends up current", async () => {
+  const seed = "rft.slow-slow-slow-0001";
+  const accounts = [{ ...ACCOUNTS[0], seedRefreshToken: seed }];
+  const helperRow = row({ refreshToken: "rft.helper-helper-0001", refreshHash: sha("rft.helper-helper-0001"), accessExpiresAt: iso(NOW_MS + DAY) });
+  const top = at("tokens", "retro", "000001.json");
+  const ctx = makeContext(() => tokenOk(), { files: { [top]: "" }, accounts, advanceOnSleep: true });
+  ctx.fs.mtimes.set(top, ctx.clock.ms);
+  for (let elapsed = 0; elapsed <= 1600; elapsed += 200) {
+    const state = await ctx.tokens.inspect(accounts[0]);
+    assert.equal(state.state, "unknown", `at ${elapsed} ms`);
+    assert.equal(state.pendingSeq, 1);
+    ctx.clock.ms += 200;
+    assert.ok(!ctx.fs.files.has(at("tokens", "retro", "000002.json")));
+  }
+  ctx.fs.files.set(top, JSON.stringify(helperRow));
+  const done = await ctx.tokens.inspect(accounts[0]);
+  assert.equal(done.state, "valid");
+  const current = await ctx.tokens.readCurrent("retro");
+  assert.equal(current.seq, 1);
+  assert.equal(current.refreshToken, "rft.helper-helper-0001");
+  assert.equal(viewOf(ctx).tokens.length, 1);
+  assert.equal(ctx.calls.length, 0);
+  assert.deepEqual(viewOf(ctx).refresh, []);
+  await ctx.tokens.inspect(accounts[0]);
+  assert.equal(viewOf(ctx).tokens.length, 1);
 });
 
 test("seed adoption creates exactly the observed highest seq plus one with wx: on EEXIST it abandons, frees its marker and re-evaluates on the next call", async () => {
@@ -607,8 +669,10 @@ test("seed adoption creates exactly the observed highest seq plus one with wx: o
   const ctx = makeContext(() => tokenOk(), { files: {}, accounts });
   const readdir = ctx.fs.readdir.bind(ctx.fs);
   let stale = true;
+  let listings = 0;
   ctx.fs.readdir = async (target) => {
-    if (stale && target === at("tokens", "retro")) {
+    if (target === at("tokens", "retro")) listings += 1;
+    if (stale && listings === 2 && target === at("tokens", "retro")) {
       stale = false;
       ctx.fs.files.set(at("tokens", "retro", "000001.json"), JSON.stringify(row({ source: "auth" })));
       return [];
@@ -625,17 +689,6 @@ test("seed adoption creates exactly the observed highest seq plus one with wx: o
   assert.deepEqual(viewOf(ctx).seeds, [sha(seed)]);
   assert.equal(JSON.parse(ctx.fs.files.get(at("seeds", "retro", sha(seed)))).seq, null);
   assert.equal(viewOf(ctx).tokens.length, 1);
-});
-
-test("a seed lands on exactly highest plus one, even above an unreadable top file", async () => {
-  const seed = "rft.above-above-above-0001";
-  const accounts = [{ ...ACCOUNTS[0], seedRefreshToken: seed }];
-  const files = defaultFiles(chain("retro", row({ refreshExpiresAt: iso(NOW_MS - 1000) })));
-  files[at("tokens", "retro", "000002.json")] = '{"refreshToken":';
-  const ctx = makeContext(() => tokenOk(), { files, accounts });
-  await ctx.tokens.inspect(accounts[0]);
-  assert.ok(ctx.fs.files.has(at("tokens", "retro", "000003.json")));
-  assert.equal(JSON.parse(ctx.fs.files.get(at("tokens", "retro", "000003.json"))).source, "seed");
 });
 
 test("a delayed winner whose answer arrives when N+1 already exists discards it without marking anything", async () => {
@@ -667,4 +720,18 @@ test("waiting for an orphan seed marker is capped at about 10 seconds", async ()
   const waited = ctx.clock.ms - before;
   assert.ok(waited >= WAIT_MS && waited < WAIT_MS + 1000, `waited ${waited} ms`);
   assert.equal(WAIT_MS, 10000);
+});
+
+test("retry claims of older seqs never inflate the attempt index or the backoff of the current seq", async () => {
+  const files = defaultFiles(chain("retro", expiredAccess({ refreshToken: "rft.first-first-first-1", refreshHash: sha("rft.first-first-first-1") }), expiredAccess()));
+  for (const name of ["1", "1.retry1", "1.retry2", "1.failed"]) files[at("refresh", "retro", name)] = name === "1.failed" ? JSON.stringify({ attempt: 2, at: "x", error: "rate limited" }) : "{}";
+  const ctx = makeContext(() => tokenOk(), { files });
+  for (const name of ["1", "1.retry1", "1.retry2", "1.failed"]) ctx.fs.mtimes.set(at("refresh", "retro", name), ctx.clock.ms - 1000);
+  const session = await ctx.tokens.ensureAccess(account);
+  assert.equal(session.accessToken, ACCESS);
+  const view = viewOf(ctx);
+  assert.ok(view.refresh.includes("2"));
+  assert.ok(!view.refresh.some((name) => name.startsWith("2.retry")));
+  assert.equal(ctx.calls.filter((call) => call.path === "/v2/oauth/token/")[0].form.refresh_token, REFRESH);
+  assert.equal(view.tokens.length, 3);
 });

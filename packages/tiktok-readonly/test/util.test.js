@@ -7,6 +7,7 @@ import {
   isPartialWindow,
   localDay,
   messageOf,
+  SafeError,
   monthWindows,
   normalizeDay,
   parseRange,
@@ -43,8 +44,11 @@ test("redact removes explicit secrets, bearer tokens, token shapes and form or j
 });
 
 test("messageOf reads error messages and plain values", () => {
-  assert.equal(messageOf(new Error("oops rft.abcdefgh123"), []), `oops ${REDACTED}`);
-  assert.equal(messageOf("text"), "text");
+  assert.equal(messageOf(new SafeError("oops rft.abcdefgh123"), []), `oops ${REDACTED}`);
+  assert.equal(messageOf(new Error("oops rft.abcdefgh123"), []), "unexpected error");
+  assert.equal(messageOf("text"), "unexpected error");
+  assert.equal(messageOf(undefined), "unexpected error");
+  assert.equal(messageOf({ safe: true, message: 5 }), "unexpected error");
 });
 
 test("parseRetryAfter reads seconds, dates and invalid values", () => {

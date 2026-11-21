@@ -12,8 +12,8 @@ export function createServer({ env = process.env, fetchImpl = globalThis.fetch, 
   const clock = now ?? (() => new Date());
   const store = createStore({ dir: config.stateDir, ...(fs ? { fs } : {}), ...(sleep ? { sleep } : {}), now: () => clock().getTime() });
   const tokens = createTokenManager({ store, client, config, now: clock });
-  const api = createTiktokApi({ config, tokens, client });
-  const server = new McpServer({ name: "TikTok Readonly MCP", version: "1.0.0" });
+  const api = createTiktokApi({ config, tokens, client, now: clock });
+  const server = new McpServer({ name: "TikTok Readonly MCP", version: "1.1.0" });
   registerTools(server, { api, store, tokens, config, now });
   return server;
 }

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { MAX_PAGE_SIZE, MAX_PAGES } from "./tiktok.js";
 import { collectSourceHealth, collectSourceSnapshot } from "./source.js";
-import { errorResult, messageOf, textResult, truncatedResult } from "./util.js";
+import { SafeError, errorResult, messageOf, textResult, truncatedResult } from "./util.js";
 
 function resolveAccount(config, name) {
   const byKey = config.accounts.find((item) => item.key === name);
@@ -10,9 +10,9 @@ function resolveAccount(config, name) {
   if (byProject.length === 1) return byProject[0];
   const configured = config.accounts.map((item) => item.key).join(", ");
   if (byProject.length > 1) {
-    throw new Error(`Project "${name}" matches several accounts, use one of: ${configured}`);
+    throw new SafeError(`Project "${name}" matches several accounts, use one of: ${configured}`);
   }
-  throw new Error(`Account "${name}" is not configured. Configured: ${configured}`);
+  throw new SafeError(`Account "${name}" is not configured. Configured: ${configured}`);
 }
 
 export function registerTools(server, { api, store, tokens, config, now = () => new Date() }) {
@@ -58,6 +58,8 @@ export function registerTools(server, { api, store, tokens, config, now = () => 
           hasMore: result.hasMore,
           nextCursor: result.nextCursor,
           skipped: result.skipped,
+          duplicates: result.duplicates,
+          degraded: result.degraded,
           videos: result.videos,
         });
       } catch (error) {

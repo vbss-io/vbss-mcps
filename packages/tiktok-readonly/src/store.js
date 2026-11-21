@@ -1,12 +1,15 @@
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import fsPromises from "node:fs/promises";
-import { defaultSleep } from "./util.js";
+import { countOrNull, tokenRowOf } from "./schemas.js";
+import { SafeError, defaultSleep, isValidDay } from "./util.js";
 
 export const HISTORY_CAP_DAYS = 1000;
 export const WAIT_MS = 10000;
 export const ORPHAN_MS = 2 * 60000;
 export const TRANSIENT_ATTEMPTS = 6;
+export const DAMAGE_GRACE_MS = 30000;
+const READ_ATTEMPTS = 4;
 
 const TRANSIENT_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const DAY_FILE = /^(\d{4}-\d{2}-\d{2})\.json$/;
@@ -14,11 +17,15 @@ const SEQ_FILE = /^(\d{6})\.json$/;
 const TOTAL_FIELDS = ["followers", "likes", "videos"];
 
 function codeOf(error) {
-  return error?.code ?? "unknown error";
+  return typeof error?.code === "string" && /^[A-Z0-9_]{1,20}$/.test(error.code) ? error.code : "unknown error";
 }
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function totalsOf(row) {
+  return Object.fromEntries(TOTAL_FIELDS.map((field) => [field, countOrNull(row[field])]));
 }
 
 export function seqName(seq) {
@@ -43,7 +50,7 @@ export function createStore({
     try {
       await fs.mkdir(target);
     } catch (error) {
-      if (error?.code !== "EEXIST") throw new Error(`state directory could not be used: ${codeOf(error)}`);
+      if (error?.code !== "EEXIST") throw new SafeError(`state directory could not be used: ${codeOf(error)}`);
     }
     made.add(target);
   }
@@ -75,14 +82,14 @@ export function createStore({
       handle = await retryTransient(() => fs.open(abs(rel), "wx", 0o600));
     } catch (error) {
       if (error?.code === "EEXIST") return false;
-      throw new Error(`state file could not be created: ${codeOf(error)}`);
+      throw new SafeError(`state file could not be created: ${codeOf(error)}`);
     }
     try {
       await handle.writeFile(JSON.stringify(data));
     } catch (error) {
       await handle.close().catch(() => {});
       await fs.rm(abs(rel), { force: true }).catch(() => {});
-      throw new Error(`state file could not be created: ${codeOf(error)}`);
+      throw new SafeError(`state file could not be created: ${codeOf(error)}`);
     }
     await handle.close().catch(() => {});
     return true;
@@ -97,7 +104,7 @@ export function createStore({
       await retryTransient(() => fs.rename(temp, target));
     } catch (error) {
       await fs.rm(temp, { force: true }).catch(() => {});
-      throw new Error(`state file could not be written: ${codeOf(error)}`);
+      throw new SafeError(`state file could not be written: ${codeOf(error)}`);
     }
   }
 
@@ -107,7 +114,7 @@ export function createStore({
       raw = await retryTransient(() => fs.readFile(abs(rel), "utf8"));
     } catch (error) {
       if (error?.code === "ENOENT" || TRANSIENT_CODES.has(error?.code)) return null;
-      throw new Error(`state file could not be read: ${codeOf(error)}`);
+      throw new SafeError(`state file could not be read: ${codeOf(error)}`);
     }
     try {
       return JSON.parse(raw);
@@ -121,7 +128,7 @@ export function createStore({
       return await fs.readdir(abs(rel));
     } catch (error) {
       if (error?.code === "ENOENT") return [];
-      throw new Error(`state directory could not be read: ${codeOf(error)}`);
+      throw new SafeError(`state directory could not be read: ${codeOf(error)}`);
     }
   }
 
@@ -130,7 +137,7 @@ export function createStore({
       return Math.max(0, now() - (await fs.stat(abs(rel))).mtimeMs);
     } catch (error) {
       if (error?.code === "ENOENT") return null;
-      throw new Error(`state file could not be read: ${codeOf(error)}`);
+      throw new SafeError(`state file could not be read: ${codeOf(error)}`);
     }
   }
 
@@ -147,7 +154,7 @@ export function createStore({
       const next = Math.max(0, ...(await seqsRaw(key))) + 1;
       if (await exclusiveRaw(`tokens/${key}/${seqName(next)}.json`, fields)) return next;
     }
-    throw new Error("state file could not be created: token sequence is busy");
+    throw new SafeError("state file could not be created: token sequence is busy");
   }
 
   async function createTokenAtRaw(key, seq, fields) {
@@ -194,9 +201,9 @@ export function createStore({
   }
 
   const recordTotals = guarded(async (key, day, totals) => {
-    const row = Object.fromEntries(TOTAL_FIELDS.map((field) => [field, totals[field] ?? null]));
+    const row = totalsOf(totals);
     const existing = await readJsonRaw(`history/${key}/${day}.json`);
-    if (isObject(existing) && TOTAL_FIELDS.every((field) => (existing[field] ?? null) === row[field])) return false;
+    if (isObject(existing) && TOTAL_FIELDS.every((field) => totalsOf(existing)[field] === row[field])) return false;
     await writeJsonRaw(`history/${key}/${day}.json`, row);
     await prune(`history/${key}`, HISTORY_CAP_DAYS);
     return true;
@@ -205,7 +212,7 @@ export function createStore({
   const historyDays = guarded(async (key) =>
     (await listRaw(`history/${key}`))
       .map((name) => DAY_FILE.exec(name)?.[1])
-      .filter(Boolean)
+      .filter(isValidDay)
       .sort()
   );
 
@@ -213,19 +220,51 @@ export function createStore({
     const history = {};
     for (const day of days) {
       const row = await readJsonRaw(`history/${key}/${day}.json`);
-      if (isObject(row)) history[day] = Object.fromEntries(TOTAL_FIELDS.map((field) => [field, row[field] ?? null]));
+      if (isObject(row)) history[day] = totalsOf(row);
     }
     return history;
   });
 
-  const readToken = guarded(async (key, seq) => {
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const row = await readJsonRaw(`tokens/${key}/${seqName(seq)}.json`);
-      if (isObject(row) && typeof row.refreshToken === "string") return row;
-      await sleep(10 * 2 ** attempt);
+  async function readTokenFile(rel) {
+    let raw;
+    try {
+      raw = await retryTransient(() => fs.readFile(abs(rel), "utf8"));
+    } catch (error) {
+      if (error?.code === "ENOENT") return { status: "missing" };
+      if (TRANSIENT_CODES.has(error?.code)) return { status: "unreadable" };
+      throw new SafeError(`state file could not be read: ${codeOf(error)}`);
     }
-    return null;
+    if (raw.trim() === "") return { status: "unreadable" };
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { status: "unreadable" };
+    }
+    const row = tokenRowOf(parsed);
+    return row === null ? { status: "invalid" } : { status: "ok", row };
+  }
+
+  const inspectToken = guarded(async (key, seq) => {
+    const rel = `tokens/${key}/${seqName(seq)}.json`;
+    let result = { status: "missing" };
+    for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
+      result = await readTokenFile(rel);
+      if (result.status !== "unreadable") break;
+      if (attempt + 1 < READ_ATTEMPTS) await sleep(10 * 2 ** attempt);
+    }
+    if (result.status === "ok") return result;
+    if (result.status === "missing") return { status: "missing" };
+    if (result.status === "invalid") return { status: "damaged" };
+    const age = await ageRaw(rel);
+    if (age === null) return { status: "missing" };
+    return { status: age < DAMAGE_GRACE_MS ? "pending" : "damaged" };
   });
+
+  const readToken = async (key, seq) => {
+    const result = await inspectToken(key, seq);
+    return result.status === "ok" ? result.row : null;
+  };
 
   return {
     dir,
@@ -245,6 +284,7 @@ export function createStore({
     readHistory,
     listSeqs: guarded(seqsRaw),
     readToken,
+    inspectToken,
     createToken: guarded(createTokenRaw),
     createTokenAt: guarded(createTokenAtRaw),
   };

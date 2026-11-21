@@ -1,36 +1,49 @@
-import { TiktokApiError } from "./client.js";
+import { Lifetime, RESOURCES, SCOPES, TokenResponse, TokenString, scopeOf, shapeError, unrecognizedScopeCount, UserInfoResponse, VideoPageResponse, EpochSeconds, FUTURE_SLACK_SECONDS, VideoId, countOrNull, parseBody } from "./schemas.js";
+import { SafeError } from "./util.js";
 
 export const USER_FIELDS = ["follower_count", "following_count", "likes_count", "video_count"];
 export const VIDEO_FIELDS = ["id", "create_time", "duration", "view_count", "like_count", "comment_count", "share_count"];
 export const MAX_PAGE_SIZE = 20;
 export const MAX_PAGES = 10;
-export const SCOPES = ["user.info.basic", "user.info.stats", "video.list"];
+export { SCOPES };
 
-const DEFAULT_ACCESS_SECONDS = 7200;
 const TOKEN_PATH = "/v2/oauth/token/";
-
-function finiteOrNull(value) {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
+const COUNT_FIELDS = ["view_count", "like_count", "comment_count", "share_count"];
 
 function isoAfter(nowMs, seconds) {
   return new Date(nowMs + seconds * 1000).toISOString();
 }
 
 export function tokenRecord(response, nowMs, previous = {}) {
-  const accessToken = typeof response?.access_token === "string" ? response.access_token : "";
-  if (accessToken === "") {
-    throw new TiktokApiError("token response did not contain an access token");
-  }
-  const accessSeconds = finiteOrNull(response.expires_in) ?? DEFAULT_ACCESS_SECONDS;
-  const refreshSeconds = finiteOrNull(response.refresh_expires_in);
-  const returnedRefresh = typeof response.refresh_token === "string" && response.refresh_token !== "" ? response.refresh_token : null;
+  const parsed = parseBody(TokenResponse, response, RESOURCES.token);
   return {
-    accessToken,
-    accessExpiresAt: isoAfter(nowMs, accessSeconds),
-    refreshToken: returnedRefresh ?? previous.refreshToken ?? null,
-    refreshExpiresAt: refreshSeconds === null ? (previous.refreshExpiresAt ?? null) : isoAfter(nowMs, refreshSeconds),
-    scope: typeof response.scope === "string" ? response.scope : (previous.scope ?? null),
+    accessToken: parsed.access_token,
+    accessExpiresAt: isoAfter(nowMs, parsed.expires_in),
+    refreshToken: parsed.refresh_token,
+    refreshExpiresAt:
+      parsed.refresh_expires_in === undefined
+        ? (previous.refreshExpiresAt ?? null)
+        : parsed.refresh_expires_in === null
+          ? null
+          : isoAfter(nowMs, parsed.refresh_expires_in),
+    scope: parsed.scope ?? previous.scope ?? null,
+  };
+}
+
+export function refreshRecord(response, nowMs, previous) {
+  if (TokenResponse.safeParse(response).success) return { record: tokenRecord(response, nowMs, previous), degraded: false };
+  const refreshToken = TokenString.safeParse(response?.refresh_token);
+  if (!refreshToken.success) throw shapeError(RESOURCES.token);
+  const lifetime = Lifetime.safeParse(response.refresh_expires_in);
+  return {
+    degraded: true,
+    record: {
+      accessToken: null,
+      accessExpiresAt: null,
+      refreshToken: refreshToken.data,
+      refreshExpiresAt: response.refresh_expires_in === undefined ? (previous.refreshExpiresAt ?? null) : lifetime.success ? isoAfter(nowMs, lifetime.data) : null,
+      scope: scopeOf(response.scope) ?? previous.scope ?? null,
+    },
   };
 }
 
@@ -43,7 +56,10 @@ export function exchangeAuthorizationCode(client, config, { code, codeVerifier =
     redirect_uri: config.redirectUri,
   };
   if (codeVerifier !== null) form.code_verifier = codeVerifier;
-  return client.request("POST", TOKEN_PATH, { form, secrets: [code, codeVerifier].filter(Boolean), retry: false });
+  return client.request("POST", TOKEN_PATH, { form, retry: false }).then((payload) => ({
+    ...parseBody(TokenResponse, payload, RESOURCES.token),
+    scope_unrecognized: unrecognizedScopeCount(payload.scope),
+  }));
 }
 
 export function refreshAccessToken(client, config, refreshToken) {
@@ -53,28 +69,29 @@ export function refreshAccessToken(client, config, refreshToken) {
     grant_type: "refresh_token",
     refresh_token: refreshToken,
   };
-  return client.request("POST", TOKEN_PATH, { form, secrets: [refreshToken], retry: false });
+  return client.request("POST", TOKEN_PATH, { form, retry: false });
 }
 
-function normalizeVideo(raw) {
-  const id = typeof raw?.id === "string" || typeof raw?.id === "number" ? String(raw.id) : "";
-  const created = finiteOrNull(raw?.create_time);
-  if (id === "" || created === null || created <= 0) return null;
+function normalizeVideo(raw, maxEpoch) {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const id = VideoId.safeParse(raw.id);
+  const created = EpochSeconds.max(maxEpoch).safeParse(raw.create_time);
+  if (!id.success || !created.success) return null;
   return {
-    id,
-    create_time: new Date(created * 1000).toISOString(),
-    duration: finiteOrNull(raw.duration),
-    view_count: finiteOrNull(raw.view_count),
-    like_count: finiteOrNull(raw.like_count),
-    comment_count: finiteOrNull(raw.comment_count),
-    share_count: finiteOrNull(raw.share_count),
+    id: id.data,
+    create_time: new Date(created.data * 1000).toISOString(),
+    duration: countOrNull(raw.duration),
+    view_count: countOrNull(raw.view_count),
+    like_count: countOrNull(raw.like_count),
+    comment_count: countOrNull(raw.comment_count),
+    share_count: countOrNull(raw.share_count),
   };
 }
 
-export function createTiktokApi({ config, tokens, client }) {
+export function createTiktokApi({ config, tokens, client, now = () => new Date() }) {
   function accountOf(key) {
     const account = config.accounts.find((item) => item.key === key);
-    if (!account) throw new Error(`Account "${key}" is not configured`);
+    if (!account) throw new SafeError(`Account "${key}" is not configured`);
     return account;
   }
 
@@ -88,24 +105,28 @@ export function createTiktokApi({ config, tokens, client }) {
       const payload = await client.request("GET", "/v2/user/info/", {
         query: { fields: USER_FIELDS.join(",") },
         headers: { Authorization: `Bearer ${token}` },
-        secrets: [token],
       });
-      const user = payload?.data?.user ?? {};
-      return Object.fromEntries(USER_FIELDS.map((field) => [field, finiteOrNull(user[field])]));
+      const user = parseBody(UserInfoResponse, payload, RESOURCES.user).data.user;
+      return Object.fromEntries(USER_FIELDS.map((field) => [field, user[field] ?? null]));
     });
   }
 
-  async function fetchVideos(key, { limit = MAX_PAGE_SIZE, cursor = null, maxPages = 1, stopBeforeMs = null } = {}, session = null) {
+  async function fetchVideos(key, { limit = MAX_PAGE_SIZE, cursor = null, maxPages = 1 } = {}, session = null) {
     const run = runner(key, session);
     const pageSize = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
     const pageLimit = Math.min(Math.max(1, maxPages), MAX_PAGES);
+    const maxEpoch = Math.floor(now().getTime() / 1000) + FUTURE_SLACK_SECONDS;
     const videos = [];
     let next = cursor;
     let nextCursor = null;
     let hasMore = false;
     let pages = 0;
     let skipped = 0;
-    let boundReached = false;
+    let degraded = 0;
+    let duplicates = 0;
+    const seen = new Set();
+    let ordered = true;
+    let previousOldest = Infinity;
     while (pages < pageLimit) {
       const body = { max_count: pageSize };
       if (next !== null) body.cursor = next;
@@ -114,37 +135,41 @@ export function createTiktokApi({ config, tokens, client }) {
           query: { fields: VIDEO_FIELDS.join(",") },
           headers: { Authorization: `Bearer ${token}` },
           json: body,
-          secrets: [token],
         })
       );
       pages += 1;
-      const raw = Array.isArray(payload?.data?.videos) ? payload.data.videos : [];
+      const data = parseBody(VideoPageResponse, payload, RESOURCES.videos).data;
       const page = [];
-      for (const item of raw) {
-        const video = normalizeVideo(item);
+      for (const item of data.videos) {
+        const video = normalizeVideo(item, maxEpoch);
         if (video === null) skipped += 1;
-        else page.push(video);
+        else if (seen.has(video.id)) duplicates += 1;
+        else {
+          seen.add(video.id);
+          page.push(video);
+        }
       }
+      degraded += page.filter((video) => COUNT_FIELDS.some((field) => video[field] === null)).length;
       videos.push(...page);
-      hasMore = payload?.data?.has_more === true;
+      for (const video of page) {
+        const created = Date.parse(video.create_time);
+        if (created > previousOldest) ordered = false;
+        previousOldest = Math.min(previousOldest, created);
+      }
+      hasMore = data.has_more;
       if (!hasMore) {
         nextCursor = null;
         break;
       }
-      const returned = finiteOrNull(payload.data.cursor);
+      const returned = data.cursor ?? null;
       if (returned === null || returned === next) {
         nextCursor = null;
         break;
       }
       next = returned;
       nextCursor = returned;
-      const oldest = page.reduce((min, video) => Math.min(min, Date.parse(video.create_time)), Infinity);
-      if (stopBeforeMs !== null && oldest < stopBeforeMs) {
-        boundReached = true;
-        break;
-      }
     }
-    return { videos, nextCursor, hasMore, pages, skipped, boundReached };
+    return { videos, nextCursor, hasMore, pages, skipped, degraded, duplicates, ordered };
   }
 
   return { fetchUserStats, fetchVideos, accountOf };

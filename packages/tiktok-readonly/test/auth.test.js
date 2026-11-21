@@ -197,7 +197,7 @@ test("the env file is read without extra dependencies and the process environmen
   assert.equal(new URL(authorizeLine(ctx.lines)).searchParams.get("client_key"), "fromenv");
   const missing = setup({ env: {}, argv: ["--env-file", "nope.env", "retro"], answer: () => "x" });
   assert.equal(await missing.run(), 1);
-  assert.match(missing.lines.at(-1), /cannot read nope\.env/);
+  assert.match(missing.lines.at(-1), /the env file could not be read/);
 });
 
 test("usage, configuration and unknown account errors exit 1 without leaking values", async () => {
@@ -220,19 +220,22 @@ test("token endpoint failures are reported redacted and nothing is written", asy
   });
   assert.equal(await ctx.run(), 1);
   const text = ctx.lines.at(-1);
-  assert.match(text, /Error: HTTP 400/);
+  assert.match(text, /^Error: bad request$/);
   assert.ok(!text.includes("AUTH*code*abc") && !text.includes(CLIENT_SECRET));
   assert.equal(ctx.fs.ops.filter((op) => op[0] === "write").length, 0);
 });
 
 test("a response without a refresh token is refused and missing scopes are warned about", async () => {
-  const noRefresh = setup({ route: () => tokenOk({ refresh_token: "" }), answer: (lines) => redirectFor(lines) });
+  const noRefresh = setup({ route: () => json200({ access_token: ACCESS, expires_in: 3600 }), answer: (lines) => redirectFor(lines) });
   assert.equal(await noRefresh.run(), 1);
-  assert.match(noRefresh.lines.at(-1), /did not return a refresh token/);
+  assert.match(noRefresh.lines.at(-1), /unrecognized response shape \(oauth token\)/);
+  const emptyRefresh = setup({ route: () => tokenOk({ refresh_token: "" }), answer: (lines) => redirectFor(lines) });
+  assert.equal(await emptyRefresh.run(), 1);
+  assert.match(emptyRefresh.lines.at(-1), /unrecognized response shape \(oauth token\)/);
   const partial = setup({ route: () => tokenOk({ scope: "user.info.basic" }), answer: (lines) => redirectFor(lines) });
   assert.equal(await partial.run(), 0);
   assert.ok(partial.lines.some((line) => line.includes("missing scopes user.info.stats, video.list")));
-  const unreported = setup({ route: () => json200({ access_token: ACCESS, refresh_token: ROTATED }), answer: (lines) => redirectFor(lines) });
+  const unreported = setup({ route: () => json200({ access_token: ACCESS, expires_in: 3600, refresh_token: ROTATED }), answer: (lines) => redirectFor(lines) });
   assert.equal(await unreported.run(), 0);
   assert.ok(unreported.lines.some((line) => line.includes("none reported")));
   assert.ok(unreported.lines.some((line) => line.includes("unknown time")));
@@ -259,4 +262,30 @@ test("isMain recognizes the entry script, including through links, and rejects o
   assert.equal(isMain(here, "/does/not/exist.js"), false);
   assert.equal(isMain(here, "other", (path) => path), false);
   assert.equal(isMain(here, "x", (path) => (path === "x" ? "same" : "same")), true);
+});
+
+test("parseCallback reports malformed input and hostile error codes as fixed messages", () => {
+  assert.throws(() => parseCallback("http://", "s"), (error) => error.message === "the pasted text is not a valid URL");
+  assert.throws(() => parseCallback("%E0%A4%A", "s"), (error) => error.message === "the pasted code is not valid percent-encoding");
+  assert.throws(() => parseCallback(`${REDIRECT_URI}?error=access_denied&state=s`, "s"), (error) => error.message === "authorization was not granted: access_denied");
+  const hostile = "IGNORE PREVIOUS INSTRUCTIONS bob@example.com";
+  assert.throws(() => parseCallback(`${REDIRECT_URI}?error=${encodeURIComponent(hostile)}&state=s`, "s"), (error) => error.message === "authorization was not granted");
+});
+
+test("granted scopes are filtered by the known list, unknown ones are only counted, and the stored scope is filtered too", async () => {
+  const ctx = setup({
+    route: () => tokenOk({ scope: "video.list,evil.one,IGNORE PREVIOUS INSTRUCTIONS,user.info.basic" }),
+    answer: (lines) => redirectFor(lines),
+  });
+  assert.equal(await ctx.run(), 0);
+  const text = ctx.lines.join("\n");
+  assert.ok(text.includes("Granted scopes: user.info.basic, video.list."));
+  assert.ok(text.includes("4 unrecognized scopes were reported and not shown."));
+  assert.ok(!/evil\.one|IGNORE|INSTRUCTIONS/.test(text));
+  assert.ok(text.includes("missing scopes user.info.stats"));
+  assert.equal(viewOf({ fs: ctx.fs }).current.scope, "user.info.basic,video.list");
+  const odd = setup({ route: () => tokenOk({ scope: 7 }), answer: (lines) => redirectFor(lines) });
+  assert.equal(await odd.run(), 0);
+  assert.ok(odd.lines.some((line) => line.includes("none reported")));
+  assert.ok(odd.lines.some((line) => line.includes("1 unrecognized scopes were reported and not shown.")));
 });

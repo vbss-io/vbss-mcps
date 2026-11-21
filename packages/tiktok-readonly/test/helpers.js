@@ -222,7 +222,7 @@ export function makeContext(
   const store = createStore({ dir: STATE_DIR, fs, sleep: storeSleep, now: () => clock.ms, ...storeOptions });
   const nowDate = () => new Date(clock.ms);
   const tokens = createTokenManager({ store, client, config, now: nowDate });
-  const api = createTiktokApi({ config, tokens, client });
+  const api = createTiktokApi({ config, tokens, client, now: nowDate });
   return { api, store, tokens, client, config, fs, calls, delays, clock, now: nowDate };
 }
 
@@ -257,7 +257,7 @@ export function viewOf(ctx, key = "retro") {
 export function video(iso8601, extra = {}) {
   const seconds = Math.floor(Date.parse(iso8601) / 1000);
   return {
-    id: `v${seconds}`,
+    id: `${seconds}`,
     create_time: seconds,
     duration: 30,
     view_count: 100,

@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
-import { validateTimeZone } from "./util.js";
+import { TokenString } from "./schemas.js";
+import { SafeError, validateTimeZone } from "./util.js";
 
 const KEY_PATTERN = /^[A-Za-z0-9_.-]+$/;
 const DOT_SEGMENTS = new Set([".", ".."]);
@@ -18,7 +19,7 @@ export function parseAccounts(value, env = {}) {
     .map((item) => item.trim())
     .filter(Boolean);
   if (entries.length === 0) {
-    throw new Error("TIKTOK_ACCOUNTS is required: comma-separated list of accountKey:project");
+    throw new SafeError("TIKTOK_ACCOUNTS is required: comma-separated list of accountKey:project");
   }
   const accounts = [];
   const seenKeys = new Set();
@@ -28,19 +29,20 @@ export function parseAccounts(value, env = {}) {
     const key = separator === -1 ? entry : entry.slice(0, separator).trim();
     const project = separator === -1 ? "" : entry.slice(separator + 1).trim();
     if (!isValidKey(key) || !isValidKey(project)) {
-      throw new Error(`Invalid TIKTOK_ACCOUNTS entry "${entry}", expected accountKey:project`);
+      throw new SafeError(`Invalid TIKTOK_ACCOUNTS entry "${entry}", expected accountKey:project`);
     }
     if (seenKeys.has(key)) {
-      throw new Error(`Duplicate account "${key}" in TIKTOK_ACCOUNTS`);
+      throw new SafeError(`Duplicate account "${key}" in TIKTOK_ACCOUNTS`);
     }
     const envName = seedEnvName(key);
     if (seenEnvNames.has(envName)) {
-      throw new Error(`Accounts in TIKTOK_ACCOUNTS map to the same seed variable ${envName}`);
+      throw new SafeError(`Accounts in TIKTOK_ACCOUNTS map to the same seed variable ${envName}`);
     }
     seenKeys.add(key);
     seenEnvNames.add(envName);
     const seed = (env[envName] ?? "").trim();
-    accounts.push({ key, project, seedRefreshToken: seed === "" ? null : seed });
+    const usable = seed !== "" && TokenString.safeParse(seed).success;
+    accounts.push({ key, project, seedRefreshToken: usable ? seed : null, ...(seed !== "" && !usable ? { seedInvalid: true } : {}) });
   }
   return accounts;
 }
@@ -48,7 +50,7 @@ export function parseAccounts(value, env = {}) {
 function required(env, name) {
   const value = (env[name] ?? "").trim();
   if (!value) {
-    throw new Error(`${name} environment variable is required`);
+    throw new SafeError(`${name} environment variable is required`);
   }
   return value;
 }
@@ -58,10 +60,10 @@ function parseRedirectUri(value) {
   try {
     url = new URL(value);
   } catch {
-    throw new Error("TIKTOK_REDIRECT_URI must be an absolute https URL");
+    throw new SafeError("TIKTOK_REDIRECT_URI must be an absolute https URL");
   }
   if (url.protocol !== "https:" || value.includes("?") || value.includes("#")) {
-    throw new Error("TIKTOK_REDIRECT_URI must be an https URL without query string or fragment");
+    throw new SafeError("TIKTOK_REDIRECT_URI must be an https URL without query string or fragment");
   }
   return value;
 }
@@ -77,10 +79,11 @@ export function loadConfig(env = process.env) {
   const accounts = parseAccounts(env.TIKTOK_ACCOUNTS, env);
   const stateDir = required(env, "TIKTOK_STATE_DIR");
   if (!isAbsolute(stateDir)) {
-    throw new Error("TIKTOK_STATE_DIR must be an absolute path");
+    throw new SafeError("TIKTOK_STATE_DIR must be an absolute path");
   }
   const timezone = validateTimeZone((env.TIKTOK_TIMEZONE ?? "").trim() || "UTC");
-  const secrets = [clientSecret, ...accounts.map((account) => account.seedRefreshToken).filter(Boolean)];
+  const seeds = accounts.map((account) => (env[seedEnvName(account.key)] ?? "").trim()).filter(Boolean);
+  const secrets = [clientSecret, ...seeds];
   return {
     clientKey,
     clientSecret,

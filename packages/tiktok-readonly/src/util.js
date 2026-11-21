@@ -1,6 +1,17 @@
 import { createHash } from "node:crypto";
 
 export const REDACTED = "[REDACTED]";
+export const INVALID_MARKER = "(invalid)";
+export const MIN_YEAR = 2000;
+export const MAX_YEAR = 2100;
+
+export class SafeError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "SafeError";
+    this.safe = true;
+  }
+}
 
 export function sha256(value) {
   return createHash("sha256").update(value).digest("hex");
@@ -51,7 +62,32 @@ export function redact(text, secrets = []) {
 }
 
 export function messageOf(error, secrets = []) {
-  return redact(error?.message ? error.message : String(error), secrets);
+  if (error?.safe !== true || typeof error.message !== "string") return "unexpected error";
+  return redact(error.message, secrets);
+}
+
+const INSTANT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const DAY_SHAPE = /^\d{4}-\d{2}-\d{2}$/;
+const ERROR_CLASS = /^(?:bad request|unauthorized|not found|rate limited|network error|unexpected error|tiktok error \d{3}|permission denied \((?:user info|video list|oauth token)\)|(?:unrecognized response shape|unexpected response) \((?:user info|video list|oauth token)\))$/;
+
+export function parseInstant(value) {
+  if (typeof value !== "string" || !INSTANT_PATTERN.test(value)) return null;
+  const parsed = Date.parse(value);
+  if (Number.isNaN(parsed)) return null;
+  const year = new Date(parsed).getUTCFullYear();
+  return year >= MIN_YEAR && year <= MAX_YEAR ? new Date(parsed).toISOString() : null;
+}
+
+export function isValidDay(value) {
+  if (typeof value !== "string" || !DAY_SHAPE.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) return false;
+  const year = parsed.getUTCFullYear();
+  return year >= MIN_YEAR && year <= MAX_YEAR;
+}
+
+export function errorClassOf(value) {
+  return typeof value === "string" && ERROR_CLASS.test(value) ? value : INVALID_MARKER;
 }
 
 export function parseRetryAfter(value, nowMs = Date.now()) {
@@ -85,7 +121,7 @@ export function validateTimeZone(timeZone) {
   try {
     new Intl.DateTimeFormat("en-CA", { timeZone });
   } catch {
-    throw new Error("TIKTOK_TIMEZONE is not a valid IANA time zone (for example America/Sao_Paulo)");
+    throw new SafeError("TIKTOK_TIMEZONE is not a valid IANA time zone (for example America/Sao_Paulo)");
   }
   return timeZone;
 }
@@ -103,13 +139,13 @@ const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 export function normalizeDay(value, label) {
   if (typeof value !== "string" || value.trim() === "") {
-    throw new Error(`${label} is required (ISO date)`);
+    throw new SafeError(`${label} is required (ISO date)`);
   }
   const text = value.trim();
   const day = DAY_PATTERN.test(text) ? text : text.slice(0, 10);
   const parsed = new Date(`${day}T00:00:00Z`);
   if (!DAY_PATTERN.test(day) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) {
-    throw new Error(`Invalid ${label}: "${value}"`);
+    throw new SafeError(`Invalid ${label}: "${value}"`);
   }
   return day;
 }
@@ -120,11 +156,11 @@ export function parseRange(from, to) {
   const fromDay = normalizeDay(from, "from");
   const toDay = normalizeDay(to, "to");
   if (toDay < fromDay) {
-    throw new Error(`Invalid date range: to (${to}) is before from (${from})`);
+    throw new SafeError(`Invalid date range: to (${to}) is before from (${from})`);
   }
   const spanDays = (Date.parse(`${toDay}T00:00:00Z`) - Date.parse(`${fromDay}T00:00:00Z`)) / 86400000 + 1;
   if (spanDays > MAX_RANGE_DAYS) {
-    throw new Error(`Date range spans ${spanDays} days, the maximum is ${MAX_RANGE_DAYS}`);
+    throw new SafeError(`Date range spans ${spanDays} days, the maximum is ${MAX_RANGE_DAYS}`);
   }
   return { from: fromDay, to: toDay };
 }
@@ -159,4 +195,21 @@ export function monthWindows(fromDay, toDay) {
 
 export function isPartialWindow(window, today) {
   return window.from !== window.monthStart || window.to !== window.monthEnd || window.to >= today;
+}
+
+export function dayStartMs(day, timeZone) {
+  const [year, month, date] = day.split("-").map(Number);
+  const guess = Date.UTC(year, month - 1, date);
+  let low = Math.floor((guess - 15 * 3600000) / 1000);
+  let high = Math.floor((guess + 13 * 3600000) / 1000);
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (localDay(new Date(middle * 1000), timeZone) >= day) high = middle;
+    else low = middle + 1;
+  }
+  return low * 1000;
+}
+
+export function dayEndMs(day, timeZone) {
+  return dayStartMs(addDays(day, 1), timeZone) - 1000;
 }
