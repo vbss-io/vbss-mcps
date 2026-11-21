@@ -1,0 +1,156 @@
+import { collectAdvisor, collectResourceHealth } from "./advisor.js";
+import { collectAiUsage } from "./ai.js";
+import { collectCredit } from "./credit.js";
+import { describeFailure, failureNote } from "./errors.js";
+import { collectForecast, FORECAST_API_VERSION } from "./forecast.js";
+import { collectSecrets, KEYVAULT_API_VERSION } from "./keyvault.js";
+import { listMetricNames } from "./metrics.js";
+import { collectQuotas } from "./quotas.js";
+import { resolveResources } from "./resources.js";
+import { createMemo, dayKeyOf } from "./series-util.js";
+import { collectCostByTag } from "./tags.js";
+import { collectVmMetrics } from "./vm.js";
+
+const COLLECTORS = [
+  ["cost by tag", collectCostByTag],
+  ["cost forecast", collectForecast],
+  ["credit", collectCredit],
+  ["ai usage", collectAiUsage],
+  ["vm metrics", collectVmMetrics],
+  ["advisor", collectAdvisor],
+  ["resource health", collectResourceHealth],
+  ["quotas", collectQuotas],
+  ["secrets", collectSecrets],
+];
+
+export function buildContext(clientManager, { org, subscriptionId, fromDate, toDate, now, settings, memo = createMemo() }) {
+  const config = clientManager.getConfig(org);
+  return {
+    org,
+    config,
+    clients: clientManager.getClients(org),
+    subscriptionId,
+    isPrimary: subscriptionId === config.subscriptionId,
+    label: `${org}/${subscriptionId}`,
+    fromDate,
+    toDate,
+    now,
+    todayKey: dayKeyOf(now),
+    settings,
+    memo,
+  };
+}
+
+export async function runCollectors(ctx) {
+  const series = [];
+  const notes = [];
+  for (const [name, collector] of COLLECTORS) {
+    try {
+      const result = await collector(ctx);
+      series.push(...result.series);
+      notes.push(...result.notes);
+    } catch (error) {
+      notes.push(failureNote(ctx.label, name, describeFailure(error, "resourceGraph", { resource: name, service: name })));
+    }
+  }
+  return { series, notes };
+}
+
+async function probe(facts, prefix, name, feature, run) {
+  const key = `${prefix}.feature.${name}`;
+  try {
+    facts[key] = await run();
+  } catch (error) {
+    const failure = describeFailure(error, feature);
+    facts[key] = `unavailable: ${failure.errorClass}`;
+    if (failure.role) facts[`${key}.role`] = failure.role;
+  }
+}
+
+async function firstResource(ctx) {
+  for (const kind of ["vm", "ai"]) {
+    const { resources } = await resolveResources(ctx, kind);
+    if (resources.length > 0) return resources[0];
+  }
+  return null;
+}
+
+async function firstLocation(ctx) {
+  for (const kind of ["vm", "ai"]) {
+    const { resources } = await resolveResources(ctx, kind);
+    const located = resources.find((resource) => resource.location);
+    if (located) return { kind, location: located.location };
+  }
+  return null;
+}
+
+export async function probeFeatures(ctx) {
+  const facts = {};
+  const prefix = ctx.label.replace("/", ".");
+  const { rest, resourceGraph, monitor } = ctx.clients;
+  const off = (reason) => `off: ${reason}`;
+
+  await probe(facts, prefix, "forecast", "cost", async () => {
+    if (!rest) return off("rest client unavailable");
+    const month = ctx.todayKey.slice(0, 7);
+    const url = `https://management.azure.com/subscriptions/${ctx.subscriptionId}/providers/Microsoft.CostManagement/forecast?api-version=${FORECAST_API_VERSION}`;
+    const response = await rest.post(
+      url,
+      {
+        type: "ActualCost",
+        timeframe: "Custom",
+        timePeriod: { from: `${month}-01T00:00:00Z`, to: `${ctx.todayKey}T23:59:59Z` },
+        dataset: { granularity: "Monthly", aggregation: { totalCost: { name: "PreTaxCost", function: "Sum" } } },
+      },
+      { resource: "cost forecast", service: "cost management" }
+    );
+    return response.body === null ? "unavailable: no forecast data" : "available";
+  });
+
+  await probe(facts, prefix, "metrics", "metrics", async () => {
+    if (!monitor) return off("monitor client unavailable");
+    const resource = await firstResource(ctx);
+    if (!resource) return off("no vm or ai resources found");
+    await listMetricNames(monitor, resource.id);
+    return "available";
+  });
+
+  const graphProbe = (query) => async () => {
+    if (!resourceGraph) return off("resource graph client unavailable");
+    await resourceGraph.resources({ subscriptions: [ctx.subscriptionId], query: `${query} | take 1`, options: { top: 1 } });
+    return "available";
+  };
+  await probe(facts, prefix, "advisor", "resourceGraph", graphProbe("advisorresources"));
+  await probe(facts, prefix, "resourceHealth", "resourceGraph", graphProbe("healthresources"));
+
+  await probe(facts, prefix, "quotas", "quotas", async () => {
+    if (!rest) return off("rest client unavailable");
+    const found = await firstLocation(ctx);
+    if (!found) return off("no located vm or ai resources found");
+    const namespace = found.kind === "vm" ? "Microsoft.Compute" : "Microsoft.CognitiveServices";
+    const apiVersion = found.kind === "vm" ? "2025-04-01" : "2024-10-01";
+    await rest.get(
+      `https://management.azure.com/subscriptions/${ctx.subscriptionId}/providers/${namespace}/locations/${found.location}/usages?api-version=${apiVersion}`,
+      { resource: "usages", service: "quotas" }
+    );
+    return "available";
+  });
+
+  if (ctx.isPrimary) {
+    const vaults = ctx.config.keyVaults ?? [];
+    if (vaults.length === 0) {
+      facts[`${prefix}.feature.keyvault`] = off(`AZURE_${ctx.org.toUpperCase()}_KEYVAULTS not set`);
+    }
+    for (const vault of vaults) {
+      await probe(facts, prefix, `keyvault.${vault}`, "keyvault", async () => {
+        if (!rest) return off("rest client unavailable");
+        await rest.get(`https://${vault}.vault.azure.net/secrets?api-version=${KEYVAULT_API_VERSION}&maxresults=1`, {
+          resource: "keyvault",
+          service: "key vault",
+        });
+        return "available";
+      });
+    }
+  }
+  return facts;
+}

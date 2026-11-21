@@ -57,9 +57,12 @@ AZURE_ACME_LABEL=Acme Corp
 
 O App Registration precisa dos seguintes roles na subscription:
 
-- **Reader** — inventário de recursos
-- **Cost Management Reader** — consulta de custos
-- **Monitoring Reader** — métricas de performance
+- **Reader** - inventário de recursos, Resource Graph (Advisor e Resource Health), quotas de Compute e AI
+- **Cost Management Reader** - consulta de custos, forecast e tag
+- **Monitoring Reader** - métricas de performance (VM e Azure OpenAI / AI Foundry)
+- **Key Vault Reader** (opcional, em cada vault listado em `AZURE_<ORG>_KEYVAULTS`) - só metadados de segredos, nunca valores. Em vault com access policy, a policy `list` de secrets basta
+
+Cada recurso novo é detectado em runtime: sem o role, só aquela feature fica indisponível (o resto segue) e o `source_health` diz qual role falta, só com a classe do erro (`permission denied (...)`), nunca com o texto da resposta.
 
 ### Login via Azure CLI (sem service principal)
 
@@ -73,6 +76,25 @@ AZURE_ACME_SUBSCRIPTION_IDS=yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy,zzzzzzzz-zzzz-z
 ```
 
 `AZURE_<ORG>_SUBSCRIPTION_IDS` (opcional, separado por vírgula) declara subscriptions extras da org. Só as tools `get_cost_breakdown`, `source_health` e `source_snapshot` as usam; as demais tools seguem na `SUBSCRIPTION_ID`.
+
+### Variáveis opcionais (todas aditivas; sem elas a feature fica desligada)
+
+Por org (`<ORG>` em maiúsculas):
+
+- `AZURE_<ORG>_CREDIT_END` (`YYYY-MM-DD`): fim do crédito; liga `credit_days_remaining`
+- `AZURE_<ORG>_CREDIT_START` (`YYYY-MM-DD`): início do crédito; liga `credit_consumed_estimate`
+- `AZURE_<ORG>_CREDIT_INITIAL` (número > 0, exige `CREDIT_START`): valor inicial lido no portal; liga `credit_remaining_estimate`
+- `AZURE_<ORG>_CREDIT_CURRENCY` (3 letras): moeda do valor inicial. Sem ela, assume-se a moeda do custo e isso vira nota
+- `AZURE_<ORG>_KEYVAULTS=nome,nome`: vaults cujos segredos têm o vencimento acompanhado
+- `AZURE_<ORG>_AI_RESOURCES=nome-ou-resource-id,...`: contas OpenAI / AI Foundry; sem a variável, descobre por tipo na subscription
+- `AZURE_<ORG>_VMS=nome-ou-resource-id,...`: VMs; sem a variável, descobre por tipo
+
+Globais:
+
+- `AZURE_COST_TAG` (padrão `project`; vazio desliga): chave de tag usada em `cost_by_tag`
+- `AZURE_KEYVAULT_EXCLUDE`: regex (case-insensitive) de nomes de segredo ignorados
+
+Valor inválido derruba o start com mensagem que nomeia a variável, sem ecoar valores. Crédito e vaults valem para a subscription principal da org (`AZURE_<ORG>_SUBSCRIPTION_ID`).
 
 ## Alternativa: usar a partir do clone
 
@@ -155,6 +177,44 @@ node packages/azure-readonly/src/index.js
 
 `get_cost_breakdown` pede `PreTaxCost`, `CostUSD`, `Cost` e `CostInBillingCurrency`. Só se a primeira chamada responder 400 citando uma coluna rica pedida (`CostUSD`, `CostInBillingCurrency` ou `Cost` entre aspas ou junto de "column"/"aggregation"), repete só com `PreTaxCost`; qualquer outro 400 (dimensão, timeframe, agrupamento, texto genérico com "Cost" ou "aggregation") e qualquer erro de páginas seguintes aparecem direto, sem segunda chamada. Segue `nextLink` até acabar, com teto de 20 páginas e as mesmas tentativas de 429 da primeira página (respeitando `Retry-After`); só segue link `https` de host de management cujo caminho termine em `/providers/Microsoft.CostManagement/query` e cujo escopo seja o da consulta. A saída traz `truncated: true` com `truncationReason`: `page-cap` (teto estourou, nota sugere reduzir o período) ou `unfollowable-link` (link fora das regras, nota sem sugerir reduzir período); o `source_snapshot` registra a nota correspondente. A saída traz as linhas como objetos, `currency`, a `query` enviada, `returnedColumns` e `notAvailable`. Falha de custo no `source_health` vai para `problems`; `ok` só depende de todas as subscriptions autenticarem.
 
+### Crédito, segredos, forecast, IA, VM, Advisor e quotas
+
+| Tool | Descrição |
+| ---- | ----------- |
+| `get_credit_status` | Estimativa de crédito por config: dias restantes exatos, consumo estimado (ActualCost desde `CREDIT_START`, atrasa até 72h) e restante estimado. `null` sem valor inicial ou com moeda diferente |
+| `list_expiring_secrets` | Metadados de segredos do Key Vault (nome, habilitado, vencimento, dias): `organization`, `vault` (opcional), `withinDays` (30). Nunca valores |
+| `get_cost_forecast` | Previsão de custo do mês (Cost Management); sem suporte na oferta, run-rate linear marcado `method: run-rate` |
+| `get_ai_usage` | Tokens (prompt, completion, total), requests e 429 por deployment, por dia: `from`, `to`, `account` (opcional) |
+| `get_vm_metrics` | CPU %, memória disponível, disco, rede e créditos de CPU, média e máximo por dia: `from`, `to`, `vm` (opcional) |
+| `get_advisor_recommendations` | Contagem por categoria (Resource Graph `advisorresources`) e títulos dos primeiros itens |
+| `get_resource_health` | Contagem por estado (Resource Graph `healthresources`) e os recursos que não estão `Available` |
+| `get_quotas` | Percentual usado por quota e região (Compute e Cognitive Services): `provider`, `location`, `minPercent` |
+
+`get_cost_breakdown` ganhou `groupByTag` (chave de tag, somada às dimensões; a API aceita no máximo 2 agrupamentos). Linhas sem a tag voltam com `TagValue` vazio.
+
+### Séries extras do `source_snapshot`
+
+Só se somam às séries `cost` existentes (nomes, unidades e dimensões delas não mudaram, `contractVersion` segue 1). Valor ausente é `null` com `completeness: unknown`, nunca 0. Séries de estado atual (segredos, Advisor, Resource Health, quotas, forecast) só saem quando o período inclui hoje; dias usam UTC.
+
+- `cost_by_tag` (moeda; `organization`, `subscriptionId`, `tagKey`, `tagValue`; mensal): custo por valor da tag. Sem a tag vira `tagValue: "untagged"`
+- `cost_forecast_month_end` (moeda; `organization`, `subscriptionId`, `method`: `forecast` ou `run-rate`): sempre `partial`
+- `credit_days_remaining` (days), `credit_consumed_estimate` e `credit_remaining_estimate` (moeda; `organization`, `subscriptionId`): consumo e restante `partial` nos últimos 3 dias; restante `null` sem `CREDIT_INITIAL` utilizável ou com moeda divergente
+- `secret_days_to_expiry` (days; `organization`, `vault`, `secret`): negativo = vencido, `null` = sem `exp`. `secrets_expiring_30d` (count; `organization`, `vault`): segredos habilitados que vencem em até 30 dias, vencidos inclusos
+- `ai_tokens_prompt`, `ai_tokens_completion`, `ai_tokens_total`, `ai_requests`, `ai_requests_429` (count; `organization`, `subscriptionId`, `account`, `deployment`; diário)
+- `vm_cpu_percent`, `vm_memory_available_bytes`, `vm_disk_read_bytes`, `vm_disk_write_bytes`, `vm_network_in_bytes`, `vm_network_out_bytes`, `vm_cpu_credits_remaining`, `vm_cpu_credits_consumed` (`organization`, `subscriptionId`, `vm`, `stat`: `avg` ou `max`; diário). Só as métricas que a VM expõe; as de créditos existem só em tamanhos burstable
+- `advisor_recommendations` (count; `category`) e `resource_health_resources` (count; `state`): contagens zero-preenchidas
+- `quota_used_percent` (percent; `provider`, `region`, `quota`): só quotas com uso > 0; a partir de 80% entra uma nota
+
+Métricas de VM e IA cobrem no máximo os últimos 31 dias do período (o Azure Monitor guarda 93 dias; o snapshot acumula o histórico longo).
+
+### Saúde por feature (`source_health`)
+
+Para cada subscription o `details` traz `<org>.<sub>.feature.<nome>` com `available`, `unavailable: <classe do erro>` ou `off: <motivo>`, mais `.role` com o role que falta quando for permissão negada. Features: `forecast`, `metrics`, `advisor`, `resourceHealth`, `quotas` e `keyvault.<vault>`. Também `<org>.credit.configured`, `.credit.end` e `.credit.daysRemaining`. Essas features não mudam o `ok` nem o `problems` (só a autenticação decide `ok`).
+
+### Throttling do Cost Management
+
+Consultas de custo rodam em sequência, com cache por chamada dentro de um snapshot (mesma consulta não repete) e respeitam `Retry-After` (teto de 60 s) nas tentativas de 429 e 5xx. O cliente REST (`rest.js`) tenta até 3 vezes; só os POST de `query` e `forecast` do Cost Management são aceitos, qualquer outro POST é recusado. Cada snapshot gasta cerca de 3 consultas de custo por subscription (serviço, tag, forecast ou run-rate) mais 1 para o crédito.
+
 ### Métricas de Performance
 
 | Tool | Descrição |
@@ -164,4 +224,38 @@ node packages/azure-readonly/src/index.js
 
 ## Custo
 
-Todas as APIs usadas são gratuitas (Resource Graph, Cost Management, ARM). A API de métricas (Monitor) é gratuita até 1M chamadas/mês por subscription.
+Todas as APIs usadas são gratuitas (Resource Graph, Cost Management, ARM, leitura de metadados do Key Vault). A API de métricas (Monitor) é gratuita até 1M chamadas/mês por subscription.
+
+## Premissas (não confirmadas em produção)
+
+Cada item abaixo vem da documentação, não de chamada real, e é detectado em runtime (`source_health` diz se está disponível):
+
+- Forecast em oferta Sponsorship pode responder 204 ou vazio; nesse caso vale o run-rate
+- Agrupamento `TagKey` em oferta Sponsorship e o formato exato de `TagValue` (o prefixo `chave$` é removido se vier); falha vira nota, sem série
+- API version `2026-06-01` do forecast e da query
+- Nomes de métrica `ProcessedPromptTokens`, `GeneratedTokens`, `TokenTransaction`, `AzureOpenAIRequests` e a divisão por `ModelDeploymentName` e `StatusCode` (a lista de definições é consultada antes; o que não existir é pulado)
+- `CPU Credits Remaining` / `Consumed` e `Available Memory Bytes` só existem em alguns tamanhos de VM
+- Quotas de AI (`locations/{loc}/usages`): o role Cognitive Services Usages Reader pode ser exigido além do Reader; formato do nome de quota de TPM
+- Key Vault Reader basta para listar segredos; em vault com access policy, só a `list`. Segredo sem `exp` fica `null`
+- Tabelas Resource Graph `advisorresources` e `healthresources` visíveis com Reader
+- Saldo de crédito Sponsorship não tem API: é estimativa (config + custo), e o custo atrasa até 72h
+- Custo por projeto dentro da VM do k3s não é separável pelo Azure (uma só VM); `cost_by_tag` só enxerga recursos com a tag
+
+## Fontes
+
+- [Cost Management Query](https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage) e [Forecast](https://learn.microsoft.com/en-us/rest/api/cost-management/forecast/usage)
+- [Limites de QPU](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/manage-automation)
+- [Key Vault: Get Secrets](https://learn.microsoft.com/en-us/rest/api/keyvault/secrets/get-secrets/get-secrets) e [RBAC](https://learn.microsoft.com/en-us/azure/key-vault/general/rbac-guide)
+- [Métricas de VM](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-compute-virtualmachines-metrics)
+- [Métricas de Cognitive Services](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-cognitiveservices-accounts-metrics) e [referência OpenAI](https://learn.microsoft.com/en-us/azure/ai-services/openai/monitor-openai-reference)
+- [Advisor](https://learn.microsoft.com/en-us/rest/api/advisor/recommendations/list) e [Service Health samples](https://learn.microsoft.com/en-us/azure/service-health/resource-graph-samples)
+- [Cognitive Services usages](https://learn.microsoft.com/en-us/rest/api/aiservices/accountmanagement/usages/list) e [Compute usage](https://learn.microsoft.com/en-us/rest/api/compute/usage/list)
+- [Gerenciar créditos Azure](https://learn.microsoft.com/en-us/azure/cost-management-billing/benefits/credits/manage-azure-credits)
+
+## Testes
+
+```bash
+npm run test:coverage
+```
+
+Sem rede nem `az`: fetch, token e clientes Azure são falsos. O gate é 90/80/90/90.

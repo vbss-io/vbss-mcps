@@ -4,6 +4,7 @@ import { ResourceManagementClient } from "@azure/arm-resources";
 import { CostManagementClient } from "@azure/arm-costmanagement";
 import { SubscriptionClient } from "@azure/arm-subscriptions";
 import { MonitorClient } from "@azure/arm-monitor";
+import { createRestClient } from "./rest.js";
 
 export function createCredential(config) {
   if (config.authMode === "cli") {
@@ -26,6 +27,7 @@ export function createClients(config) {
     costManagement: new CostManagementClient(credential),
     subscriptions: new SubscriptionClient(credential),
     monitor: new MonitorClient(credential, config.subscriptionId),
+    rest: createRestClient({ credential }),
   };
 }
 

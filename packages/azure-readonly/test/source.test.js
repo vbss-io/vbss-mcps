@@ -115,7 +115,7 @@ test("source_snapshot marks the unfinished month partial and the rest complete",
   assert.equal(calls.usage[0].definition.dataset.granularity, "Monthly");
   assert.deepEqual(calls.usage[0].definition.dataset.grouping, [{ name: "ServiceName", type: "Dimension" }]);
   assert.equal(calls.usage[0].definition.type, "ActualCost");
-  const services = snapshot.series.map((s) => s.dimensions.service);
+  const services = snapshot.series.filter((s) => s.metric === "cost").map((s) => s.dimensions.service);
   assert.deepEqual(services, ["Bandwidth", "Storage"]);
   const storage = snapshot.series.find((s) => s.dimensions.service === "Storage");
   assert.equal(storage.metric, "cost");
@@ -232,7 +232,7 @@ test("source tools return the contract JSON through the registered handlers", as
   assert.equal(health.ok, true);
   const snapshot = parseText(await server.call("source_snapshot", { from: "2026-10-01", to: "2026-10-31" }));
   assert.equal(snapshot.contractVersion, 1);
-  assert.equal(snapshot.series.length, 1);
+  assert.equal(snapshot.series.filter((s) => s.metric === "cost").length, 1);
   const invalid = await server.call("source_snapshot", { from: "x", to: "y" });
   assert.equal(invalid.isError, true);
   assert.match(invalid.content[0].text, /Invalid date range/);

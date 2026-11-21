@@ -30,7 +30,9 @@ export function buildBreakdownQuery({ costType, granularity, groupBy, fromDate, 
     aggregation: aggregationFor(columns),
   };
   if (groupBy && groupBy.length > 0) {
-    dataset.grouping = groupBy.map((name) => ({ name, type: "Dimension" }));
+    dataset.grouping = groupBy.map((entry) =>
+      typeof entry === "string" ? { name: entry, type: "Dimension" } : { name: entry.name, type: entry.type }
+    );
   }
   return {
     type: costType,

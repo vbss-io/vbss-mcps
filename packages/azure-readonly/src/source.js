@@ -1,21 +1,14 @@
 import { createHash } from "node:crypto";
-import { queryWithFallback, parseRange, pickCurrency } from "./cost.js";
+import { NEUTRAL_SETTINGS } from "./config.js";
+import { queryWithFallback, parseRange } from "./cost.js";
+import { buildContext, probeFeatures, runCollectors } from "./features.js";
+import { codeOf, createMemo, dayKeyOf, diffDays, messageOf, monthKeyOf, monthWindows, pointsFor, seriesSortKey, valueOf } from "./series-util.js";
 import { withRetry } from "./util.js";
 
 export const CONTRACT_VERSION = 1;
 
 const EXPIRED_PATTERN = /expired|AADSTS700082|AADSTS70043|AADSTS50173|AADSTS7000222|az login|Please run/i;
 const CLI_MISSING_PATTERN = /Azure CLI could not be found|Azure CLI not found|az(\.cmd|\.exe)?'? is not recognized|az: (command )?not found|spawn az(\.cmd)? ENOENT/i;
-const LAG_DAYS = 3;
-
-function messageOf(error) {
-  return error?.message ? String(error.message) : String(error);
-}
-
-function codeOf(error) {
-  const code = error?.code ?? error?.statusCode ?? null;
-  return code === null ? null : String(code);
-}
 
 function listTargets(clientManager) {
   return clientManager.getOrganizations().flatMap((org) =>
@@ -66,7 +59,17 @@ async function checkTarget(clientManager, { org, subscriptionId }) {
   return { authError, facts, problems };
 }
 
-export async function collectSourceHealth(clientManager, now = new Date()) {
+function creditFacts(org, config, now) {
+  const facts = { [`${org}.credit.configured`]: Boolean(config.credit) };
+  if (config.credit) {
+    facts[`${org}.credit.end`] = config.credit.end;
+    facts[`${org}.credit.daysRemaining`] =
+      config.credit.end === null ? null : Math.max(0, diffDays(dayKeyOf(now), config.credit.end));
+  }
+  return facts;
+}
+
+export async function collectSourceHealth(clientManager, now = new Date(), settings = NEUTRAL_SETTINGS) {
   const targets = listTargets(clientManager);
   const details = {};
   const problems = [];
@@ -74,11 +77,23 @@ export async function collectSourceHealth(clientManager, now = new Date()) {
   let expired = false;
   for (const org of clientManager.getOrganizations()) {
     details[`${org.key}.authMode`] = clientManager.getConfig(org.key).authMode || "sp";
+    Object.assign(details, creditFacts(org.key, clientManager.getConfig(org.key), now));
   }
   for (const target of targets) {
     const result = await checkTarget(clientManager, target);
     Object.assign(details, result.facts);
     problems.push(...result.problems);
+    if (result.authError === null) {
+      const ctx = buildContext(clientManager, {
+        org: target.org,
+        subscriptionId: target.subscriptionId,
+        fromDate: now,
+        toDate: now,
+        now,
+        settings,
+      });
+      Object.assign(details, await probeFeatures(ctx));
+    }
     if (result.authError !== null) {
       allAuthenticated = false;
       const message = messageOf(result.authError);
@@ -105,76 +120,6 @@ export async function collectSourceHealth(clientManager, now = new Date()) {
   };
 }
 
-function monthWindows(fromDate, toDate) {
-  const windows = [];
-  let year = fromDate.getUTCFullYear();
-  let month = fromDate.getUTCMonth();
-  for (;;) {
-    const monthStart = new Date(Date.UTC(year, month, 1));
-    if (monthStart > toDate) break;
-    const monthEnd = new Date(Date.UTC(year, month + 1, 0, 23, 59, 59));
-    const calendarEnd = monthEnd.toISOString().slice(0, 10);
-    const start = monthStart < fromDate ? fromDate : monthStart;
-    const end = monthEnd > toDate ? toDate : monthEnd;
-    windows.push({
-      key: `${year}-${String(month + 1).padStart(2, "0")}`,
-      from: start.toISOString().slice(0, 10),
-      to: end.toISOString().slice(0, 10),
-      calendarEnd,
-    });
-    month += 1;
-    if (month > 11) {
-      month = 0;
-      year += 1;
-    }
-  }
-  return windows;
-}
-
-function monthKeyOf(row) {
-  const billing = row.BillingMonth;
-  if (billing instanceof Date) return billing.toISOString().slice(0, 7);
-  if (typeof billing === "string" && billing.length >= 7) return billing.slice(0, 7);
-  const usage = row.UsageDate;
-  if (usage !== undefined && usage !== null) {
-    const text = String(usage);
-    if (text.length >= 6) return `${text.slice(0, 4)}-${text.slice(4, 6)}`;
-  }
-  return null;
-}
-
-function valueOf(row) {
-  for (const column of ["PreTaxCost", "Cost", "CostInBillingCurrency"]) {
-    if (typeof row[column] === "number") {
-      return { value: row[column], unit: pickCurrency(row) ?? "unknown" };
-    }
-  }
-  if (typeof row.CostUSD === "number") return { value: row.CostUSD, unit: "USD" };
-  return null;
-}
-
-function isPartial(window, today) {
-  if (window.calendarEnd >= today) return true;
-  const threshold = new Date(`${today}T00:00:00Z`);
-  threshold.setUTCDate(threshold.getUTCDate() - LAG_DAYS);
-  return window.to >= threshold.toISOString().slice(0, 10);
-}
-
-function pointsFor(windows, byMonth, today) {
-  return windows.map((window) => {
-    const value = byMonth.get(window.key);
-    if (value === undefined) {
-      return { from: window.from, to: window.to, value: null, completeness: "unknown" };
-    }
-    return {
-      from: window.from,
-      to: window.to,
-      value,
-      completeness: isPartial(window, today) ? "partial" : "complete",
-    };
-  });
-}
-
 function groupRows(rows) {
   const services = new Map();
   for (const row of rows) {
@@ -189,17 +134,13 @@ function groupRows(rows) {
   return services;
 }
 
-function seriesKey(series) {
-  const { organization, subscriptionId, service } = series.dimensions;
-  return `${organization}|${subscriptionId}|${service}`;
-}
-
-export async function collectSourceSnapshot(clientManager, { from, to }, now = new Date()) {
+export async function collectSourceSnapshot(clientManager, { from, to }, now = new Date(), settings = NEUTRAL_SETTINGS) {
   const { fromDate, toDate } = parseRange(from, to);
   const windows = monthWindows(fromDate, toDate);
   const today = now.toISOString().slice(0, 10);
   const series = [];
   const notes = [];
+  const memo = createMemo();
   for (const { org, subscriptionId } of listTargets(clientManager)) {
     const label = `${org}/${subscriptionId}`;
     const emptySeries = (unit) => ({
@@ -246,9 +187,15 @@ export async function collectSourceSnapshot(clientManager, { from, to }, now = n
       series.push(emptySeries("unknown"));
     }
   }
+  for (const { org, subscriptionId } of listTargets(clientManager)) {
+    const ctx = buildContext(clientManager, { org, subscriptionId, fromDate, toDate, now, settings, memo });
+    const extra = await runCollectors(ctx);
+    series.push(...extra.series);
+    notes.push(...extra.notes);
+  }
   series.sort((a, b) => {
-    const keyA = seriesKey(a);
-    const keyB = seriesKey(b);
+    const keyA = seriesSortKey(a);
+    const keyB = seriesSortKey(b);
     if (keyA < keyB) return -1;
     return keyA > keyB ? 1 : 0;
   });

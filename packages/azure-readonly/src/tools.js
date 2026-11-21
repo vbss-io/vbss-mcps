@@ -49,7 +49,7 @@ function buildCostQuery({ timeframe, startDate, endDate, granularity, groupBy, f
   return queryDef;
 }
 
-export function registerTools(server, clientManager) {
+export function registerTools(server, clientManager, options = {}) {
   const orgSchema = z
     .string()
     .describe("Organization identifier (use list_organizations to see available ones)");
@@ -444,5 +444,5 @@ export function registerTools(server, clientManager) {
     }
   );
 
-  registerSourceTools(server, clientManager);
+  registerSourceTools(server, clientManager, options);
 }
