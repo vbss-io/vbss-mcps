@@ -81,7 +81,7 @@ test("the budget day follows UTC even when the local timezone is behind", async 
 
 test("a 429 from the API exhausts the whole day without counting the markers as requests", async () => {
   const ctx = makeContext({ route: () => new Response("Exceeded daily limit", { status: 429 }) });
-  await assert.rejects(ctx.service.fetchInsights(ENTRY, QUERY), /HTTP 429/);
+  await assert.rejects(ctx.service.fetchInsights(ENTRY, QUERY), /^ClarityApiError: rate limited$/);
   const status = await ctx.service.status(ENTRY);
   assert.equal(status.requestsToday, 1);
   assert.equal(status.budgetLeft, 0);
@@ -106,7 +106,7 @@ test("an unexpected payload is an error that does not poison the cache", async (
   const ctx = makeContext({ route: () => (valid ? json(totalsPayload()) : json({ oops: true })) });
   const first = await ctx.service.fetchInsights(ENTRY, QUERY);
   valid = false;
-  await assert.rejects(ctx.service.fetchInsights(ENTRY, QUERY), /expected an array/);
+  await assert.rejects(ctx.service.fetchInsights(ENTRY, QUERY), /^ClarityApiError: unrecognized response shape \(live insights\)$/);
   assert.equal((await ctx.service.status(ENTRY)).tokenRejected, false);
   const cached = await ctx.state.readCache("indigo", "1|");
   assert.equal(cached.fetchedAt, first.fetchedAt);
@@ -122,7 +122,7 @@ test("a failure persisting cache or attempt data never discards the live answer"
   assert.equal(ctx.calls.length, 1);
   const failing = makeContext({ route: () => json({ message: "x" }, { status: 500 }) });
   failing.fs.rename = ctx.fs.rename;
-  await assert.rejects(failing.service.fetchInsights(ENTRY, QUERY), /HTTP 500/);
+  await assert.rejects(failing.service.fetchInsights(ENTRY, QUERY), /clarity error 500/);
 });
 
 test("a reservation that cannot be written means no API call", async () => {
@@ -130,7 +130,7 @@ test("a reservation that cannot be written means no API call", async () => {
   ctx.fs.open = async () => {
     throw Object.assign(new Error("denied"), { code: "EACCES" });
   };
-  await assert.rejects(ctx.service.fetchInsights(ENTRY, QUERY), /denied/);
+  await assert.rejects(ctx.service.fetchInsights(ENTRY, QUERY), /internal error \(EACCES\)/);
   assert.equal(ctx.calls.length, 0);
 });
 

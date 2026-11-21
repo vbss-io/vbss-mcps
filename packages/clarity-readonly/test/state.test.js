@@ -152,17 +152,17 @@ test("the cache is keyed by a hash of the request, checks the signature and keep
   const params = { numOfDays: 2, dimensions: ["OS"] };
   const signature = signatureOf(params);
   assert.equal(await ctx.state.readCache(KEY, signature), null);
-  await ctx.state.writeCache(KEY, signature, { fetchedAt: "2026-11-18T10:00:00.000Z", ...params, blocks: [] });
+  await ctx.state.writeCache(KEY, signature, { fetchedAt: "2026-11-18T10:00:00.000Z", ...params, blocks: [], dropped: { blocks: 0, rows: 0, fields: 0 } });
   assert.equal((await ctx.state.readCache(KEY, signature)).fetchedAt, "2026-11-18T10:00:00.000Z");
   assert.equal(await ctx.state.readCache(KEY, signatureOf({ numOfDays: 3, dimensions: [] })), null);
   const [name] = filesUnder(ctx.fs, `cache/${KEY}/`);
   assert.match(name, /\/[0-9a-f]{24}\.json$/);
-  ctx.fs.files.set(name, JSON.stringify({ signature: "other", blocks: [] }));
+  ctx.fs.files.set(name, JSON.stringify({ signature: "other", blocks: [], dropped: { blocks: 0, rows: 0, fields: 0 }, fetchedAt: "2026-11-18T10:00:00.000Z" }));
   assert.equal(await ctx.state.readCache(KEY, signature), null);
 
   for (let index = 0; index < 14; index++) {
     const dims = { numOfDays: 1, dimensions: [], index };
-    await ctx.state.writeCache(KEY, `sig-${index}`, { fetchedAt: `2026-11-18T10:${String(index).padStart(2, "0")}:00.000Z`, ...dims, blocks: [] });
+    await ctx.state.writeCache(KEY, `sig-${index}`, { fetchedAt: `2026-11-18T10:${String(index).padStart(2, "0")}:00.000Z`, ...dims, blocks: [], dropped: { blocks: 0, rows: 0, fields: 0 } });
   }
   assert.equal(filesUnder(ctx.fs, `cache/${KEY}/`).length, 12);
   assert.equal(await ctx.state.readCache(KEY, "sig-0"), null);
@@ -172,7 +172,7 @@ test("the cache is keyed by a hash of the request, checks the signature and keep
 test("cache eviction tolerates concurrent deletes and never goes below the keep count", async () => {
   const ctx = makeContext();
   for (let index = 0; index < 12; index++) {
-    await ctx.state.writeCache(KEY, `s${index}`, { fetchedAt: `2026-11-18T10:${String(index).padStart(2, "0")}:00.000Z`, blocks: [] });
+    await ctx.state.writeCache(KEY, `s${index}`, { fetchedAt: `2026-11-18T10:${String(index).padStart(2, "0")}:00.000Z`, blocks: [], dropped: { blocks: 0, rows: 0, fields: 0 } });
   }
   const realList = ctx.store.list;
   let lists = 0;
@@ -185,7 +185,7 @@ test("cache eviction tolerates concurrent deletes and never goes below the keep 
     }
     return realList(relative);
   };
-  await ctx.state.writeCache(KEY, "newest", { fetchedAt: "2026-11-18T11:00:00.000Z", blocks: [] });
+  await ctx.state.writeCache(KEY, "newest", { fetchedAt: "2026-11-18T11:00:00.000Z", blocks: [], dropped: { blocks: 0, rows: 0, fields: 0 } });
   assert.ok(filesUnder(ctx.fs, `cache/${KEY}/`).length >= 11);
   assert.ok(await ctx.state.readCache(KEY, "newest"));
 });
@@ -193,39 +193,43 @@ test("cache eviction tolerates concurrent deletes and never goes below the keep 
 test("cache eviction survives a file that disappeared before it was deleted", async () => {
   const ctx = makeContext();
   for (let index = 0; index < 12; index++) {
-    await ctx.state.writeCache(KEY, `s${index}`, { fetchedAt: `2026-11-18T10:${String(index).padStart(2, "0")}:00.000Z`, blocks: [] });
+    await ctx.state.writeCache(KEY, `s${index}`, { fetchedAt: `2026-11-18T10:${String(index).padStart(2, "0")}:00.000Z`, blocks: [], dropped: { blocks: 0, rows: 0, fields: 0 } });
   }
   const realUnlink = ctx.fs.unlink;
   ctx.fs.unlink = async (file) => {
     ctx.fs.files.delete(file);
     return realUnlink(file);
   };
-  await ctx.state.writeCache(KEY, "newest", { fetchedAt: "2026-11-18T11:00:00.000Z", blocks: [] });
+  await ctx.state.writeCache(KEY, "newest", { fetchedAt: "2026-11-18T11:00:00.000Z", blocks: [], dropped: { blocks: 0, rows: 0, fields: 0 } });
   assert.equal(filesUnder(ctx.fs, `cache/${KEY}/`).length, 12);
 });
 
 test("cache files without a fetch time are the first to be evicted", async () => {
   const ctx = makeContext();
   for (let index = 0; index < 12; index++) {
-    await ctx.state.writeCache(KEY, `s${index}`, { fetchedAt: `2026-11-18T10:${String(index).padStart(2, "0")}:00.000Z`, blocks: [] });
+    await ctx.state.writeCache(KEY, `s${index}`, { fetchedAt: `2026-11-18T10:${String(index).padStart(2, "0")}:00.000Z`, blocks: [], dropped: { blocks: 0, rows: 0, fields: 0 } });
   }
   const [victim] = filesUnder(ctx.fs, `cache/${KEY}/`);
   ctx.fs.files.set(victim, JSON.stringify({ signature: "broken", blocks: [] }));
-  await ctx.state.writeCache(KEY, "newest", { fetchedAt: "2026-11-18T11:00:00.000Z", blocks: [] });
+  await ctx.state.writeCache(KEY, "newest", { fetchedAt: "2026-11-18T11:00:00.000Z", blocks: [], dropped: { blocks: 0, rows: 0, fields: 0 } });
   assert.equal(filesUnder(ctx.fs, `cache/${KEY}/`).length, 12);
   assert.equal(ctx.fs.files.has(victim), false);
 });
 
+function entryOf(sessions) {
+  return { collectedAt: "2026-11-18T10:00:00.000Z", window: "last-24h", totals: { sessions }, devices: null };
+}
+
 test("history is one file per day, listed sorted, read by range and capped at 1000 days", async () => {
   const fs = makeFs();
   const ctx = makeContext({ fs });
-  await ctx.state.writeHistory(KEY, "2026-11-16", { totals: { sessions: 1 } });
-  await ctx.state.writeHistory(KEY, "2026-11-14", { totals: { sessions: 2 } });
+  await ctx.state.writeHistory(KEY, "2026-11-16", entryOf(1));
+  await ctx.state.writeHistory(KEY, "2026-11-14", entryOf(2));
   fs.files.set(`${STATE_DIR}/history/${KEY}/notes.txt`, "ignored");
   fs.files.set(`${STATE_DIR}/history/${KEY}/2026-11-15.json`, "{broken");
   assert.deepEqual(await ctx.state.historyDays(KEY), ["2026-11-14", "2026-11-15", "2026-11-16"]);
-  assert.deepEqual(Object.keys(await ctx.state.historyRange(KEY, "2026-11-14", "2026-11-16")), ["2026-11-14", "2026-11-16"]);
-  assert.deepEqual(Object.keys(await ctx.state.historyRange(KEY, "2026-11-15", "2026-11-15")), []);
+  assert.deepEqual(Object.keys((await ctx.state.historyRange(KEY, "2026-11-14", "2026-11-16")).entries), ["2026-11-14", "2026-11-16"]);
+  assert.deepEqual(Object.keys((await ctx.state.historyRange(KEY, "2026-11-15", "2026-11-15")).entries), []);
   assert.equal((await ctx.state.readHistory(KEY, "2026-11-14")).totals.sessions, 2);
   assert.equal(await ctx.state.readHistory(KEY, "2020-01-01"), null);
 
@@ -284,8 +288,8 @@ test("failures take at most two slots per day and are read back with their times
 test("attempt records are last writer wins", async () => {
   const ctx = makeContext();
   assert.equal(await ctx.state.readAttempt(KEY), null);
-  await ctx.state.writeAttempt(KEY, { ok: false, status: 500 });
-  await ctx.state.writeAttempt(KEY, { ok: true, status: 200 });
+  await ctx.state.writeAttempt(KEY, { at: "2026-11-18T11:00:00.000Z", ok: false, status: 500, error: "clarity error 500" });
+  await ctx.state.writeAttempt(KEY, { at: "2026-11-18T11:30:00.000Z", ok: true, status: 200, error: null });
   assert.equal((await ctx.state.readAttempt(KEY)).ok, true);
 });
 

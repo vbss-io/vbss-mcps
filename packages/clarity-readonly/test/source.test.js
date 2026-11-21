@@ -67,17 +67,17 @@ test("source_health flags a rejected token as expired and keeps error redacted",
   assert.equal(health.ok, false);
   assert.equal(health.credential.state, "expired");
   assert.equal(health.problems.length, 1);
-  assert.match(health.problems[0], /indigo\/alpha: collection failed: HTTP 401/);
+  assert.equal(health.problems[0], "indigo/alpha: collection failed: unauthorized");
   assert.doesNotMatch(JSON.stringify(health), new RegExp(TOKEN_A));
   assert.equal(health.details["project.indigo.tokenVerified"], false);
-  assert.match(health.details["project.indigo.lastError"], /HTTP 401/);
+  assert.equal(health.details["project.indigo.lastError"], "unauthorized");
 });
 
 test("source_health reports a rejected token seen by an earlier call even when collection is skipped", async () => {
   const fs = seed({
     indigo: {
       lastCollectedDay: "2026-11-18",
-      lastAttempt: { at: "2026-11-18T10:00:00.000Z", ok: false, status: 403, error: "HTTP 403: forbidden" },
+      lastAttempt: { at: "2026-11-18T10:00:00.000Z", ok: false, status: 403, error: "permission denied (project insights)" },
       history: { "2026-11-17": entryFor(10) },
     },
     "ridge-line": { lastCollectedDay: "2026-11-18" },
@@ -85,7 +85,7 @@ test("source_health reports a rejected token seen by an earlier call even when c
   const ctx = makeContext({ fs });
   const health = await collectSourceHealth(ctx, ctx.clock.now());
   assert.equal(health.credential.state, "expired");
-  assert.match(health.problems[0], /token rejected: HTTP 403/);
+  assert.equal(health.problems[0], "indigo/alpha: token rejected: permission denied (project insights)");
   assert.equal(ctx.calls.length, 0);
 });
 

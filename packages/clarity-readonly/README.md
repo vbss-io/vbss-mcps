@@ -66,7 +66,7 @@ Só administradores do projeto gerenciam tokens.
 | `source_health` | Documento de saúde (contrato v1). Coleta o dia se ainda não foi coletado |
 | `source_snapshot` | Snapshot (contrato v1) de `{ from, to }` a partir do histórico. Coleta o dia se ainda não foi coletado |
 
-Dimensões aceitas: `Browser`, `Device`, `Country/Region`, `OS`, `Source`, `Medium`, `Campaign`, `Channel`, `URL`. Todo valor de texto da saída perde o sufixo a partir de `?` ou `#` (`localhost:3000?token=abc` vira `localhost:3000`, `pricing?email=a@b.co` vira `pricing`), exceto os valores das dimensões de lista fechada `Device`, `OS`, `Browser` e `Country/Region`; campos de título de página são descartados.
+Dimensões aceitas: `Browser`, `Device`, `Country/Region`, `OS`, `Source`, `Medium`, `Campaign`, `Channel`, `URL`. Todo texto vindo do payload passa por lista de permissão antes de sair (ver "Segurança"): o que não casa vira um marcador fixo (`other`, `(redacted)`, `(invalid url)`) ou é descartado e contado em `dropped`; campos de título de página são sempre descartados.
 
 ## Regras de orçamento
 
@@ -90,9 +90,9 @@ Dimensões aceitas: `Browser`, `Device`, `Country/Region`, `OS`, `Source`, `Medi
 
 - Uma série por métrica e projeto com `dimensions: { project, clarityProject }`, pontos diários (`from` = `to` = dia). Dia sem histórico vem `value: null` e `completeness: "unknown"`, nunca 0. A janela é as últimas 24h no instante da coleta, e nunca coincide com um dia de calendário: todo ponto com valor é `partial` (a nota do snapshot avisa), nunca `complete`.
 - O histórico começa no primeiro dia de coleta: antes disso tudo é `unknown`. Cada ponto é a janela móvel das últimas 24h no instante da coleta, guardada no dia local anterior (aproximação, e a nota do snapshot avisa).
-- Sessões por dispositivo: série `sessions` com a dimensão extra `device` (`PC`, `Mobile`, `Tablet`, conforme o Clarity devolve). Valor 0 só quando o breakdown daquele dia foi coletado e lido por inteiro e o dispositivo não apareceu; breakdown não coletado, ou linha do dispositivo que não deu para ler, vem `unknown`.
+- Sessões por dispositivo: série `sessions` com a dimensão extra `device` (`PC`, `Mobile`, `Tablet`, `Email`, `Unknown` ou `other`). Valor 0 só quando o breakdown daquele dia foi coletado e lido por inteiro e o dispositivo não apareceu; breakdown não coletado, ou linha do dispositivo que não deu para ler, vem `unknown`.
 - Não há rollup mensal.
-- `revision` é o hash do período e das séries, estável quando nada muda. O snapshot traz `period` e `range` com o mesmo intervalo.
+- `revision` é o hash do período e das séries, estável quando nada muda. O snapshot traz `period` (meias-noites locais de `CLARITY_TIMEZONE`, `to` exclusivo) e `range` (os dias pedidos).
 
 Métricas (nome no snapshot, campo da API, tipo):
 
@@ -113,14 +113,35 @@ Métricas (nome no snapshot, campo da API, tipo):
 
 ## Segurança
 
+A saída deste MCP é lida por agentes e guardada pelo Hub, então todo texto e todo número que vem do payload do Clarity (e do diretório de estado) é tratado como não confiável. Os valores das dimensões do `live_insights` (URL, Source, Medium, Campaign, Channel, Browser, OS, Device, Country/Region) são escolhidos por visitantes.
+
 - Somente `GET` em um único endpoint fixo. Nenhuma operação de escrita no Clarity.
 - Tokens só vêm do ambiente, nunca vão para o diretório de estado nem para saídas.
-- Nenhum dado pessoal sai: só agregados. URLs perdem query e fragmento; títulos de página são descartados.
+- Erros da API viram só uma classe: `bad request`, `unauthorized`, `permission denied (project insights)`, `not found`, `rate limited`, `clarity error <status>`, `network error`, `unrecognized response shape (live insights)` ou `unexpected response (live insights)`. Corpo da resposta, `message` e mensagens de exceção do JS nunca são copiados; erro de sistema de arquivos vira `internal error (<código>)`. Os erros de validação próprios (data inválida, projeto desconhecido) mantêm o texto.
+- Lista de permissão por campo, sem "trocar caracteres ruins": o que não casa vira marcador fixo ou é descartado e contado.
+  - Blocos de métrica só da lista fixa (`Traffic`, `PopularPages`, `Browser`, `Device`, `OS`, `Country`, `ReferrerUrl`, `ScrollDepth`, `EngagementTime`, `DeadClickCount`, `ExcessiveScroll`, `RageClickCount`, `QuickbackClick`, `ScriptErrorCount`, `ErrorClickCount`). Bloco desconhecido, malformado, sem `information` ou repetido é descartado e entra em `dropped.blocks`. Linha que não é objeto ou repete campo vai para `dropped.rows`; campo fora da lista ou com valor inválido vai para `dropped.fields` (campos de título de página são descartados sem contar).
+  - `Device` e `Channel`: lista fechada (`PC`, `Mobile`, `Tablet`, `Email`, `Unknown`; canais padrão do Clarity/GA), senão `other`.
+  - `OS`, `Browser` e `Country/Region`: só letras, no máximo 4 palavras, sem dígitos (a versão final de OS e navegador, como `Windows 10`, é removida), senão `(redacted)`.
+  - `Source`, `Medium` e `Campaign`: `^[a-z0-9][a-z0-9._-]{0,48}$` (em minúsculas) com no máximo 4 dígitos, mais `(direct)`, `(none)`, `(not set)`; senão `(redacted)`. Valor com cara de token (16+ caracteres misturando letras e dígitos, ou maiúsculas e minúsculas) vira `(redacted)`.
+  - `URL`: o host tem de ser um hostname válido (sem usuário, sem IP, porta até 65535); cada segmento do caminho é um slug em minúsculas (letras, dígitos e hífen, no máximo 4 dígitos), senão `:id` (UUID e hexadecimais longos também); no máximo 6 segmentos; query e fragmento são descartados. Qualquer outra coisa vira `(invalid url)`.
+  - Valores sem valor ou vazios viram `(not set)` (`Unknown` em `Device`); valor que não é texto vira o marcador da dimensão.
+- Números: só número ou string `^-?\d+(\.\d+)?$`, finito, não negativo e dentro de uma faixa plausível (contagens até 1e12, páginas por sessão até 1000, percentuais de 0 a 100). Fora disso o campo vira `null` e a métrica `unknown`, nunca 0. Soma por dispositivo que estoura 1e12 vira `null`. Um bloco de totais com linha rejeitada ou com mais de uma linha também deixa a métrica `unknown`.
+- Limite de linhas: resposta com 1000 linhas ou mais é tratada como truncada (`truncated: true` no bloco) e o breakdown de dispositivos daquele dia fica `unknown`, nunca "0 para quem não apareceu".
+- O que se lê de volta do diretório de estado também é validado: histórico (data real entre 2000 e 2100, `window`, totais com a mesma faixa, dispositivos da lista fechada), cache (assinatura, instante, blocos revalidados e idênticos ao que seria gravado), tentativa (`lastError` só aceita as classes acima, senão `unknown error`), reservas (marcador de esgotado só com o conteúdo exato; qualquer outro arquivo de reserva conta como requisição usada), claims e failures (instante no futuro ou inválido é ignorado). Entrada inválida vira `unknown` e uma nota (`failed validation`) no snapshot, nunca 0. Arquivos de estado com mais de 5 milhões de caracteres são ignorados. O desenho sem lock e o orçamento por slots não mudaram.
+- A coleta guarda no histórico quantos itens do payload foram rejeitados (`dropped`) e o snapshot avisa em nota.
+- O `period` do snapshot usa as meias-noites locais de `CLARITY_TIMEZONE` (início do primeiro dia, início do dia seguinte ao último) e `rawRef` é `null`. Todo ponto passa por uma checagem final: valor `null` é sempre `unknown` e valor presente nunca é `unknown`; o intervalo aceito vai de 2000 a 2100.
+- Nenhum dado pessoal sai: só agregados. Títulos de página são descartados.
 - Só os projetos configurados são consultados.
+
+Limites conhecidos:
+
+- Uma lista de permissão por forma não prova que o texto é inofensivo: um valor de `Browser`, `OS` ou `Country/Region` feito só de até 4 palavras só com letras passa (é a mesma limitação do MCP do GA4). Um hostname válido também pode carregar texto (rótulos de até 63 caracteres). O que sai é sempre dado, nunca instrução para o agente seguir.
+- Caminhos com ponto ou sublinhado (`index.html`, `a_b`) viram `:id` por não seguirem a regra de slug.
+- O cache criado pela versão 1.0.0 não passa na validação nova e é ignorado (vira miss uma vez).
 
 ## Premissas sobre a API
 
-- Só o bloco `Traffic` tem os campos documentados na página oficial. Os nomes dos campos dos demais blocos (`averageScrollDepth`, `activeTime`, `subTotal`, `sessionsCount`, `sessionsWithMetricPercentage`) seguem as respostas observadas da API e **não foram exercitados contra o Clarity real** nesta rodada. O parser converte qualquer string numérica em número e deixa a métrica `null` (`unknown`) quando o campo não existe; a primeira execução com token real deve conferir `live_insights` e `source_health`.
+- Só o bloco `Traffic` tem os campos documentados na página oficial. Os nomes dos campos dos demais blocos (`averageScrollDepth`, `activeTime`, `subTotal`, `sessionsCount`, `sessionsWithMetricPercentage`) seguem as respostas observadas da API e **não foram exercitados contra o Clarity real** nesta rodada. O parser só converte strings numéricas estritas e deixa a métrica `null` (`unknown`) quando o campo não existe, está fora da faixa ou tem outro tipo; campos fora da lista de permissão são descartados e contados em `dropped.fields`, então um nome de campo real diferente do esperado aparece ali em vez de virar valor; a primeira execução com token real deve conferir `live_insights` e `source_health`.
 
 ## Fontes
 
@@ -161,7 +182,7 @@ npm test -w @vbss-ai/mcp-clarity-readonly
 npm run test:coverage -w @vbss-ai/mcp-clarity-readonly
 ```
 
-Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados (mais pastas temporárias sob `test/.tmp-*` para os testes com sistema de arquivos real e com 8 processos filhos); nenhuma chamada real é feita. A cobertura mínima é 90% de linhas e funções e 80% de branches.
+Há uma suíte de payloads hostis (`test/hostile.test.js`) com as regras do contrato do Hub portadas em `test/hub-contract.js`. Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados (mais pastas temporárias sob `test/.tmp-*` para os testes com sistema de arquivos real e com 8 processos filhos); nenhuma chamada real é feita. A cobertura mínima é 90% de linhas e funções e 80% de branches.
 
 ## Custo
 

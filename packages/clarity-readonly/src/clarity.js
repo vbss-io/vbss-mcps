@@ -1,21 +1,54 @@
-import { pick, sanitizeRow } from "./util.js";
+import { z } from "zod";
+import {
+  MAX_COUNT,
+  MAX_PAGES_PER_SESSION,
+  MAX_PERCENT,
+  ROW_CAP,
+  UNKNOWN_DEVICE,
+  sanitizeRow,
+} from "./breakdowns.js";
+import { shapeError } from "./client.js";
+import { pick, toNumber } from "./util.js";
 
 export const DIMENSIONS = ["Browser", "Device", "Country/Region", "OS", "Source", "Medium", "Campaign", "Channel", "URL"];
 
 export const TOTAL_METRICS = [
-  { metric: "sessions", unit: "sessions" },
-  { metric: "users", unit: "users" },
-  { metric: "bot_sessions", unit: "sessions" },
-  { metric: "pages_per_session", unit: "pages" },
-  { metric: "scroll_depth_avg", unit: "percent" },
-  { metric: "engagement_time_active", unit: "seconds" },
-  { metric: "dead_clicks", unit: "clicks" },
-  { metric: "rage_clicks", unit: "clicks" },
-  { metric: "quick_backs", unit: "clicks" },
-  { metric: "excessive_scrolls", unit: "events" },
-  { metric: "script_errors", unit: "errors" },
-  { metric: "error_clicks", unit: "clicks" },
+  { metric: "sessions", unit: "sessions", max: MAX_COUNT },
+  { metric: "users", unit: "users", max: MAX_COUNT },
+  { metric: "bot_sessions", unit: "sessions", max: MAX_COUNT },
+  { metric: "pages_per_session", unit: "pages", max: MAX_PAGES_PER_SESSION },
+  { metric: "scroll_depth_avg", unit: "percent", max: MAX_PERCENT },
+  { metric: "engagement_time_active", unit: "seconds", max: MAX_COUNT },
+  { metric: "dead_clicks", unit: "clicks", max: MAX_COUNT },
+  { metric: "rage_clicks", unit: "clicks", max: MAX_COUNT },
+  { metric: "quick_backs", unit: "clicks", max: MAX_COUNT },
+  { metric: "excessive_scrolls", unit: "events", max: MAX_COUNT },
+  { metric: "script_errors", unit: "errors", max: MAX_COUNT },
+  { metric: "error_clicks", unit: "clicks", max: MAX_COUNT },
 ];
+
+export const BLOCK_NAMES = [
+  "Traffic",
+  "PopularPages",
+  "Browser",
+  "Device",
+  "OS",
+  "Country",
+  "ReferrerUrl",
+  "ScrollDepth",
+  "EngagementTime",
+  "DeadClickCount",
+  "ExcessiveScroll",
+  "RageClickCount",
+  "QuickbackClick",
+  "ScriptErrorCount",
+  "ErrorClickCount",
+];
+export const MAX_BLOCKS = 64;
+export const MAX_DROPPED = 1e6;
+
+const CANONICAL_BLOCKS = new Map(BLOCK_NAMES.map((name) => [name.toLowerCase(), name]));
+const METRIC_MAX = new Map(TOTAL_METRICS.map(({ metric, max }) => [metric, max]));
 
 const FRICTION_BLOCKS = [
   ["dead_clicks", "DeadClickCount"],
@@ -26,58 +59,143 @@ const FRICTION_BLOCKS = [
   ["error_clicks", "ErrorClickCount"],
 ];
 
-export function parseBlocks(payload) {
-  if (!Array.isArray(payload)) {
-    throw new Error("unexpected response shape: expected an array of metric blocks");
+const Payload = z.array(z.unknown());
+const BlockShape = z.object({ metricName: z.string(), information: z.array(z.unknown()) });
+const StoredBlock = z.object({
+  metric: z.enum(BLOCK_NAMES),
+  rows: z.array(z.unknown()).max(ROW_CAP),
+  rejectedRows: z.number().int().min(0).max(MAX_DROPPED),
+  truncated: z.boolean(),
+});
+const Dropped = z.object({
+  blocks: z.number().int().min(0).max(MAX_DROPPED),
+  rows: z.number().int().min(0).max(MAX_DROPPED),
+  fields: z.number().int().min(0).max(MAX_DROPPED),
+});
+
+export function metricValue(metric, value) {
+  if (value === null || value === undefined) return { value: null, invalid: false };
+  const number = toNumber(value);
+  const max = METRIC_MAX.get(metric);
+  if (number === null || max === undefined || number < 0 || number > max) return { value: null, invalid: true };
+  return { value: number, invalid: false };
+}
+
+function sanitizeBlock(metric, information) {
+  const rows = [];
+  let rejectedRows = Math.max(0, information.length - ROW_CAP);
+  let fields = 0;
+  for (const raw of information.slice(0, ROW_CAP)) {
+    const result = sanitizeRow(raw);
+    if (result === null) {
+      rejectedRows += 1;
+      continue;
+    }
+    rows.push(result.row);
+    fields += result.droppedFields + result.invalidFields;
   }
-  return payload
-    .filter((block) => block && typeof block.metricName === "string")
-    .map((block) => ({
-      metric: block.metricName,
-      rows: (Array.isArray(block.information) ? block.information : []).map(sanitizeRow),
-    }));
+  return { block: { metric, rows, rejectedRows, truncated: information.length >= ROW_CAP }, fields };
+}
+
+export function parseBlocks(payload) {
+  const parsed = Payload.safeParse(payload);
+  if (!parsed.success) throw shapeError();
+  const dropped = { blocks: Math.max(0, parsed.data.length - MAX_BLOCKS), rows: 0, fields: 0 };
+  const candidates = new Map();
+  for (const item of parsed.data.slice(0, MAX_BLOCKS)) {
+    const shape = BlockShape.safeParse(item);
+    const metric = shape.success ? CANONICAL_BLOCKS.get(shape.data.metricName.toLowerCase()) : undefined;
+    if (metric === undefined) {
+      dropped.blocks += 1;
+      continue;
+    }
+    candidates.set(metric, [...(candidates.get(metric) ?? []), shape.data.information]);
+  }
+  const blocks = [];
+  for (const [metric, occurrences] of candidates) {
+    if (occurrences.length > 1) {
+      dropped.blocks += occurrences.length;
+      continue;
+    }
+    const { block, fields } = sanitizeBlock(metric, occurrences[0]);
+    dropped.rows += block.rejectedRows;
+    dropped.fields += fields;
+    blocks.push(block);
+  }
+  return { blocks, dropped };
+}
+
+export function validateStoredBlocks(stored) {
+  if (!Array.isArray(stored) || stored.length > MAX_BLOCKS) return null;
+  const seen = new Set();
+  const blocks = [];
+  for (const item of stored) {
+    const shape = StoredBlock.safeParse(item);
+    if (!shape.success || seen.has(shape.data.metric)) return null;
+    seen.add(shape.data.metric);
+    const rows = [];
+    for (const raw of shape.data.rows) {
+      const result = sanitizeRow(raw);
+      if (result === null || result.droppedFields > 0 || result.invalidFields > 0) return null;
+      rows.push(result.row);
+    }
+    const block = { metric: shape.data.metric, rows, rejectedRows: shape.data.rejectedRows, truncated: shape.data.truncated };
+    if (JSON.stringify(block) !== JSON.stringify(item)) return null;
+    blocks.push(block);
+  }
+  return blocks;
+}
+
+export function validateDropped(stored) {
+  const parsed = Dropped.safeParse(stored);
+  return parsed.success ? parsed.data : null;
 }
 
 function findBlock(blocks, name) {
-  return blocks.find((block) => block.metric.toLowerCase() === name.toLowerCase());
+  return blocks.find((block) => block.metric === name);
 }
 
 function numeric(value) {
-  return typeof value === "number" ? value : null;
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function firstRow(blocks, name) {
-  return findBlock(blocks, name)?.rows[0];
+function singleRow(blocks, name) {
+  const block = findBlock(blocks, name);
+  if (!block || block.rejectedRows > 0 || block.truncated || block.rows.length !== 1) return undefined;
+  return block.rows[0];
 }
 
 export function extractTotals(blocks) {
-  const traffic = firstRow(blocks, "Traffic");
+  const traffic = singleRow(blocks, "Traffic");
   const totals = {
     sessions: numeric(pick(traffic, "totalSessionCount")),
     users: numeric(pick(traffic, "distinctUserCount", "distantUserCount")),
     bot_sessions: numeric(pick(traffic, "totalBotSessionCount")),
     pages_per_session: numeric(pick(traffic, "pagesPerSessionPercentage")),
-    scroll_depth_avg: numeric(pick(firstRow(blocks, "ScrollDepth"), "averageScrollDepth")),
-    engagement_time_active: numeric(pick(firstRow(blocks, "EngagementTime"), "activeTime")),
+    scroll_depth_avg: numeric(pick(singleRow(blocks, "ScrollDepth"), "averageScrollDepth")),
+    engagement_time_active: numeric(pick(singleRow(blocks, "EngagementTime"), "activeTime")),
   };
   for (const [metric, block] of FRICTION_BLOCKS) {
-    totals[metric] = numeric(pick(firstRow(blocks, block), "subTotal"));
+    totals[metric] = numeric(pick(singleRow(blocks, block), "subTotal"));
   }
   return totals;
 }
 
 export function extractDevices(blocks) {
   const traffic = findBlock(blocks, "Traffic");
-  if (!traffic) return null;
+  if (!traffic || traffic.rejectedRows > 0 || traffic.truncated || traffic.rows.length === 0) return null;
   const devices = {};
   for (const row of traffic.rows) {
-    const name = String(pick(row, "Device") ?? "Unknown").replace(/[^A-Za-z0-9_.-]/g, "_") || "Unknown";
+    const device = pick(row, "Device");
+    const name = typeof device === "string" ? device : UNKNOWN_DEVICE;
     const sessions = numeric(pick(row, "totalSessionCount"));
-    if (sessions === null || devices[name] === null) {
+    const known = Object.hasOwn(devices, name);
+    if (sessions === null || (known && devices[name] === null)) {
       devices[name] = null;
-    } else {
-      devices[name] = (devices[name] ?? 0) + sessions;
+      continue;
     }
+    const total = (known ? devices[name] : 0) + sessions;
+    devices[name] = total > MAX_COUNT ? null : total;
   }
   return devices;
 }

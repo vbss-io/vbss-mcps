@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { COLLECTION_RESERVE, HARD_DAILY_LIMIT } from "./config.js";
-import { addDays, utcDay } from "./util.js";
+import { instantOf, isExhaustedMarker, normalizeAttempt, normalizeCache, normalizeHistoryEntry } from "./schemas.js";
+import { addDays, isRealDay, utcDay } from "./util.js";
 
 export const MAX_HISTORY_DAYS = 1000;
 export const MAX_CACHE_ENTRIES = 12;
@@ -77,8 +78,7 @@ export function createState({ store, config, now = () => new Date(), pid = proce
   async function usedToday(key) {
     let used = 0;
     for (const name of await slotNames(key)) {
-      const slot = await store.readJson(`ledger/${utcDay(now())}/${key}/${name}`);
-      if (slot?.purpose !== "exhausted") used += 1;
+      if (!isExhaustedMarker(await store.readJson(`ledger/${utcDay(now())}/${key}/${name}`))) used += 1;
     }
     return used;
   }
@@ -100,8 +100,7 @@ export function createState({ store, config, now = () => new Date(), pid = proce
 
   async function readCache(key, signature) {
     await init();
-    const cached = await store.readJson(cacheFile(key, signature));
-    return cached?.signature === signature && Array.isArray(cached.blocks) ? cached : null;
+    return normalizeCache(await store.readJson(cacheFile(key, signature)), signature, now().getTime());
   }
 
   async function writeCache(key, signature, entry) {
@@ -128,14 +127,14 @@ export function createState({ store, config, now = () => new Date(), pid = proce
 
   async function readAttempt(key) {
     await init();
-    return store.readJson(`attempt/${key}.json`);
+    return normalizeAttempt(await store.readJson(`attempt/${key}.json`), now().getTime());
   }
 
   async function historyDays(key) {
     await init();
     return (await store.list(`history/${key}`))
       .map((name) => HISTORY_FILE_PATTERN.exec(name)?.[1])
-      .filter(Boolean)
+      .filter((day) => isRealDay(day))
       .sort();
   }
 
@@ -146,17 +145,23 @@ export function createState({ store, config, now = () => new Date(), pid = proce
 
   async function readHistory(key, day) {
     await init();
-    return store.readJson(`history/${key}/${day}.json`);
+    return normalizeHistoryEntry(await store.readJson(`history/${key}/${day}.json`), now().getTime())?.entry ?? null;
   }
 
   async function historyRange(key, from, to) {
-    const result = {};
+    const entries = {};
+    let invalid = 0;
     for (const day of await historyDays(key)) {
       if (day < from || day > to) continue;
-      const entry = await store.readJson(`history/${key}/${day}.json`);
-      if (entry) result[day] = entry;
+      const normalized = normalizeHistoryEntry(await store.readJson(`history/${key}/${day}.json`), now().getTime());
+      if (normalized === null) {
+        invalid += 1;
+        continue;
+      }
+      entries[day] = normalized.entry;
+      invalid += normalized.invalid;
     }
-    return result;
+    return { entries, invalid };
   }
 
   async function prune(key, today) {
@@ -181,14 +186,13 @@ export function createState({ store, config, now = () => new Date(), pid = proce
     await init();
     const text = await store.readText(`claims/${key}/${name}`);
     if (text === null) return null;
-    let at = Number.NaN;
+    let at = null;
     try {
-      at = Date.parse(JSON.parse(text).at);
+      at = instantOf(JSON.parse(text).at, now().getTime());
     } catch {
-      at = Number.NaN;
+      at = null;
     }
-    if (Number.isNaN(at)) at = (await store.mtimeMs(`claims/${key}/${name}`)) ?? now().getTime();
-    return { at };
+    return { at: at ?? (await store.mtimeMs(`claims/${key}/${name}`)) ?? now().getTime() };
   }
 
   async function dropClaim(key, name) {
@@ -203,7 +207,7 @@ export function createState({ store, config, now = () => new Date(), pid = proce
       const match = FAILURE_FILE_PATTERN.exec(name);
       if (!match || !days.includes(match[1])) continue;
       const stored = await store.readJson(`failures/${key}/${name}`);
-      failures.push({ day: match[1], at: Date.parse(stored?.at) });
+      failures.push({ day: match[1], at: instantOf(stored?.at, now().getTime()) ?? Number.NaN });
     }
     return failures;
   }

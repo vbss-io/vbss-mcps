@@ -1,20 +1,20 @@
 import { extractDevices, extractTotals, parseBlocks } from "./clarity.js";
 import { HARD_DAILY_LIMIT } from "./config.js";
 import { signatureOf } from "./state.js";
-import { addDays, localDay, messageOf } from "./util.js";
+import { SafeError, addDays, localDay, messageOf } from "./util.js";
 
 export const CLAIM_TTL_MS = 600000;
 export const FAILURE_BACKOFF_MS = 3 * 3600000;
 export const MAX_FAILED_COLLECTIONS_PER_DAY = 2;
 
-export class StateError extends Error {
+export class StateError extends SafeError {
   constructor(message) {
     super(message);
     this.name = "StateError";
   }
 }
 
-export class BudgetExceededError extends Error {
+export class BudgetExceededError extends SafeError {
   constructor(message) {
     super(message);
     this.name = "BudgetExceededError";
@@ -39,6 +39,7 @@ export function createService({ config, state, clients, now = () => new Date() }
       if (cached) {
         return {
           blocks: cached.blocks,
+          dropped: cached.dropped,
           source: "cache",
           fetchedAt: cached.fetchedAt,
           note: `daily request budget exhausted (${used}/${config.dailyBudget}, live queries may use ${liveLimit}), served from cache fetched at ${cached.fetchedAt}`,
@@ -49,9 +50,9 @@ export function createService({ config, state, clients, now = () => new Date() }
       );
     }
     const at = now().toISOString();
-    let blocks;
+    let parsed;
     try {
-      blocks = parseBlocks(await clients[entry.key].getInsights(params));
+      parsed = parseBlocks(await clients[entry.key].getInsights(params));
     } catch (error) {
       await bestEffort(async () => {
         if (error?.quotaExceeded) await state.exhaust(entry.key);
@@ -60,10 +61,10 @@ export function createService({ config, state, clients, now = () => new Date() }
       throw error;
     }
     await bestEffort(async () => {
-      await state.writeCache(entry.key, signature, { fetchedAt: at, numOfDays: params.numOfDays, dimensions: params.dimensions, blocks });
+      await state.writeCache(entry.key, signature, { fetchedAt: at, numOfDays: params.numOfDays, dimensions: params.dimensions, blocks: parsed.blocks, dropped: parsed.dropped });
       await state.writeAttempt(entry.key, { at, ok: true, status: 200, error: null });
     });
-    return { blocks, source: "live", fetchedAt: at, note: null };
+    return { blocks: parsed.blocks, dropped: parsed.dropped, source: "live", fetchedAt: at, note: null };
   }
 
   async function bestEffort(task) {
@@ -97,9 +98,11 @@ export function createService({ config, state, clients, now = () => new Date() }
     }
     let devices = null;
     let note = null;
+    const dropped = { ...totalsResult.dropped };
     try {
       const deviceResult = await fetchBlocks(entry, { numOfDays: 1, dimensions: ["Device"] }, { allowCache: false, purpose: "collect-device" });
       devices = extractDevices(deviceResult.blocks);
+      for (const field of Object.keys(dropped)) dropped[field] += deviceResult.dropped[field];
     } catch (error) {
       note = `device breakdown unavailable: ${messageOf(error, secrets)}`;
     }
@@ -110,6 +113,7 @@ export function createService({ config, state, clients, now = () => new Date() }
         window: "last-24h",
         totals: extractTotals(totalsResult.blocks),
         devices,
+        dropped,
       });
       await bestEffort(() => state.prune(entry.key, today));
     } catch (error) {

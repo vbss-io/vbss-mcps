@@ -58,7 +58,7 @@ test("live_insights returns parsed blocks, warns, strips URLs and reports budget
   assert.doesNotMatch(JSON.stringify(result), /utm=1|#top|Jane/);
 });
 
-test("live_insights strips query strings and fragments from every dimension value", async () => {
+test("live_insights allowlists every dimension value", async () => {
   const route = () =>
     json([
       {
@@ -72,13 +72,14 @@ test("live_insights strips query strings and fragments from every dimension valu
   const result = parseText(await server.call("live_insights", { project: "indigo", numOfDays: 1, dimensions: ["Source", "URL"] }));
   assert.deepEqual(result.metrics[0].rows[0], {
     totalSessionCount: 3,
-    Source: "a.test/p",
-    Campaign: "x/y",
-    Medium: "pricing",
+    Source: "(redacted)",
+    Campaign: "(redacted)",
+    Medium: "(redacted)",
     URL: "https://s.test/a",
-    Browser: "Chrome 119.0",
+    Browser: "Chrome",
   });
   assert.doesNotMatch(JSON.stringify(result), /token=zz|frag|b=1|email/);
+  assert.deepEqual(result.dropped, { blocks: 0, rows: 0, fields: 0 });
 });
 
 test("live_insights resolves a project by label and rejects unknown, duplicate dimensions", async () => {
