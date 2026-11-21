@@ -11,16 +11,20 @@ import {
   overriddenMatch,
 } from "./metrics.js";
 import { addDays, buildWindows, isPartial, monthEnd, monthStart, parseRange, todayIn } from "./period.js";
+import { inRange, readNumber, safeDimensionText } from "./safe-values.js";
 
 export const CONTRACT_VERSION = 1;
 
 const MAX_TIME_MS = 60000;
 const HEALTH_MAX_TIME_MS = 15000;
 const HEALTH_WINDOW_DAYS = 90;
-const DIMENSION_TEXT_LIMIT = 64;
+const MIN_YEAR = 2000;
+const MAX_YEAR = 2100;
+const MAX_ERROR_CODE = 99999;
 const OTHER_GROUP = "(other)";
 const REAL_OTHER = "(other: value)";
 const WITHHELD_NOTE = "current month withheld until it closes";
+const UNREADABLE_COUNT = "unrecognized response shape (health count)";
 const NO_DATA_NOTE = "no publishable data for this period";
 const AUTH_FAILURE_PATTERN = /authentication failed|AuthenticationFailed/i;
 const TIMEOUT_PATTERN = /timed out|timeout|MaxTimeMSExpired/i;
@@ -45,9 +49,10 @@ function guard(config, metric, pipeline) {
 function describeError(error) {
   if (error instanceof GuardError) return error.message;
   if (typeof error !== "object" || error === null) return "aggregation failed";
-  const known = ERROR_CLASSES.find(([matches]) => matches(error));
-  if (known) return known[1];
-  return Number.isInteger(error.code) ? `aggregation failed (code ${error.code})` : "aggregation failed";
+  const matched = ERROR_CLASSES.find(([matches]) => matches(error));
+  if (matched) return matched[1];
+  const coded = Number.isInteger(error.code) && error.code >= 0 && error.code <= MAX_ERROR_CODE;
+  return coded ? `aggregation failed (code ${error.code})` : "aggregation failed";
 }
 
 function connectionClass(message) {
@@ -68,13 +73,14 @@ async function runAggregate(clientManager, org, metric, pipeline, maxTimeMS = MA
 }
 
 function toIso(value) {
-  return value instanceof Date && !Number.isNaN(value.getTime()) ? value.toISOString() : null;
+  if (!(value instanceof Date) || Number.isNaN(value.getTime())) return null;
+  const year = value.getUTCFullYear();
+  return year >= MIN_YEAR && year <= MAX_YEAR ? value.toISOString() : null;
 }
 
-function toNumber(value) {
-  if (value === null || value === undefined) return null;
-  const number = Number(typeof value === "object" ? value.toString() : value);
-  return Number.isFinite(number) ? number : null;
+function toCount(value) {
+  const number = readNumber(value);
+  return Number.isInteger(number) && number >= 0 ? number : null;
 }
 
 async function latestMonth(clientManager, orgKey, config, metric, window, timezone) {
@@ -89,14 +95,14 @@ async function distinctCombinations(clientManager, orgKey, config, metric, windo
   const pipeline = buildDistinctPipeline(metric, window, timezone);
   guard(config, metric, pipeline);
   const rows = await runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS);
-  return rows.length === 0 ? 0 : Number(rows[0].distinct);
+  return rows.length === 0 ? 0 : toCount(rows[0].distinct);
 }
 
 async function nonDateDocuments(clientManager, orgKey, config, metric, window) {
   const pipeline = buildNonDatePipeline(metric, window);
   guard(config, metric, pipeline);
   const rows = await runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS);
-  return rows.length === 0 ? 0 : (toNumber(rows[0].nonDate) ?? 0);
+  return rows.length === 0 ? 0 : toCount(rows[0].nonDate);
 }
 
 function nonDateProblem(count) {
@@ -117,16 +123,26 @@ async function checkMetric(clientManager, orgKey, config, metric, window, timezo
     latest = await latestMonth(clientManager, orgKey, config, metric, window, timezone);
     if (metric.dimensions.length > 0) {
       const distinct = await distinctCombinations(clientManager, orgKey, config, metric, window, timezone);
-      facts[`${prefix}.dimensionsOk`] = distinct <= metric.maxDistinct;
-      if (distinct > metric.maxDistinct) {
-        problems.push(
-          `${orgKey}/${metricKey(metric)}: ${granularNote(metric)} in the last ${HEALTH_WINDOW_DAYS} days, maxDistinct is ${metric.maxDistinct})`
-        );
+      if (distinct === null) {
+        facts[`${prefix}.dimensionsOk`] = null;
+        problems.push(`${orgKey}/${metricKey(metric)}: ${UNREADABLE_COUNT}`);
+      } else {
+        facts[`${prefix}.dimensionsOk`] = distinct <= metric.maxDistinct;
+        if (distinct > metric.maxDistinct) {
+          problems.push(
+            `${orgKey}/${metricKey(metric)}: ${granularNote(metric)} in the last ${HEALTH_WINDOW_DAYS} days, maxDistinct is ${metric.maxDistinct})`
+          );
+        }
       }
     }
     const nonDate = await nonDateDocuments(clientManager, orgKey, config, metric, window);
-    facts[`${prefix}.nonDateDocuments`] = Math.min(nonDate, NON_DATE_LIMIT + 1);
-    if (nonDate > 0) problems.push(`${orgKey}/${metricKey(metric)}: ${nonDateProblem(nonDate)}`);
+    if (nonDate === null) {
+      facts[`${prefix}.nonDateDocuments`] = null;
+      problems.push(`${orgKey}/${metricKey(metric)}: ${UNREADABLE_COUNT}`);
+    } else {
+      facts[`${prefix}.nonDateDocuments`] = Math.min(nonDate, NON_DATE_LIMIT + 1);
+      if (nonDate > 0) problems.push(`${orgKey}/${metricKey(metric)}: ${nonDateProblem(nonDate)}`);
+    }
     facts[`${prefix}.ok`] = true;
     facts[`${prefix}.earliestDataAt`] = null;
     facts[`${prefix}.latestDataAt`] = latest;
@@ -149,7 +165,7 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
   const orgs = metricOrgs(clientManager);
   for (const { key, config } of orgs) {
     const status = await clientManager.testConnection(key);
-    details[`${key}.connected`] = status.connected;
+    details[`${key}.connected`] = status.connected === true;
     details[`${key}.metrics`] = config.metrics.length;
     details[`${key}.allowlistActive`] = Boolean(config.allowlist);
     for (const metric of config.metrics) {
@@ -159,9 +175,9 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
       if (matchOverridden.length > 0) details[`${key}.${metricKey(metric)}.overriddenMatch`] = matchOverridden.join(",");
     }
     if (!config.allowlist) problems.push(`${key}: no allowlist: metrics may read any database`);
-    if (!status.connected) {
+    if (status.connected !== true) {
       allConnected = false;
-      const failure = connectionClass(status.error ?? "");
+      const failure = connectionClass(typeof status.error === "string" ? status.error : "");
       if (failure === "authentication failed") authFailed = true;
       problems.push(`${key}: connection failed (${failure})`);
       for (const metric of config.metrics) {
@@ -219,17 +235,10 @@ function dimensionsOf(metric, tuple) {
   return dimensions;
 }
 
-function dimensionText(raw) {
-  return String(raw)
-    .slice(0, DIMENSION_TEXT_LIMIT)
-    .replace(/[\ud800-\udbff]$/, "");
-}
-
 function scalarDimension(raw) {
   if (raw === undefined || raw === null) return "unknown";
-  if (typeof raw !== "string" && typeof raw !== "number" && typeof raw !== "boolean") return null;
-  const text = dimensionText(raw);
-  return text === OTHER_GROUP ? REAL_OTHER : text;
+  if (raw === OTHER_GROUP) return REAL_OTHER;
+  return safeDimensionText(raw);
 }
 
 function tooGranular(metric, rows) {
@@ -251,28 +260,26 @@ function readRows(metric, documents, windows, maxRows, notes) {
   }
   const rows = [];
   let ignored = false;
+  let unsafe = 0;
   for (const doc of docs) {
     const period = doc._id?.period;
-    const value = toNumber(doc.value);
-    const count = toNumber(doc.count);
-    if (
-      typeof period !== "string" ||
-      !known.has(period) ||
-      value === null ||
-      count === null ||
-      !Number.isInteger(count) ||
-      count < 0
-    ) {
+    const value = readNumber(doc.value);
+    const count = toCount(doc.count);
+    if (typeof period !== "string" || !known.has(period) || value === null || count === null) {
       ignored = true;
       continue;
     }
     const raw = metric.dimensions.map((_, index) => doc._id[`d${index}`]);
     const tuple = raw.map(scalarDimension);
     const scalar = tuple.every((item) => item !== null);
+    if (!scalar) unsafe += 1;
     const identity = raw.map((item, index) => (tuple[index] === null ? { raw: item } : tuple[index]));
     rows.push({ period, tuple, scalar, key: JSON.stringify(identity), value, count });
   }
   if (ignored) notes.push(`${label}: groups ignored because the date, the value or the count could not be read`);
+  if (unsafe > 0) {
+    notes.push(`${label}: ${unsafe} groups had dimension values outside the allowed shape; they were folded into ${OTHER_GROUP} or withheld`);
+  }
   return rows;
 }
 
@@ -291,8 +298,18 @@ function mergeRows(rows) {
   return [...groups.values()];
 }
 
+function settle(values, tally) {
+  const clean = new Map();
+  for (const [period, value] of values) {
+    if (inRange(value)) clean.set(period, value);
+    else tally.unknown += 1;
+  }
+  return clean;
+}
+
 function seriesFor(metric, rows, view) {
-  if (rows.length === 0) return { series: [failedSeries(metric, view)], emitted: [] };
+  const tally = { unknown: 0 };
+  if (rows.length === 0) return { series: [failedSeries(metric, view)], emitted: [], tally };
   const minSize = metric.minGroupSize;
   const kept = new Map();
   const others = new Map();
@@ -314,12 +331,12 @@ function seriesFor(metric, rows, view) {
   for (const [period, other] of others) {
     if (other.count >= minSize) otherValues.set(period, other.value);
   }
-  const groups = [...kept.values()];
+  const groups = [...kept.values()].map((group) => ({ ...group, values: settle(group.values, tally) }));
   if (otherValues.size > 0) {
-    groups.push({ tuple: metric.dimensions.map(() => OTHER_GROUP), values: otherValues });
+    groups.push({ tuple: metric.dimensions.map(() => OTHER_GROUP), values: settle(otherValues, tally) });
   }
   if (groups.length === 0 && metric.dimensions.length === 0) groups.push({ tuple: [], values: new Map() });
-  if (groups.length === 0) return { series: [failedSeries(metric, view)], emitted: [] };
+  if (groups.length === 0) return { series: [failedSeries(metric, view)], emitted: [], tally };
   const emitted = [];
   const series = groups.map((group) => {
     for (const [period, value] of group.values) emitted.push({ tuple: group.tuple, period, value });
@@ -330,7 +347,7 @@ function seriesFor(metric, rows, view) {
       points: pointsFor(view.windows, group.values, view.today, view.withheld),
     };
   });
-  return { series, emitted };
+  return { series, emitted, tally };
 }
 
 function hasUnpublishedPoint(series, queried) {
@@ -418,6 +435,9 @@ export async function collectSourceSnapshot(
         }
         const built = seriesFor(metric, rows, view);
         series.push(...built.series);
+        if (built.tally.unknown > 0) {
+          notes.push(`${metricKey(metric)}: ${built.tally.unknown} totals were not finite or out of range and are unknown`);
+        }
         if (hasUnpublishedPoint(built.series, queried)) notes.push(`${metricKey(metric)}: ${NO_DATA_NOTE}`);
         for (const row of built.emitted) {
           evidence.push([key, metric.name, metric.project ?? null, metric.unit, row.tuple, row.period, row.value]);
