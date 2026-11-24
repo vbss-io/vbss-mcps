@@ -12,7 +12,7 @@ export function createServer({ env = process.env, request, fs = fsPromises, now,
   const store = createStore({ dir: config.stateDir, fs, sleep });
   const history = createHistory({ store, timezone: config.timezone, now });
   const service = createService({ config, probe: createProbe({ request, clock }), history, now });
-  const server = new McpServer({ name: "HTTP Health Readonly MCP", version: "1.0.0" });
+  const server = new McpServer({ name: "HTTP Health Readonly MCP", version: "1.1.0" });
   registerTools(server, { service, config, now });
   return server;
 }

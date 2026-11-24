@@ -52,7 +52,7 @@ Configuração inválida encerra na partida com a mensagem do campo e do número
 | `check_now` | `target` opcional (todos quando omitido): executa a verificação agora e grava cada resultado. Devolve status, latência, `ok`, dias até o vencimento do certificado e classe de erro |
 | `history` | `target`, `from`, `to` (dias locais), `limit` (1 a 500, padrão 100): rollup diário e os últimos checks crus resumidos. Não faz requisição |
 | `source_health` | Contrato v1. Para cada alvo cujo último check tenha mais de 10 minutos (ou não exista), executa e grava um check; depois resume o último resultado de cada alvo |
-| `source_snapshot` | Contrato v1. Série diária por alvo, calculada dos checks gravados. Não faz requisição |
+| `source_snapshot` | Contrato v1. Série diária por alvo, calculada dos checks gravados. Antes de montar a série, amostra: verifica em paralelo (dentro de `HEALTH_TIMEOUT_MS`) cada alvo cujo último check tem mais de 10 minutos e grava o resultado |
 
 ## O que é uma verificação
 
@@ -95,11 +95,13 @@ Configuração inválida encerra na partida com a mensagem do campo e do número
 - Cada ponto cobre o dia local, de meia-noite a meia-noite no fuso configurado (instantes ISO). `period` usa o mesmo critério.
 - Dia sem checks é `value: null` com `unknown` em todas as métricas, nunca 0. Latência e TLS também são `unknown` num dia em que nenhum check obteve resposta ou certificado.
 - O dia de hoje é `partial`; os dias passados com checks são `complete` (completo em relação ao que foi coletado, ver abaixo).
-- `revision` é o hash do período e das séries, estável enquanto nada muda.
+- `revision` é o hash do período e das séries, estável enquanto nada muda; como o snapshot grava um check novo quando o último tem mais de 10 minutos, muda a cada coleta espaçada.
 
 ## Disponibilidade é amostra
 
-O CC Hub coleta a cada N horas, então o `uptime_pct` é uma amostra dos checks que alguém disparou, não monitoramento contínuo: uma queda entre duas coletas não aparece. Para amostrar mais, agende `check_now` no Hub com frequência maior que a coleta do snapshot; cada execução grava mais um check e entra na série do dia.
+Cada coleta do CC Hub (`source_snapshot`) agora é uma amostra: antes de montar a série, o snapshot roda o mesmo caminho do `source_health` e verifica cada alvo cujo último check tem mais de 10 minutos (um check mais novo é reaproveitado, sem nova requisição), todos em paralelo e dentro de `HEALTH_TIMEOUT_MS` mais uma folga de 1 s, gravando o resultado no mesmo diretório de estado sem lock. Falha de requisição vira um check com `ok: false` e entra na série; falha ao gravar ou ao verificar nunca derruba o snapshot: a série sai do que já estava gravado e uma nota registra só a classe do problema.
+
+Mesmo assim o `uptime_pct` é uma amostra, não monitoramento contínuo: uma queda entre duas coletas não aparece. Para amostrar mais que a frequência da coleta, agende `check_now` no Hub; cada execução grava mais um check e entra na série do dia. O `revision` do snapshot muda sempre que um check novo entra.
 
 ## Segurança
 

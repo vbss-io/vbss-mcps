@@ -4,6 +4,7 @@ import { parseRange, zonedMidnight, addDays } from "./util.js";
 export const CONTRACT_VERSION = 1;
 export const SAMPLING_NOTE =
   "uptime is a sample of the checks the collector triggered, not continuous monitoring; a day without checks is unknown";
+export const SAMPLE_GRACE_MS = 1000;
 
 const EXPIRING_DAYS = 14;
 
@@ -92,10 +93,34 @@ function seriesKey(series) {
   return `${series.dimensions.project}|${series.dimensions.target}|${series.metric}`;
 }
 
+async function sampleTargets({ service, config }) {
+  const outcomes = config.targets.map(() => null);
+  const work = Promise.all(
+    config.targets.map(async (target, index) => {
+      const label = `${target.name}/${target.project}`;
+      try {
+        const { recorded } = await service.ensureFresh(target);
+        outcomes[index] = recorded ? null : `${label}: fresh check could not be stored in the state directory`;
+      } catch {
+        outcomes[index] = `${label}: fresh check could not be taken, reported from stored checks only`;
+      }
+    })
+  );
+  let timer;
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(true), config.timeoutMs + SAMPLE_GRACE_MS);
+  });
+  const timedOut = await Promise.race([work.then(() => false), deadline]);
+  clearTimeout(timer);
+  const notes = outcomes.filter((note) => note !== null);
+  if (timedOut) notes.push("fresh checks did not finish in time, reported from stored checks only");
+  return notes;
+}
+
 export async function collectSourceSnapshot({ service, config }, { from, to }, now = new Date()) {
   const range = parseRange(from, to);
   const series = [];
-  const notes = [];
+  const notes = await sampleTargets({ service, config });
   for (const target of config.targets) {
     const days = await service.dailyRollups(target, range.from, range.to);
     if (days.every((day) => day.rollup === null)) {

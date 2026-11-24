@@ -73,7 +73,7 @@ export function registerTools(server, { service, config, now = () => new Date() 
 
   server.tool(
     "source_snapshot",
-    "Source contract v1 snapshot: daily series per target (checks, uptime_pct, latency_p50_ms, latency_p95_ms, failures, tls_days_to_expiry) computed from the stored checks. Days without checks are unknown, today is partial. Makes no request.",
+    "Source contract v1 snapshot: daily series per target (checks, uptime_pct, latency_p50_ms, latency_p95_ms, failures, tls_days_to_expiry) computed from the stored checks. Takes a fresh sample first: each target whose last stored check is older than 10 minutes is checked (and recorded) in parallel, within the health timeout. Days without checks are unknown, today is partial.",
     {
       from: z.string().describe("Start date (ISO, e.g., 2026-11-01)"),
       to: z.string().describe("End date (ISO, e.g., 2026-11-18)"),

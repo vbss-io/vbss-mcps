@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CONTRACT_VERSION, collectSourceHealth, collectSourceSnapshot, SAMPLING_NOTE } from "../src/source.js";
+import { CONTRACT_VERSION, collectSourceHealth, collectSourceSnapshot, SAMPLE_GRACE_MS, SAMPLING_NOTE } from "../src/source.js";
 import { makeClock, makeStack, makeTarget, NOW, okProbe, tempBase } from "./helpers.js";
+
+const noSample = async () => {
+  throw new Error("sampling disabled for this test");
+};
 
 const TARGETS = [makeTarget(), makeTarget({ name: "web", url: "https://web.example.test/", project: "proj-b" })];
 
@@ -127,7 +131,7 @@ test("source_snapshot builds one series per metric and target with unknown for d
   const temp = tempBase("src-snap");
   try {
     const clock = makeClock();
-    const stack = makeStack({ dir: temp.dir, targets: TARGETS, probe: okProbe(), clock });
+    const stack = makeStack({ dir: temp.dir, targets: TARGETS, probe: noSample, clock });
     const put = (target, project, at, extra = {}) =>
       stack.history.record({ target, project, at, status: 200, latencyMs: 100, ok: true, errorClass: null, tlsDaysToExpiry: 30, ...extra });
     await put("api", "proj-a", "2026-11-16T10:00:00.000Z");
@@ -210,5 +214,152 @@ test("a certificate with 12 hours left is expiring, not expired, and only a past
     assert.deepEqual(health.problems, ["api/proj-a: certificate expired"]);
   } finally {
     past.cleanup();
+  }
+});
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const todayRange = { from: "2026-11-18", to: "2026-11-18" };
+const point = (snapshot, target, metric) => snapshot.series.find((item) => item.dimensions.target === target && item.metric === metric).points[0];
+const ANCHOR = { target: "api", project: "proj-a", at: "2026-11-18T08:00:00.000Z", status: 200, latencyMs: 90, ok: true, errorClass: null, tlsDaysToExpiry: 30 };
+
+test("source_snapshot samples every target before building the series", async () => {
+  const temp = tempBase("src-snap-sample");
+  try {
+    const probe = okProbe();
+    const stack = makeStack({ dir: temp.dir, targets: TARGETS, probe });
+    const before = await collectSourceSnapshot(stack, todayRange, NOW);
+    assertSnapshotShape(before);
+    assert.deepEqual([...probe.calls].sort(), ["api", "web"]);
+    for (const name of ["api", "web"]) {
+      assert.deepEqual([point(before, name, "checks").value, point(before, name, "checks").completeness], [1, "partial"]);
+      assert.equal(point(before, name, "uptime_pct").value, 100);
+      assert.equal((await stack.history.readRange(name, NOW.getTime() - 60000, NOW.getTime() + 60000)).length, 1);
+    }
+    assert.ok(!before.notes.some((note) => note.includes("no stored checks")));
+    stack.clock.advance(11 * 60000);
+    const after = await collectSourceSnapshot(stack, todayRange, stack.clock.date());
+    assert.equal(point(after, "api", "checks").value, 2);
+    assert.notEqual(after.revision, before.revision);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("source_snapshot reuses a check younger than 10 minutes instead of probing again", async () => {
+  const temp = tempBase("src-snap-reuse");
+  try {
+    const probe = okProbe();
+    const stack = makeStack({ dir: temp.dir, targets: TARGETS, probe });
+    await collectSourceHealth(stack, NOW);
+    assert.equal(probe.calls.length, 2);
+    stack.clock.advance(9 * 60000);
+    const snapshot = await collectSourceSnapshot(stack, todayRange, stack.clock.date());
+    assert.equal(probe.calls.length, 2);
+    assert.equal(point(snapshot, "api", "checks").value, 1);
+    stack.clock.advance(2 * 60000);
+    await collectSourceSnapshot(stack, todayRange, stack.clock.date());
+    assert.equal(probe.calls.length, 4);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("a failed probe still yields a series and a stored failure check", async () => {
+  const temp = tempBase("src-snap-fail");
+  try {
+    const probe = okProbe({ ok: false, status: null, latencyMs: null, errorClass: "dns", tlsExpiresAt: null, tlsDaysToExpiry: null });
+    const stack = makeStack({ dir: temp.dir, targets: [TARGETS[0]], probe });
+    const snapshot = await collectSourceSnapshot(stack, todayRange, NOW);
+    assertSnapshotShape(snapshot);
+    assert.deepEqual([point(snapshot, "api", "uptime_pct").value, point(snapshot, "api", "failures").value], [0, 1]);
+    assert.equal(point(snapshot, "api", "latency_p50_ms").value, null);
+    const stored = await stack.history.readRange("api", NOW.getTime() - 60000, NOW.getTime() + 60000);
+    assert.deepEqual(stored.map((check) => [check.ok, check.errorClass]), [[false, "dns"]]);
+    assert.ok(!snapshot.notes.some((note) => note.includes("could not")));
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("a probe that throws never fails the snapshot and leaves a class-only note", async () => {
+  const temp = tempBase("src-snap-throw");
+  try {
+    const stack = makeStack({ dir: temp.dir, targets: TARGETS, probe: noSample });
+    await stack.history.record(ANCHOR);
+    const snapshot = await collectSourceSnapshot(stack, todayRange, NOW);
+    assertSnapshotShape(snapshot);
+    assert.equal(point(snapshot, "api", "checks").value, 1);
+    assert.equal(point(snapshot, "web", "checks").value, null);
+    assert.ok(snapshot.notes.includes("api/proj-a: fresh check could not be taken, reported from stored checks only"));
+    assert.ok(!JSON.stringify(snapshot).includes("sampling disabled"));
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("a failed write adds a note and the series still come from what is stored", async () => {
+  const temp = tempBase("src-snap-write");
+  try {
+    const stack = makeStack({ dir: temp.dir, targets: [TARGETS[0]], probe: okProbe() });
+    await stack.history.record(ANCHOR);
+    stack.history.record = async () => {
+      throw new Error("disk full at /secret/path");
+    };
+    const snapshot = await collectSourceSnapshot(stack, todayRange, NOW);
+    assertSnapshotShape(snapshot);
+    assert.equal(point(snapshot, "api", "checks").value, 1);
+    assert.ok(snapshot.notes.includes("api/proj-a: fresh check could not be stored in the state directory"));
+    assert.ok(!JSON.stringify(snapshot).includes("secret"));
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("all targets are probed in parallel, not one after another", async () => {
+  const temp = tempBase("src-snap-parallel");
+  try {
+    const targets = ["a", "b", "c", "d"].map((name) => makeTarget({ name, url: `https://${name}.example.test/` }));
+    const calls = [];
+    const probe = async (target) => {
+      calls.push(target.name);
+      await wait(150);
+      return { status: 200, latencyMs: 150, ok: true, errorClass: null, tlsExpiresAt: null, tlsDaysToExpiry: null };
+    };
+    const stack = makeStack({ dir: temp.dir, targets, probe });
+    const started = Date.now();
+    const snapshot = await collectSourceSnapshot(stack, todayRange, NOW);
+    const elapsed = Date.now() - started;
+    assert.equal(calls.length, 4);
+    assert.ok(elapsed < 450, `sampling took ${elapsed} ms`);
+    assert.equal(point(snapshot, "d", "checks").value, 1);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("a probe that never settles is cut off at the timeout plus the grace period", async () => {
+  const temp = tempBase("src-snap-hang");
+  try {
+    const stack = makeStack({ dir: temp.dir, targets: [TARGETS[0]], probe: () => new Promise(() => {}), timeoutMs: 50 });
+    const started = Date.now();
+    const snapshot = await collectSourceSnapshot(stack, todayRange, NOW);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 50 + SAMPLE_GRACE_MS - 100 && elapsed < 50 + SAMPLE_GRACE_MS + 1500, `took ${elapsed} ms`);
+    assert.ok(snapshot.notes.includes("fresh checks did not finish in time, reported from stored checks only"));
+    assert.equal(point(snapshot, "api", "checks").value, null);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("an invalid range is rejected before any target is probed", async () => {
+  const temp = tempBase("src-snap-norange");
+  try {
+    const probe = okProbe();
+    const stack = makeStack({ dir: temp.dir, targets: TARGETS, probe });
+    await assert.rejects(collectSourceSnapshot(stack, { from: "nope", to: "2026-11-18" }, NOW));
+    assert.equal(probe.calls.length, 0);
+  } finally {
+    temp.cleanup();
   }
 });
