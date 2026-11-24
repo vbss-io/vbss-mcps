@@ -2,7 +2,16 @@ import { createHash } from "node:crypto";
 import { isConnectionError } from "./connection-error.js";
 import { buildMetricPipeline, metricKey } from "./metrics.js";
 import { addDays, buildWindows, isPartial, monthEnd, monthStart, parseRange, todayIn } from "./period.js";
-import { CONTRACT_VERSION, describeErrorRaw as describeError, granularNote, guard, metricOrgs, runAggregate } from "./source-common.js";
+import {
+  CONTRACT_VERSION,
+  describeErrorRaw as describeError,
+  granularNote,
+  guard,
+  isBudgetTimeout,
+  metricOrgs,
+  runAggregate,
+  withDeadline,
+} from "./source-common.js";
 
 const DIMENSION_TEXT_LIMIT = 64;
 const OTHER_GROUP = "(other)";
@@ -10,6 +19,10 @@ const REAL_OTHER = "(other: value)";
 const WITHHELD_NOTE = "current month withheld until it closes";
 const UNREACHABLE_NOTE = "network error";
 const NO_DATA_NOTE = "no publishable data for this period";
+const BUDGET_NOTE = "time budget exhausted";
+const SNAPSHOT_BUDGET_MS = 100000;
+const MAX_QUERY_MS = 60000;
+const MIN_QUERY_MS = 1000;
 
 function toNumber(value) {
   if (value === null || value === undefined) return null;
@@ -197,7 +210,7 @@ function compareSeries(a, b) {
 export async function collectRawSnapshot(
   clientManager,
   { from, to },
-  { now = new Date(), timezone = "UTC", maxRows = 1000 } = {}
+  { now = new Date(), timezone = "UTC", maxRows = 1000, budgetMs = SNAPSHOT_BUDGET_MS } = {}
 ) {
   const range = parseRange(from, to);
   const today = todayIn(now, timezone);
@@ -211,7 +224,10 @@ export async function collectRawSnapshot(
   let planned = false;
   for (const { key, config } of metricOrgs(clientManager)) {
     let unreachable = false;
+    let exhausted = false;
     let notQueried = 0;
+    let budgetSkipped = 0;
+    const deadline = Date.now() + budgetMs;
     for (const metric of config.metrics) {
       const label = `${key}/${metricKey(metric)}`;
       const plan = metricPlan(metric, range, today);
@@ -237,7 +253,18 @@ export async function collectRawSnapshot(
           series.push(failedSeries(metric, view));
           continue;
         }
-        const documents = await runAggregate(clientManager, key, metric, pipeline);
+        const remaining = deadline - Date.now();
+        if (exhausted || remaining <= 0) {
+          exhausted = true;
+          budgetSkipped += 1;
+          failed.push(label);
+          series.push(failedSeries(metric, view));
+          continue;
+        }
+        const documents = await withDeadline(
+          runAggregate(clientManager, key, metric, pipeline, Math.min(MAX_QUERY_MS, Math.max(MIN_QUERY_MS, remaining))),
+          remaining
+        );
         const rows = readRows(metric, documents, queried, maxRows, notes);
         if (tooGranular(metric, rows)) {
           notes.push(
@@ -257,10 +284,12 @@ export async function collectRawSnapshot(
         notes.push(`${label}: ${describeError(error)}`);
         failed.push(label);
         series.push(failedSeries(metric, view));
-        if (isConnectionError(error)) unreachable = true;
+        if (isBudgetTimeout(error)) exhausted = true;
+        else if (isConnectionError(error)) unreachable = true;
       }
     }
     if (notQueried > 0) notes.push(`${key}: ${UNREACHABLE_NOTE} (${notQueried} not queried)`);
+    if (budgetSkipped > 0) notes.push(`${key}: ${BUDGET_NOTE} (${budgetSkipped} not queried)`);
   }
   const period = { from: periodFrom, to: periodTo < periodFrom ? periodFrom : periodTo };
   series.sort(compareSeries);

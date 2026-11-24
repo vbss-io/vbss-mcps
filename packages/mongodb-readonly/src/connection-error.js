@@ -3,6 +3,10 @@ const CONNECTION_NAMES = new Set([
   "MongoNetworkTimeoutError",
   "MongoServerSelectionError",
   "MongoTopologyClosedError",
+  "MongoNotConnectedError",
+  "MongoPoolClearedError",
+  "MongoPoolClosedError",
+  "MongoServerClosedError",
 ]);
 const CONNECTION_LABELS = new Set(["HandshakeError", "ResetPool"]);
 const CONNECTION_CODES = new Set([
@@ -17,6 +21,13 @@ const CONNECTION_CODES = new Set([
   "EHOSTUNREACH",
   "ENETUNREACH",
   "EPIPE",
+  "ENODATA",
+  "EREFUSED",
+  "EBADRESP",
+  "ECANCELLED",
+  "EFORMERR",
+  "ENOTIMP",
+  "EOF",
 ]);
 const TLS_CODE = /^(ERR_SSL_[A-Z0-9_]{1,80}|ERR_TLS_[A-Z0-9_]{1,80}|CERT_[A-Z_]{1,60}|[A-Z_]{1,40}_CERT[A-Z_]{0,40})$/;
 const MAX_DEPTH = 3;

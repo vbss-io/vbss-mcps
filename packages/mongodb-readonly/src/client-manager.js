@@ -21,11 +21,17 @@ export async function createClient(config, ClientClass = MongoClient) {
   return client;
 }
 
+const UNREACHABLE_COOLDOWN_MS = 15000;
+
 export class ClientManager {
-  constructor({ clientFactory = createClient } = {}) {
+  constructor({ clientFactory = createClient, unreachableCooldownMs = UNREACHABLE_COOLDOWN_MS, clock = Date.now } = {}) {
     this.configs = new Map();
     this.clients = new Map();
+    this.pending = new Map();
+    this.unreachable = new Map();
     this.clientFactory = clientFactory;
+    this.unreachableCooldownMs = unreachableCooldownMs;
+    this.clock = clock;
   }
 
   initialize(organizations) {
@@ -49,9 +55,38 @@ export class ClientManager {
       return this.clients.get(orgKey);
     }
     const config = this.getOrgConfig(orgKey);
-    const client = await this.clientFactory(config);
-    this.clients.set(orgKey, client);
-    return client;
+    const recent = this.unreachable.get(orgKey);
+    if (recent && this.clock() - recent.at < this.unreachableCooldownMs) throw recent.error;
+    if (!this.pending.has(orgKey)) this.pending.set(orgKey, this.connect(orgKey, config));
+    return this.pending.get(orgKey);
+  }
+
+  async connect(orgKey, config) {
+    try {
+      const client = await this.clientFactory(config);
+      this.clients.set(orgKey, client);
+      this.unreachable.delete(orgKey);
+      return client;
+    } catch (error) {
+      this.markUnreachable(orgKey, error);
+      throw error;
+    } finally {
+      this.pending.delete(orgKey);
+    }
+  }
+
+  markUnreachable(orgKey, error) {
+    if (isConnectionError(error)) this.unreachable.set(orgKey, { error, at: this.clock() });
+  }
+
+  discard(orgKey, error) {
+    const client = this.clients.get(orgKey);
+    this.markUnreachable(orgKey, error);
+    if (!client || !isConnectionError(error)) return;
+    this.clients.delete(orgKey);
+    Promise.resolve()
+      .then(() => client.close())
+      .catch(() => {});
   }
 
   getDatabase(orgKey, database) {
@@ -82,6 +117,7 @@ export class ClientManager {
       await client.db("admin").command({ ping: 1 });
       return { connected: true };
     } catch (error) {
+      this.discard(orgKey, error);
       return { connected: false, error: messageOf(error), ...(isConnectionError(error) && { unreachable: true }) };
     }
   }

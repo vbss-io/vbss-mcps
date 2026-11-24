@@ -1,13 +1,17 @@
 import { buildDistinctPipeline, buildLatestPipeline, buildNonDatePipeline, NON_DATE_LIMIT, metricKey, overriddenDimensions, overriddenMatch } from "./metrics.js";
+import { isConnectionError } from "./connection-error.js";
 import { addDays, parseRange, todayIn } from "./period.js";
 import { readNumber } from "./safe-values.js";
 import { harden } from "./harden.js";
 import { collectRawSnapshot } from "./raw-snapshot.js";
-import { CONTRACT_VERSION, describeError, granularNote, guard, metricOrgs, runAggregate } from "./source-common.js";
+import { BudgetTimeoutError, CONTRACT_VERSION, isBudgetTimeout, describeError, granularNote, guard, metricOrgs, runAggregate, withDeadline } from "./source-common.js";
 
 export { CONTRACT_VERSION };
 
 const HEALTH_MAX_TIME_MS = 15000;
+const HEALTH_BUDGET_MS = 100000;
+const CONNECTION_SKIP = "skipped: connection failed";
+const BUDGET_SKIP = "skipped: time budget exhausted";
 const HEALTH_WINDOW_DAYS = 90;
 const MIN_YEAR = 2000;
 const MAX_YEAR = 2100;
@@ -32,25 +36,31 @@ function toCount(value) {
   return Number.isInteger(number) && number >= 0 ? number : null;
 }
 
-async function latestMonth(clientManager, orgKey, config, metric, window, timezone) {
+function bounded(clientManager, orgKey, metric, pipeline, deadline) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return Promise.reject(new BudgetTimeoutError());
+  return withDeadline(runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS), remaining);
+}
+
+async function latestMonth(clientManager, orgKey, config, metric, window, timezone, deadline) {
   const pipeline = buildLatestPipeline(metric, window, timezone);
   guard(config, metric, pipeline);
-  const rows = await runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS);
+  const rows = await bounded(clientManager, orgKey, metric, pipeline, deadline);
   const iso = rows.length === 0 ? null : toIso(rows[0].value);
   return iso === null ? null : todayIn(new Date(iso), timezone).slice(0, 7);
 }
 
-async function distinctCombinations(clientManager, orgKey, config, metric, window, timezone) {
+async function distinctCombinations(clientManager, orgKey, config, metric, window, timezone, deadline) {
   const pipeline = buildDistinctPipeline(metric, window, timezone);
   guard(config, metric, pipeline);
-  const rows = await runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS);
+  const rows = await bounded(clientManager, orgKey, metric, pipeline, deadline);
   return rows.length === 0 ? 0 : toCount(rows[0].distinct);
 }
 
-async function nonDateDocuments(clientManager, orgKey, config, metric, window) {
+async function nonDateDocuments(clientManager, orgKey, config, metric, window, deadline) {
   const pipeline = buildNonDatePipeline(metric, window);
   guard(config, metric, pipeline);
-  const rows = await runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS);
+  const rows = await bounded(clientManager, orgKey, metric, pipeline, deadline);
   return rows.length === 0 ? 0 : toCount(rows[0].nonDate);
 }
 
@@ -59,15 +69,16 @@ function nonDateProblem(count) {
   return `dateField is not stored as a date in ${amount} documents; those are ignored`;
 }
 
-async function checkMetric(clientManager, orgKey, config, metric, window, timezone) {
+async function checkMetric(clientManager, orgKey, config, metric, window, timezone, deadline) {
   const prefix = `${orgKey}.${metricKey(metric)}`;
   const facts = {};
   const problems = [];
   let latest = null;
+  let stop = null;
   try {
-    latest = await latestMonth(clientManager, orgKey, config, metric, window, timezone);
+    latest = await latestMonth(clientManager, orgKey, config, metric, window, timezone, deadline);
     if (metric.dimensions.length > 0) {
-      const distinct = await distinctCombinations(clientManager, orgKey, config, metric, window, timezone);
+      const distinct = await distinctCombinations(clientManager, orgKey, config, metric, window, timezone, deadline);
       if (distinct === null) {
         facts[`${prefix}.dimensionsOk`] = null;
         problems.push(`${orgKey}/${metricKey(metric)}: ${UNREADABLE_COUNT}`);
@@ -80,7 +91,7 @@ async function checkMetric(clientManager, orgKey, config, metric, window, timezo
         }
       }
     }
-    const nonDate = await nonDateDocuments(clientManager, orgKey, config, metric, window);
+    const nonDate = await nonDateDocuments(clientManager, orgKey, config, metric, window, deadline);
     if (nonDate === null) {
       facts[`${prefix}.nonDateDocuments`] = null;
       problems.push(`${orgKey}/${metricKey(metric)}: ${UNREADABLE_COUNT}`);
@@ -95,11 +106,13 @@ async function checkMetric(clientManager, orgKey, config, metric, window, timezo
     facts[`${prefix}.ok`] = false;
     facts[`${prefix}.error`] = describeError(error);
     problems.push(`${orgKey}/${metricKey(metric)}: ${describeError(error)}`);
+    if (isBudgetTimeout(error)) stop = BUDGET_SKIP;
+    else if (isConnectionError(error)) stop = CONNECTION_SKIP;
   }
-  return { facts, problems, latest };
+  return { facts, problems, latest, stop };
 }
 
-export async function collectSourceHealth(clientManager, now = new Date(), timezone = "UTC") {
+export async function collectSourceHealth(clientManager, now = new Date(), timezone = "UTC", { budgetMs = HEALTH_BUDGET_MS } = {}) {
   const details = {};
   const problems = [];
   const today = todayIn(now, timezone);
@@ -127,14 +140,22 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
       problems.push(`${key}: connection failed (${failure})`);
       for (const metric of config.metrics) {
         details[`${key}.${metricKey(metric)}.ok`] = false;
-        details[`${key}.${metricKey(metric)}.error`] = "skipped: connection failed";
+        details[`${key}.${metricKey(metric)}.error`] = CONNECTION_SKIP;
       }
       continue;
     }
+    let stopReason = null;
+    const deadline = Date.now() + budgetMs;
     for (const metric of config.metrics) {
-      const result = await checkMetric(clientManager, key, config, metric, window, timezone);
+      if (stopReason !== null) {
+        details[`${key}.${metricKey(metric)}.ok`] = false;
+        details[`${key}.${metricKey(metric)}.error`] = stopReason;
+        continue;
+      }
+      const result = await checkMetric(clientManager, key, config, metric, window, timezone, deadline);
       Object.assign(details, result.facts);
       problems.push(...result.problems);
+      stopReason = result.stop;
       if (result.latest && (latest === null || result.latest > latest)) latest = result.latest;
     }
   }

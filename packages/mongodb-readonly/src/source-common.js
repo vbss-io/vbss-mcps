@@ -17,6 +17,29 @@ const GENERIC_FAILURE = "aggregation failed";
 
 export class GuardError extends Error {}
 
+const budgetErrors = new WeakSet();
+
+export class BudgetTimeoutError extends Error {
+  constructor() {
+    super("budget timeout");
+    this.name = "BudgetTimeoutError";
+    budgetErrors.add(this);
+  }
+}
+
+export function isBudgetTimeout(error) {
+  return budgetErrors.has(error);
+}
+
+export function withDeadline(work, ms) {
+  let timer;
+  const expiry = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new BudgetTimeoutError()), ms);
+  });
+  work.catch(() => {});
+  return Promise.race([work, expiry]).finally(() => clearTimeout(timer));
+}
+
 export function guard(config, metric, pipeline) {
   try {
     guardMetric(config, metric, pipeline);
