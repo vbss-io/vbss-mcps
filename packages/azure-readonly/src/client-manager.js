@@ -5,11 +5,37 @@ import { CostManagementClient } from "@azure/arm-costmanagement";
 import { SubscriptionClient } from "@azure/arm-subscriptions";
 import { MonitorClient } from "@azure/arm-monitor";
 import { classifyError, InputError } from "./errors.js";
+import { combineSignals, currentScope, raceAbort, scopedCall } from "./deadline.js";
 import { createRestClient } from "./rest.js";
+
+const TOKEN_SKEW_MS = 120000;
+
+export function cachingCredential(inner, { now = () => Date.now() } = {}) {
+  const cache = new Map();
+  const inflight = new Map();
+  const fetchToken = inner.getToken.bind(inner);
+  inner.getToken = (scopes, options) => {
+    const key = [].concat(scopes).join(" ");
+    const cached = cache.get(key);
+    if (cached && cached.expiresOnTimestamp - TOKEN_SKEW_MS > now()) return Promise.resolve(cached);
+    if (!inflight.has(key)) {
+      const pending = Promise.resolve()
+        .then(() => fetchToken(scopes, options))
+        .then((token) => {
+          if (token && typeof token.expiresOnTimestamp === "number") cache.set(key, token);
+          return token;
+        })
+        .finally(() => inflight.delete(key));
+      inflight.set(key, pending);
+    }
+    return raceAbort(inflight.get(key), currentScope()?.signal);
+  };
+  return inner;
+}
 
 export function createCredential(config) {
   if (config.authMode === "cli") {
-    return new AzureCliCredential(config.tenantId ? { tenantId: config.tenantId } : undefined);
+    return cachingCredential(new AzureCliCredential(config.tenantId ? { tenantId: config.tenantId } : undefined));
   }
   return new ClientSecretCredential(
     config.tenantId,
@@ -18,9 +44,21 @@ export function createCredential(config) {
   );
 }
 
-export const SDK_OPTIONS = { retryOptions: { maxRetries: 0 } };
+const callScopePolicy = {
+  name: "vbssCallScope",
+  sendRequest: (request, next) =>
+    scopedCall((signal) => {
+      if (signal) request.abortSignal = combineSignals(request.abortSignal, signal);
+      return next(request);
+    }),
+};
 
-export function createClients(config, { credential = createCredential(config), ...extra } = {}) {
+export const SDK_OPTIONS = {
+  retryOptions: { maxRetries: 0 },
+  additionalPolicies: [{ policy: callScopePolicy, position: "perRetry" }],
+};
+
+export function createClients(config, { credential = createCredential(config), fetchImpl, ...extra } = {}) {
   const options = { ...SDK_OPTIONS, ...extra };
   return {
     credential,
@@ -30,7 +68,7 @@ export function createClients(config, { credential = createCredential(config), .
     costManagement: new CostManagementClient(credential, options),
     subscriptions: new SubscriptionClient(credential, options),
     monitor: new MonitorClient(credential, config.subscriptionId, options),
-    rest: createRestClient({ credential }),
+    rest: createRestClient({ credential, ...(fetchImpl ? { fetchImpl } : {}) }),
   };
 }
 

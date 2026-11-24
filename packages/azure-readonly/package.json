@@ -1,6 +1,6 @@
 {
   "name": "@vbss-ai/mcp-azure-readonly",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
   "description": "Read-only multi-org Azure MCP server for resource inventory, costs, and metrics",
   "keywords": [

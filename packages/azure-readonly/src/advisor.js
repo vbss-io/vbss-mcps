@@ -65,6 +65,18 @@ function unknownSeries(ctx, metric, dimensionName, values) {
   );
 }
 
+export function unknownAdvisorSeries(ctx) {
+  if (!ctx.clients.resourceGraph) return [];
+  if (!currentWindow(ctx.fromDate, ctx.toDate, ctx.now).includesToday) return [];
+  return unknownSeries(ctx, "advisor_recommendations", "category", ADVISOR_CATEGORIES);
+}
+
+export function unknownResourceHealthSeries(ctx) {
+  if (!ctx.clients.resourceGraph) return [];
+  if (!currentWindow(ctx.fromDate, ctx.toDate, ctx.now).includesToday) return [];
+  return unknownSeries(ctx, "resource_health_resources", "state", HEALTH_STATES);
+}
+
 export async function collectAdvisor(ctx) {
   if (!ctx.clients.resourceGraph) return { series: [], notes: [] };
   if (!currentWindow(ctx.fromDate, ctx.toDate, ctx.now).includesToday) return { series: [], notes: [] };

@@ -1,10 +1,10 @@
 import { createBudget, createGate, createPacing } from "./cost-gate.js";
-import { collectAdvisor, collectResourceHealth } from "./advisor.js";
+import { collectAdvisor, collectResourceHealth, unknownAdvisorSeries, unknownResourceHealthSeries } from "./advisor.js";
 import { collectAiUsage } from "./ai.js";
 import { collectCredit } from "./credit.js";
 import { describeFailure, failureNote } from "./errors.js";
-import { collectForecast, FORECAST_API_VERSION } from "./forecast.js";
-import { collectSecrets, KEYVAULT_API_VERSION } from "./keyvault.js";
+import { collectForecast, FORECAST_API_VERSION, unknownForecastSeries } from "./forecast.js";
+import { collectSecrets, KEYVAULT_API_VERSION, unknownSecretSeries } from "./keyvault.js";
 import { listMetricNames } from "./metrics.js";
 import { collectQuotas } from "./quotas.js";
 import { resolveResources } from "./resources.js";
@@ -14,15 +14,17 @@ import { collectVmMetrics } from "./vm.js";
 
 const COLLECTORS = [
   ["cost by tag", collectCostByTag],
-  ["cost forecast", collectForecast],
+  ["cost forecast", collectForecast, unknownForecastSeries],
   ["credit", collectCredit],
   ["ai usage", collectAiUsage],
   ["vm metrics", collectVmMetrics],
-  ["advisor", collectAdvisor],
-  ["resource health", collectResourceHealth],
+  ["advisor", collectAdvisor, unknownAdvisorSeries],
+  ["resource health", collectResourceHealth, unknownResourceHealthSeries],
   ["quotas", collectQuotas],
-  ["secrets", collectSecrets],
+  ["secrets", collectSecrets, unknownSecretSeries],
 ];
+
+export const COLLECTOR_COUNT = COLLECTORS.length;
 
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -107,19 +109,25 @@ export function buildContext(clientManager, { org, subscriptionId, fromDate, toD
   };
 }
 
-export async function runCollectors(ctx) {
-  const series = [];
-  const notes = [];
-  for (const [name, collector] of COLLECTORS) {
-    try {
-      const result = await collector(ctx);
-      series.push(...result.series);
-      notes.push(...result.notes);
-    } catch (error) {
-      notes.push(failureNote(ctx.label, name, describeFailure(error, "resourceGraph", { resource: name })));
-    }
-  }
-  return { series, notes };
+export function abandonedSeries(ctx, index) {
+  return COLLECTORS[index][2]?.(ctx) ?? [];
+}
+
+export async function runCollectors(ctx, onResult = () => {}) {
+  const results = await Promise.all(
+    COLLECTORS.map(async ([name, collector], index) => {
+      let result;
+      try {
+        const collected = await collector(ctx);
+        result = { series: collected.series, notes: collected.notes };
+      } catch (error) {
+        result = { series: [], notes: [failureNote(ctx.label, name, describeFailure(error, "resourceGraph", { resource: name }))] };
+      }
+      onResult(index, result);
+      return result;
+    })
+  );
+  return { series: results.flatMap((result) => result.series), notes: results.flatMap((result) => result.notes) };
 }
 
 class BlamedError extends Error {
@@ -166,17 +174,34 @@ async function firstLocation(ctx) {
   return null;
 }
 
-export async function probeFeatures(ctx) {
-  const facts = {};
+export const SKIPPED_BUDGET = "skipped: time budget exhausted";
+
+export function featureKeys(org, subscriptionId, config) {
+  const prefix = `${org}.${subscriptionId}`;
+  const keys = ["forecast", "metrics", "advisor", "resourceHealth", "quotas"].map((name) => ({ key: `${prefix}.feature.${name}` }));
+  if (subscriptionId === config.subscriptionId) {
+    const vaults = config.keyVaults ?? [];
+    if (vaults.length === 0) {
+      keys.push({ key: `${prefix}.feature.keyvault`, value: `off: AZURE_${org.toUpperCase()}_KEYVAULTS not set` });
+    }
+    for (const vault of vaults) keys.push({ key: `${prefix}.feature.keyvault.${vault}` });
+  }
+  return keys;
+}
+
+export async function probeFeatures(ctx, sink = null) {
   const prefix = ctx.label.replace("/", ".");
   const { rest, resourceGraph, monitor } = ctx.clients;
   const off = (reason) => `off: ${reason}`;
+  const jobs = [];
+  const add = (name, feature, run) =>
+    jobs.push({ key: `${prefix}.feature.${name}`, run: (facts) => probe(facts, prefix, name, feature, run) });
 
-  await probe(facts, prefix, "forecast", "cost", async () => {
+  add("forecast", "cost", async () => {
     if (!rest) return off("rest client unavailable");
     const month = ctx.todayKey.slice(0, 7);
     const url = `https://management.azure.com/subscriptions/${ctx.subscriptionId}/providers/Microsoft.CostManagement/forecast?api-version=${FORECAST_API_VERSION}`;
-    const response = await ctx.gate.run(1, () => rest.post(
+    const response = await ctx.gate.once(1, () => rest.post(
       url,
       {
         type: "ActualCost",
@@ -189,7 +214,7 @@ export async function probeFeatures(ctx) {
     return response.body === null ? "unavailable: no forecast data" : "available";
   });
 
-  await probe(facts, prefix, "metrics", "metrics", async () => {
+  add("metrics", "metrics", async () => {
     if (!monitor) return off("monitor client unavailable");
     const resource = await firstResource(ctx);
     if (!resource) return off("no vm or ai resources found");
@@ -202,10 +227,10 @@ export async function probeFeatures(ctx) {
     await ctx.gate.retry(() => resourceGraph.resources({ subscriptions: [ctx.subscriptionId], query: `${query} | take 1`, options: { top: 1 } }));
     return "available";
   };
-  await probe(facts, prefix, "advisor", "resourceGraph", graphProbe("advisorresources"));
-  await probe(facts, prefix, "resourceHealth", "resourceGraph", graphProbe("healthresources"));
+  add("advisor", "resourceGraph", graphProbe("advisorresources"));
+  add("resourceHealth", "resourceGraph", graphProbe("healthresources"));
 
-  await probe(facts, prefix, "quotas", "quotas", async () => {
+  add("quotas", "quotas", async () => {
     if (!rest) return off("rest client unavailable");
     const found = await firstLocation(ctx);
     if (!found) return off("no located vm or ai resources found");
@@ -221,10 +246,15 @@ export async function probeFeatures(ctx) {
   if (ctx.isPrimary) {
     const vaults = ctx.config.keyVaults ?? [];
     if (vaults.length === 0) {
-      facts[`${prefix}.feature.keyvault`] = off(`AZURE_${ctx.org.toUpperCase()}_KEYVAULTS not set`);
+      jobs.push({
+        key: `${prefix}.feature.keyvault`,
+        run: async (facts) => {
+          facts[`${prefix}.feature.keyvault`] = off(`AZURE_${ctx.org.toUpperCase()}_KEYVAULTS not set`);
+        },
+      });
     }
     for (const vault of vaults) {
-      await probe(facts, prefix, `keyvault.${vault}`, "keyvault", async () => {
+      add(`keyvault.${vault}`, "keyvault", async () => {
         if (!rest) return off("rest client unavailable");
         await rest.get(`https://${vault}.vault.azure.net/secrets?api-version=${KEYVAULT_API_VERSION}&maxresults=1`, {
           resource: "keyvault"
@@ -233,5 +263,13 @@ export async function probeFeatures(ctx) {
       });
     }
   }
-  return facts;
+  const parts = await Promise.all(
+    jobs.map(async (job) => {
+      const facts = {};
+      await job.run(facts);
+      sink?.done.set(job.key, facts);
+      return facts;
+    })
+  );
+  return Object.assign({}, ...parts);
 }

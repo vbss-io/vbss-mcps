@@ -1,3 +1,4 @@
+import { currentScope, raceAbort } from "./deadline.js";
 import { AzureRestError } from "./errors.js";
 
 export const QPU_LIMIT = 12;
@@ -31,9 +32,12 @@ export function createBudget(pacing, maxSleepMs = MAX_SLEEP_MS) {
   const budget = {
     slept: 0,
     async sleep(ms) {
-      if (budget.slept + ms > maxSleepMs) throw new AzureRestError("throttled", 429);
+      const scope = currentScope();
+      if (budget.slept + ms > maxSleepMs || (scope !== null && ms > scope.remainingMs())) {
+        throw new AzureRestError("throttled", 429);
+      }
       budget.slept += ms;
-      await pacing.sleep(ms);
+      await raceAbort(pacing.sleep(ms), scope?.signal);
     },
   };
   return budget;
@@ -85,6 +89,10 @@ export function createGate(pacing, tenantKey, budget) {
     },
     async run(qpu, fn) {
       return attempts(budget, fn, () => gate.acquire(qpu));
+    },
+    async once(qpu, fn) {
+      await gate.acquire(qpu);
+      return fn();
     },
     async retry(fn) {
       return attempts(budget, fn, async () => {});

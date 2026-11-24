@@ -100,6 +100,17 @@ export async function computeMonthEndForecast(ctx) {
   return outcome;
 }
 
+export function unknownForecastSeries(ctx) {
+  if (!ctx.clients.rest && !ctx.clients.costManagement) return [];
+  if (!currentWindow(ctx.fromDate, ctx.toDate, ctx.now).includesToday) return [];
+  const bounds = monthBounds(ctx.todayKey);
+  return [
+    makeSeries("cost_forecast_month_end", "unknown", { organization: ctx.org, subscriptionId: ctx.subscriptionId, method: "run-rate" }, [
+      { from: bounds.start, to: bounds.end, value: null, completeness: "unknown" },
+    ]),
+  ];
+}
+
 export async function collectForecast(ctx) {
   if (!ctx.clients.rest && !ctx.clients.costManagement) return { series: [], notes: [] };
   const { includesToday } = currentWindow(ctx.fromDate, ctx.toDate, ctx.now);

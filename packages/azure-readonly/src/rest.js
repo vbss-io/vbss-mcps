@@ -1,3 +1,4 @@
+import { combineSignals, scopedCall } from "./deadline.js";
 import { AzureRestError, classifyStatus } from "./errors.js";
 
 export const MANAGEMENT_AUDIENCE = "https://management.azure.com/.default";
@@ -53,14 +54,20 @@ function sameCollection(link, first) {
   }
 }
 
+function scopedFetch(fetchImpl) {
+  return (url, init) =>
+    scopedCall((signal) => fetchImpl(url, signal ? { ...init, signal: combineSignals(init?.signal, signal) } : init));
+}
+
 export function createRestClient({
   credential,
-  fetchImpl = globalThis.fetch,
+  fetchImpl: rawFetch = globalThis.fetch,
   sleep = defaultSleep,
   maxRetries = 3,
   now = () => Date.now(),
 }) {
   const tokens = new Map();
+  const fetchImpl = scopedFetch(rawFetch);
 
   async function tokenFor(audience) {
     const cached = tokens.get(audience);

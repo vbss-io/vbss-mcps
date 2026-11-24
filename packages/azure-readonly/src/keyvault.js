@@ -41,6 +41,15 @@ export function expiringWithin(secrets, days) {
   return secrets.filter((secret) => secret.enabled && secret.daysToExpiry !== null && secret.daysToExpiry <= days);
 }
 
+export function unknownSecretSeries(ctx) {
+  const vaults = ctx.config.keyVaults ?? [];
+  if (!ctx.isPrimary || vaults.length === 0 || !ctx.clients.rest) return [];
+  if (!currentWindow(ctx.fromDate, ctx.toDate, ctx.now).includesToday) return [];
+  return vaults.map((vault) =>
+    makeSeries("secrets_expiring_30d", "count", { organization: ctx.org, vault }, [dayPoint(ctx.todayKey, null, "unknown")])
+  );
+}
+
 export async function collectSecrets(ctx) {
   const vaults = ctx.config.keyVaults ?? [];
   if (!ctx.isPrimary || vaults.length === 0 || !ctx.clients.rest) return { series: [], notes: [] };

@@ -37,6 +37,7 @@ export function classifyStatus(status, resource) {
 
 export function classifyError(error, { resource = "azure" } = {}) {
   if (error instanceof AzureRestError) return error.errorClass;
+  if (error?.name === "TimeBudgetError") return "time budget exhausted";
   const status = error?.statusCode ?? error?.status;
   if (typeof status === "number") return classifyStatus(status, resource);
   const message = String(error?.message ?? error ?? "");

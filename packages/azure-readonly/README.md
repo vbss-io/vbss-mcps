@@ -221,7 +221,7 @@ Cota do tenant: 12 QPU por 10 s, 60 por minuto e 600 por hora. Um QPU é um mês
 - As tools de passagem de custo (`query_costs`, `get_cost_by_*`, `get_daily_costs`) e as demais chamadas do SDK usam o mesmo gate, cada chamada com seu próprio orçamento de 90 s
 - Consultas de custo de mais de 12 meses (`get_cost_breakdown`, snapshot e crédito; `query_costs` segue passagem pura e a API recusa) são divididas em janelas de até 12 meses, em sequência e paceadas pelo gate; as linhas são unidas
 - Retry de 429 e 5xx até 3 tentativas, respeitando `Retry-After` (teto 60 s); o POST de forecast não faz retry interno no cliente REST, o gate faz
-- Teto de 90 s de espera por snapshot (pacing e retries somados, inclusive os do cliente REST); passou disso, o item vira `null` com `unknown` e a nota `throttled`
+- Teto de 90 s de espera por snapshot (pacing e retries somados, inclusive os do cliente REST); passou disso, o item vira `null` com `unknown` e a nota `throttled`. Esse teto de espera convive com o prazo de 90 s da chamada (próxima seção): vale o que vier primeiro
 - A decisão de fallback das colunas ricas (`CostUSD`, `Cost`, `CostInBillingCurrency`) é lembrada por subscription no processo: depois da primeira rejeição da oferta Sponsorship, só `PreTaxCost` é pedido
 - Forecast sem dados (204 ou vazio) também é lembrado no processo e vai direto ao run-rate
 - Consumo do crédito sai dos totais mensais: meses fechados há mais de 3 dias ficam em cache no dia, o mês corrente e o início/fim parciais reaproveitam a consulta principal do snapshot ou geram uma consulta de 1 QPU
@@ -240,6 +240,18 @@ Contagem para uma config de exemplo (2 orgs no mesmo tenant, crédito em uma del
 | Total, snapshots seguintes | 7 | 7 |
 
 Total 17 QPU no primeiro snapshot (15 consultas e 2 POSTs) e 14 nos seguintes; como o balde é de 12 por 10 s, há uma pausa de até 10 s, bem abaixo do teto de 90 s e longe dos 600 por hora (um snapshot por hora gasta 14 a 17). O `source_health` gasta 2 QPU por subscription (consulta mínima do mês e sonda do forecast).
+
+### Prazo e concorrência por chamada (`source_health` e `source_snapshot`)
+
+O Hub corta qualquer `tools/call` em 120 s, então cada chamada tem um prazo único e as chamadas independentes ao Azure rodam em paralelo. As constantes ficam em `src/deadline.js`.
+
+- Prazo: `source_snapshot` 90 s e `source_health` 30 s, contados do início da chamada. Passou do prazo, o que falta é abandonado, as requisições em voo são abortadas (`AbortController`, nada continua rodando) e o resultado sai com o que já terminou
+- Concorrência: no máximo 4 requisições ao Azure em voo por chamada (SDK e cliente REST passam pelo mesmo limitador), e as subscriptions, os coletores e as sondas de feature andam em paralelo dentro desse limite. O balde de 12 QPU por 10 s do Cost Management continua valendo por tenant
+- O 429 nunca dorme além do prazo restante: um `Retry-After` (ou o pacing do gate) maior que o tempo que sobra interrompe na hora, o item vira `null` com `unknown` e a nota `throttled`
+- Token do `az` (`AUTH_MODE=cli`) fica em cache em memória até 2 min antes de expirar, e chamadas simultâneas dividem a mesma busca. Sem isso cada requisição disparava um processo `az`
+- Abandonado por prazo: valores `null` com `completeness: unknown`, nunca 0. As séries de forma fixa (custo por subscription, forecast, Advisor, Resource Health, segredos) saem como pontos `unknown`; as demais (VM, IA, quotas, crédito, tag) não saem. Uma nota por org, só com a classe: `<org>: time budget exhausted (N not collected)`, onde N conta custo e coletores que não terminaram
+- `source_health` continua leve: autenticação, estado da subscription e sondas de permissão. A consulta mínima de custo e a sonda do forecast fazem uma tentativa só (sem retry e sem espera): com 429 saem como `costQueryOk: false` / `costError: throttled` e `unavailable: throttled`, sem entrar em `problems`. O que o prazo cortar vira `skipped: time budget exhausted` (`costQueryOk` e `authOk` ficam `null` quando nem a autenticação terminou, e aí `ok` é `false`, `credential.state` é `unknown` e `problems` traz a nota da org). Feature pulada não é problema
+- Conteúdo igual com o Azure respondendo a tempo: a saída do caminho feliz é idêntica à da versão anterior para as mesmas respostas (teste diferencial contra a saída gravada da `main`, com camada HTTP falsa)
 
 ### Saídas sem texto do Azure
 
