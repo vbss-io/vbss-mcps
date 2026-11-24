@@ -4,12 +4,11 @@ import { addDays, parseRange, todayIn } from "./period.js";
 import { readNumber } from "./safe-values.js";
 import { harden } from "./harden.js";
 import { collectRawSnapshot } from "./raw-snapshot.js";
-import { BudgetTimeoutError, CONTRACT_VERSION, isBudgetTimeout, describeError, granularNote, guard, metricOrgs, runAggregate, withDeadline } from "./source-common.js";
+import { BudgetTimeoutError, CONTRACT_VERSION, ORG_BUDGET_MS, isBudgetTimeout, describeError, granularNote, guard, metricOrgs, runAggregate, withDeadline } from "./source-common.js";
 
 export { CONTRACT_VERSION };
 
 const HEALTH_MAX_TIME_MS = 15000;
-const HEALTH_BUDGET_MS = 100000;
 const CONNECTION_SKIP = "skipped: connection failed";
 const BUDGET_SKIP = "skipped: time budget exhausted";
 const HEALTH_WINDOW_DAYS = 90;
@@ -112,7 +111,7 @@ async function checkMetric(clientManager, orgKey, config, metric, window, timezo
   return { facts, problems, latest, stop };
 }
 
-export async function collectSourceHealth(clientManager, now = new Date(), timezone = "UTC", { budgetMs = HEALTH_BUDGET_MS } = {}) {
+export async function collectSourceHealth(clientManager, now = new Date(), timezone = "UTC", { budgetMs = ORG_BUDGET_MS } = {}) {
   const details = {};
   const problems = [];
   const today = todayIn(now, timezone);

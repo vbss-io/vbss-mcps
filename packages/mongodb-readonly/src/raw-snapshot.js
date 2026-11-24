@@ -4,6 +4,7 @@ import { buildMetricPipeline, metricKey } from "./metrics.js";
 import { addDays, buildWindows, isPartial, monthEnd, monthStart, parseRange, todayIn } from "./period.js";
 import {
   CONTRACT_VERSION,
+  ORG_BUDGET_MS,
   describeErrorRaw as describeError,
   granularNote,
   guard,
@@ -20,7 +21,6 @@ const WITHHELD_NOTE = "current month withheld until it closes";
 const UNREACHABLE_NOTE = "network error";
 const NO_DATA_NOTE = "no publishable data for this period";
 const BUDGET_NOTE = "time budget exhausted";
-const SNAPSHOT_BUDGET_MS = 100000;
 const MAX_QUERY_MS = 60000;
 const MIN_QUERY_MS = 1000;
 
@@ -210,7 +210,7 @@ function compareSeries(a, b) {
 export async function collectRawSnapshot(
   clientManager,
   { from, to },
-  { now = new Date(), timezone = "UTC", maxRows = 1000, budgetMs = SNAPSHOT_BUDGET_MS } = {}
+  { now = new Date(), timezone = "UTC", maxRows = 1000, budgetMs = ORG_BUDGET_MS } = {}
 ) {
   const range = parseRange(from, to);
   const today = todayIn(now, timezone);

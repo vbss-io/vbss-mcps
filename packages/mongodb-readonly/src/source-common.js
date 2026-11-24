@@ -2,6 +2,7 @@ import { guardMetric } from "./metrics.js";
 
 export const CONTRACT_VERSION = 1;
 
+export const ORG_BUDGET_MS = 75000;
 const MAX_TIME_MS = 60000;
 const MAX_ERROR_CODE = 99999;
 const TIMEOUT_PATTERN = /timed out|timeout|MaxTimeMSExpired/i;
