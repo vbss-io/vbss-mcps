@@ -15,7 +15,8 @@ const UNREADABLE_COUNT = "unrecognized response shape (health count)";
 const AUTH_FAILURE_PATTERN = /authentication failed|AuthenticationFailed/i;
 const TIMEOUT_PATTERN = /timed out|timeout|MaxTimeMSExpired/i;
 
-function connectionClass(message) {
+function connectionClass(message, unreachable) {
+  if (unreachable === true) return "network error";
   if (AUTH_FAILURE_PATTERN.test(message)) return "authentication failed";
   return TIMEOUT_PATTERN.test(message) ? "timeout" : "network error";
 }
@@ -121,7 +122,7 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
     if (!config.allowlist) problems.push(`${key}: no allowlist: metrics may read any database`);
     if (status.connected !== true) {
       allConnected = false;
-      const failure = connectionClass(typeof status.error === "string" ? status.error : "");
+      const failure = connectionClass(typeof status.error === "string" ? status.error : "", status.unreachable);
       if (failure === "authentication failed") authFailed = true;
       problems.push(`${key}: connection failed (${failure})`);
       for (const metric of config.metrics) {

@@ -1,6 +1,6 @@
 {
   "name": "@vbss-ai/mcp-mongodb-readonly",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "description": "Read-only multi-org MongoDB MCP server compatible with MongoDB and Cosmos DB (MongoDB API)",
   "keywords": [

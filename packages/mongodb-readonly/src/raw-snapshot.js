@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isConnectionError } from "./connection-error.js";
 import { buildMetricPipeline, metricKey } from "./metrics.js";
 import { addDays, buildWindows, isPartial, monthEnd, monthStart, parseRange, todayIn } from "./period.js";
 import { CONTRACT_VERSION, describeErrorRaw as describeError, granularNote, guard, metricOrgs, runAggregate } from "./source-common.js";
@@ -7,6 +8,7 @@ const DIMENSION_TEXT_LIMIT = 64;
 const OTHER_GROUP = "(other)";
 const REAL_OTHER = "(other: value)";
 const WITHHELD_NOTE = "current month withheld until it closes";
+const UNREACHABLE_NOTE = "network error";
 const NO_DATA_NOTE = "no publishable data for this period";
 
 function toNumber(value) {
@@ -208,6 +210,8 @@ export async function collectRawSnapshot(
   let periodTo = range.toDay;
   let planned = false;
   for (const { key, config } of metricOrgs(clientManager)) {
+    let unreachable = false;
+    let notQueried = 0;
     for (const metric of config.metrics) {
       const label = `${key}/${metricKey(metric)}`;
       const plan = metricPlan(metric, range, today);
@@ -227,6 +231,12 @@ export async function collectRawSnapshot(
         const queryRange = { fromDay: plan.fromDay, toDay: queried[queried.length - 1].to };
         const pipeline = buildMetricPipeline(metric, queryRange, timezone, maxRows);
         guard(config, metric, pipeline);
+        if (unreachable) {
+          notQueried += 1;
+          failed.push(label);
+          series.push(failedSeries(metric, view));
+          continue;
+        }
         const documents = await runAggregate(clientManager, key, metric, pipeline);
         const rows = readRows(metric, documents, queried, maxRows, notes);
         if (tooGranular(metric, rows)) {
@@ -247,8 +257,10 @@ export async function collectRawSnapshot(
         notes.push(`${label}: ${describeError(error)}`);
         failed.push(label);
         series.push(failedSeries(metric, view));
+        if (isConnectionError(error)) unreachable = true;
       }
     }
+    if (notQueried > 0) notes.push(`${key}: ${UNREACHABLE_NOTE} (${notQueried} not queried)`);
   }
   const period = { from: periodFrom, to: periodTo < periodFrom ? periodFrom : periodTo };
   series.sort(compareSeries);
