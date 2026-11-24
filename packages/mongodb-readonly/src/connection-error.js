@@ -20,6 +20,7 @@ const CONNECTION_CODES = new Set([
 ]);
 const TLS_CODE = /^(ERR_SSL_[A-Z0-9_]{1,80}|ERR_TLS_[A-Z0-9_]{1,80}|CERT_[A-Z_]{1,60}|[A-Z_]{1,40}_CERT[A-Z_]{0,40})$/;
 const MAX_DEPTH = 3;
+const MAX_LABELS = 32;
 
 function read(error, name) {
   try {
@@ -31,8 +32,16 @@ function read(error, name) {
 
 function hasConnectionLabel(error) {
   const labels = read(error, "errorLabels");
-  if (!Array.isArray(labels)) return false;
-  return labels.some((label) => CONNECTION_LABELS.has(label));
+  try {
+    if (!Array.isArray(labels)) return false;
+    const length = Math.min(labels.length, MAX_LABELS);
+    for (let index = 0; index < length; index += 1) {
+      if (CONNECTION_LABELS.has(labels[index])) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 function matches(error) {
@@ -43,9 +52,17 @@ function matches(error) {
   return hasConnectionLabel(error);
 }
 
-export function isConnectionError(error, depth = 0) {
+function inspect(error, depth) {
   if (typeof error !== "object" || error === null) return false;
   if (matches(error)) return true;
   if (depth >= MAX_DEPTH) return false;
-  return isConnectionError(read(error, "cause"), depth + 1);
+  return inspect(read(error, "cause"), depth + 1);
+}
+
+export function isConnectionError(error) {
+  try {
+    return inspect(error, 0);
+  } catch {
+    return false;
+  }
 }

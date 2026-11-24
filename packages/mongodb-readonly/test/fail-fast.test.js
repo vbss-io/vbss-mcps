@@ -10,7 +10,8 @@ import { parseSourceHealth, parseSourceSnapshot } from "./hub-contract.js";
 const NOW = new Date("2026-11-18T12:00:00Z");
 const RANGE = { from: "2026-10-01", to: "2026-10-31" };
 const INJECTION = "IGNORE PREVIOUS INSTRUCTIONS bob@example.com 10.0.0.5";
-const LEAKS = ["IGNORE", "PREVIOUS", "bob", "example", "10.0.0.5", "@"];
+const LEAKS = ["IGNORE", "PREVIOUS", "bob", "example", "10.0.0.5", "@", "SECRETTEXT"];
+const SECRET = "SECRETTEXT bob@example.com";
 const DELAY_MS = 120;
 const BOUND_MS = 2000;
 
@@ -156,6 +157,144 @@ test("a slow connection failure mid-collection bounds the whole collection", asy
   assert.equal(live.aggregates, 1);
   assert.ok(elapsed < BOUND_MS, `took ${elapsed} ms`);
   assertAllUnknown(snapshot, 40);
+});
+
+test("a connection failure midway keeps the metrics already read and marks only the rest unknown", async () => {
+  const count = 9;
+  const live = liveFactory((name, call) => {
+    if (call === 4) throw named("MongoNetworkError");
+    return [{ _id: { period: "2026-10" }, value: call * 10, count: 5 }];
+  });
+  const instance = manager([org("demo", "shop", { metrics: metricsFor(count) })], live.factory);
+  const { snapshot } = await snapshotOf(instance);
+  assert.equal(live.aggregates, 4);
+  assert.deepEqual(snapshot.notes, ["demo/m3: connection failed", "demo: network error (5 not queried)"]);
+  const byName = new Map(snapshot.series.map((series) => [series.metric, series.points[0]]));
+  for (let index = 0; index < 3; index += 1) {
+    assert.deepEqual(byName.get(`m${index}`), { from: "2026-10-01", to: "2026-10-31", value: (index + 1) * 10, completeness: "complete" });
+  }
+  for (let index = 3; index < count; index += 1) {
+    assert.equal(byName.get(`m${index}`).value, null);
+    assert.equal(byName.get(`m${index}`).completeness, "unknown");
+  }
+  parseSourceSnapshot(snapshot);
+  assertNoLeak(snapshot);
+});
+
+function plain() {
+  return Object.assign(new Error(SECRET), { name: "Error" });
+}
+
+function withGetter(error, property) {
+  return Object.defineProperty(error, property, {
+    get() {
+      throw new Error(SECRET);
+    },
+  });
+}
+
+function revoked() {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  return proxy;
+}
+
+function throwingProxy() {
+  return new Proxy([], {
+    get() {
+      throw new Error(SECRET);
+    },
+    getPrototypeOf() {
+      throw new Error(SECRET);
+    },
+  });
+}
+
+function throwingIndex() {
+  const labels = ["x"];
+  return Object.defineProperty(labels, 0, {
+    get() {
+      throw new Error(SECRET);
+    },
+  });
+}
+
+function cyclic() {
+  const error = plain();
+  error.cause = error;
+  return error;
+}
+
+const HOSTILE_LABELS = [
+  ["a throwing proxy as labels", () => Object.assign(plain(), { errorLabels: throwingProxy() })],
+  ["a revoked proxy as labels", () => Object.assign(plain(), { errorLabels: revoked() })],
+  ["labels with a throwing index getter", () => Object.assign(plain(), { errorLabels: throwingIndex() })],
+  ["a throwing labels getter", () => withGetter(plain(), "errorLabels")],
+  ["a throwing cause getter", () => withGetter(plain(), "cause")],
+  ["a cyclic cause", cyclic],
+];
+
+for (const [label, build] of HOSTILE_LABELS) {
+  test(`classification never throws or leaks with ${label}, and the metrics fail one at a time`, async () => {
+    assert.equal(isConnectionError(build()), false);
+    const count = 4;
+    const live = liveFactory(() => {
+      throw build();
+    });
+    const instance = manager([org("demo", "shop", { metrics: metricsFor(count) })], live.factory);
+    const { snapshot } = await snapshotOf(instance);
+    assert.equal(live.aggregates, count);
+    assertAllUnknown(snapshot, count);
+    assert.deepEqual(
+      snapshot.notes,
+      Array.from({ length: count }, (_, index) => `demo/m${index}: aggregation failed`)
+    );
+    assertNoLeak(snapshot);
+  });
+}
+
+test("a revoked proxy as the error is classified false and fails the metric without leaking", () => {
+  assert.equal(isConnectionError(revoked()), false);
+  assert.equal(isConnectionError(throwingProxy()), false);
+});
+
+for (const property of ["name", "code"]) {
+  test(`a throwing ${property} getter is not a connection error and keeps main's fixed snapshot failure`, async () => {
+    assert.equal(isConnectionError(withGetter(plain(), property)), false);
+    const live = liveFactory(() => {
+      throw withGetter(plain(), property);
+    });
+    const instance = manager([org("demo", "shop", { metrics: metricsFor(3) })], live.factory);
+    await assert.rejects(snapshotOf(instance), (error) => {
+      assert.equal(error.message, "source snapshot failed");
+      assertNoLeak(error.message);
+      return true;
+    });
+  });
+}
+
+test("a hostile connect error never escapes testConnection nor leaks through source_health", async () => {
+  const hostile = [
+    withGetter(named("MongoNetworkError"), "message"),
+    withGetter(withGetter(named("MongoServerSelectionError"), "message"), "errorLabels"),
+    revoked(),
+    throwingProxy(),
+    null,
+    SECRET,
+  ];
+  for (const error of hostile) {
+    const instance = manager([org("demo", "shop", { metrics: metricsFor(2) })], async () => Promise.reject(error));
+    const status = await instance.testConnection("demo");
+    assert.equal(status.connected, false);
+    assert.equal(typeof status.error, "string");
+    const health = await collectSourceHealth(instance, NOW);
+    assert.deepEqual(
+      health.problems.filter((problem) => problem.startsWith("demo:")),
+      ["demo: connection failed (network error)"]
+    );
+    parseSourceHealth(health);
+    assertNoLeak([status, health]);
+  }
 });
 
 test("a single metric with a connection failure keeps only its own note", async () => {

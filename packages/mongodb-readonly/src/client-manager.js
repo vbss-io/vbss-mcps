@@ -1,6 +1,15 @@
 import { MongoClient } from "mongodb";
 import { isConnectionError } from "./connection-error.js";
 
+function messageOf(error) {
+  try {
+    const { message } = error;
+    return typeof message === "string" ? message : "";
+  } catch {
+    return "";
+  }
+}
+
 export async function createClient(config, ClientClass = MongoClient) {
   const client = new ClientClass(config.url, {
     maxPoolSize: 3,
@@ -73,7 +82,7 @@ export class ClientManager {
       await client.db("admin").command({ ping: 1 });
       return { connected: true };
     } catch (error) {
-      return { connected: false, error: error.message, ...(isConnectionError(error) && { unreachable: true }) };
+      return { connected: false, error: messageOf(error), ...(isConnectionError(error) && { unreachable: true }) };
     }
   }
 
