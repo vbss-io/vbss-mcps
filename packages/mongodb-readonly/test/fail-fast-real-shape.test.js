@@ -505,3 +505,82 @@ test("source_health drops the client after a connection error during a metric ch
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(closes, [true]);
 });
+
+function slowHandshake(ms, closes = []) {
+  const state = { builds: 0, closes };
+  state.factory = async () => {
+    state.builds += 1;
+    const id = state.builds;
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    const base = deterministicClient().client;
+    return { ...base, db: (name) => ({ ...base.db(name), command: async () => ({ ok: 1 }) }), close: async (force) => closes.push([id, force]) };
+  };
+  return state;
+}
+
+test("an expired caller never closes a connection attempt another caller is awaiting", async () => {
+  const slow = slowHandshake(400);
+  const instance = shaped(slow.factory);
+  const [expired, health] = await Promise.all([
+    collectSourceSnapshot(instance, RANGE, { now: NOW, budgetMs: 150 }),
+    collectSourceHealth(instance, NOW),
+  ]);
+  assertAllUnknown(expired);
+  assert.equal(slow.builds, 1);
+  assert.equal(health.details["demo.connected"], true);
+  assert.equal(health.problems.some((problem) => problem.includes("connection failed")), false);
+  assert.deepEqual(slow.closes, []);
+  const normal = await collectSourceSnapshot(instance, RANGE, { now: NOW });
+  assert.equal(slow.builds, 1);
+  assert.ok(normal.series.some((series) => series.points.some((point) => point.value !== null)));
+});
+
+test("a normal snapshot concurrent with an expired one collects normally", async () => {
+  const slow = slowHandshake(400);
+  const instance = shaped(slow.factory);
+  const [expired, normal] = await Promise.all([
+    collectSourceSnapshot(instance, RANGE, { now: NOW, budgetMs: 150 }),
+    collectSourceSnapshot(instance, RANGE, { now: NOW }),
+  ]);
+  assertAllUnknown(expired);
+  assert.equal(slow.builds, 1);
+  assert.deepEqual(slow.closes, []);
+  assert.equal(normal.notes.some((note) => note.includes("budget") || note.includes("network")), false);
+  assert.ok(normal.series.some((series) => series.points.some((point) => point.value !== null)));
+});
+
+test("the last caller to give up releases the client but an earlier giver-upper does not", async () => {
+  const closes = [];
+  const manager = new ClientManager({ clientFactory: async () => ({ close: async (force) => closes.push(force) }) });
+  manager.initialize(new Map([["a", org("a")]]));
+  await manager.getClient("a");
+  const never = () => new Promise(() => {});
+  const patient = manager.guarded("a", () => new Promise((resolve) => setTimeout(resolve, 200)));
+  await assert.rejects(manager.guarded("a", never, 50), { name: "BudgetTimeoutError" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(closes, []);
+  assert.equal(manager.clients.has("a"), true);
+  await patient;
+  await assert.rejects(manager.guarded("a", never, 50), { name: "BudgetTimeoutError" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(closes, [true]);
+  assert.equal(manager.clients.has("a"), false);
+});
+
+test("a deadline hit while connecting reports the budget, not a connection failure, and leaves no failure memory", async () => {
+  const slow = slowHandshake(400);
+  const instance = shaped(slow.factory);
+  const health = await collectSourceHealth(instance, NOW, "UTC", { budgetMs: 100 });
+  assert.equal(health.details["demo.connected"], false);
+  assert.deepEqual(
+    health.problems.filter((problem) => problem.startsWith("demo:")),
+    ["demo: time budget exhausted"]
+  );
+  assert.equal(instance.unreachable.size, 0);
+  parseSourceHealth(health);
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  assert.deepEqual(slow.closes, [[1, true]]);
+  const retry = await collectSourceHealth(instance, NOW);
+  assert.equal(retry.details["demo.connected"], true);
+  assert.equal(slow.builds, 2);
+});

@@ -6,7 +6,7 @@ export { BudgetTimeoutError, isBudgetTimeout, withDeadline };
 export const CONTRACT_VERSION = 1;
 
 export const TOOL_BUDGET_MS = 75000;
-const MAX_TIME_MS = 60000;
+export const MAX_QUERY_TIME_MS = 60000;
 const MAX_ERROR_CODE = 99999;
 const TIMEOUT_PATTERN = /timed out|timeout|MaxTimeMSExpired/i;
 const ERROR_CLASSES = [
@@ -68,7 +68,7 @@ export function metricOrgs(clientManager) {
     .filter((org) => Array.isArray(org.config.metrics) && org.config.metrics.length > 0);
 }
 
-export async function runAggregate(clientManager, org, metric, pipeline, maxTimeMS = MAX_TIME_MS) {
+export async function runAggregate(clientManager, org, metric, pipeline, maxTimeMS = MAX_QUERY_TIME_MS) {
   const db = await clientManager.getDatabase(org, metric.database);
   return db.collection(metric.collection).aggregate(pipeline, { maxTimeMS }).toArray();
 }

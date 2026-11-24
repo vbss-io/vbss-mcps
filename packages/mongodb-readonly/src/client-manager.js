@@ -1,6 +1,7 @@
 import { MongoClient } from "mongodb";
 import { isConnectionError } from "./connection-error.js";
-import { withDeadline } from "./deadline.js";
+import { isBudgetTimeout, withDeadline } from "./deadline.js";
+import { MAX_QUERY_TIME_MS } from "./source-common.js";
 
 function messageOf(error) {
   try {
@@ -11,7 +12,7 @@ function messageOf(error) {
   }
 }
 
-const SOCKET_TIMEOUT_MS = 30000;
+const SOCKET_TIMEOUT_MS = MAX_QUERY_TIME_MS + 5000;
 const PING_TIMEOUT_MS = 10000;
 
 function timeoutError() {
@@ -44,6 +45,7 @@ export class ClientManager {
     this.pending = new Map();
     this.unreachable = new Map();
     this.epochs = new Map();
+    this.users = new Map();
     this.clientFactory = clientFactory;
     this.unreachableCooldownMs = unreachableCooldownMs;
     this.clock = clock;
@@ -126,6 +128,22 @@ export class ClientManager {
     this.reset(orgKey);
   }
 
+  async guarded(orgKey, start, ms) {
+    this.users.set(orgKey, (this.users.get(orgKey) ?? 0) + 1);
+    let expired = false;
+    try {
+      const work = Promise.resolve().then(start);
+      return await (ms === undefined ? work : withDeadline(work, Math.max(ms, 1)));
+    } catch (error) {
+      expired = isBudgetTimeout(error);
+      throw error;
+    } finally {
+      const remaining = this.users.get(orgKey) - 1;
+      this.users.set(orgKey, remaining);
+      if (expired && remaining === 0) this.reset(orgKey);
+    }
+  }
+
   getDatabase(orgKey, database) {
     return this.getClient(orgKey).then((client) => {
       const config = this.getOrgConfig(orgKey);
@@ -154,9 +172,10 @@ export class ClientManager {
         const client = await this.getClient(orgKey);
         await withDeadline(Promise.resolve(client.db("admin").command({ ping: 1 })), this.pingTimeoutMs, timeoutError);
       };
-      await (timeoutMs === undefined ? check() : withDeadline(check(), Math.max(timeoutMs, 1), timeoutError));
+      await this.guarded(orgKey, check, timeoutMs);
       return { connected: true };
     } catch (error) {
+      if (isBudgetTimeout(error)) return { connected: false, exhausted: true, error: "time budget exhausted" };
       this.discard(orgKey, error);
       return { connected: false, error: messageOf(error), ...(isConnectionError(error) && { unreachable: true }) };
     }

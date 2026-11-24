@@ -8,10 +8,10 @@ import {
   describeErrorRaw as describeError,
   granularNote,
   guard,
+  MAX_QUERY_TIME_MS,
   isBudgetTimeout,
   metricOrgs,
   runAggregate,
-  withDeadline,
 } from "./source-common.js";
 
 const DIMENSION_TEXT_LIMIT = 64;
@@ -21,7 +21,6 @@ const WITHHELD_NOTE = "current month withheld until it closes";
 const UNREACHABLE_NOTE = "network error";
 const NO_DATA_NOTE = "no publishable data for this period";
 const BUDGET_NOTE = "time budget exhausted";
-const MAX_QUERY_MS = 60000;
 const MIN_QUERY_MS = 1000;
 
 function toNumber(value) {
@@ -261,10 +260,8 @@ export async function collectRawSnapshot(
           series.push(failedSeries(metric, view));
           continue;
         }
-        const documents = await withDeadline(
-          runAggregate(clientManager, key, metric, pipeline, Math.min(MAX_QUERY_MS, Math.max(MIN_QUERY_MS, remaining))),
-          remaining
-        );
+        const maxTimeMS = Math.min(MAX_QUERY_TIME_MS, Math.max(MIN_QUERY_MS, remaining));
+        const documents = await clientManager.guarded(key, () => runAggregate(clientManager, key, metric, pipeline, maxTimeMS), remaining);
         const rows = readRows(metric, documents, queried, maxRows, notes);
         if (tooGranular(metric, rows)) {
           notes.push(
@@ -286,7 +283,6 @@ export async function collectRawSnapshot(
         series.push(failedSeries(metric, view));
         if (isBudgetTimeout(error)) {
           exhausted = true;
-          clientManager.reset(key);
         } else if (isConnectionError(error)) {
           unreachable = true;
           clientManager.reset(key);

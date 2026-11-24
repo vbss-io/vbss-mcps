@@ -4,7 +4,7 @@ import { addDays, parseRange, todayIn } from "./period.js";
 import { readNumber } from "./safe-values.js";
 import { harden } from "./harden.js";
 import { collectRawSnapshot } from "./raw-snapshot.js";
-import { BudgetTimeoutError, CONTRACT_VERSION, TOOL_BUDGET_MS, isBudgetTimeout, describeError, granularNote, guard, metricOrgs, runAggregate, withDeadline } from "./source-common.js";
+import { BudgetTimeoutError, CONTRACT_VERSION, TOOL_BUDGET_MS, isBudgetTimeout, describeError, granularNote, guard, metricOrgs, runAggregate } from "./source-common.js";
 
 export { CONTRACT_VERSION };
 
@@ -39,7 +39,7 @@ function toCount(value) {
 function bounded(clientManager, orgKey, metric, pipeline, deadline) {
   const remaining = deadline - Date.now();
   if (remaining <= 0) return Promise.reject(new BudgetTimeoutError());
-  return withDeadline(runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS), remaining);
+  return clientManager.guarded(orgKey, () => runAggregate(clientManager, orgKey, metric, pipeline, HEALTH_MAX_TIME_MS), remaining);
 }
 
 async function latestMonth(clientManager, orgKey, config, metric, window, timezone, deadline) {
@@ -108,9 +108,7 @@ async function checkMetric(clientManager, orgKey, config, metric, window, timezo
     problems.push(`${orgKey}/${metricKey(metric)}: ${describeError(error)}`);
     if (isBudgetTimeout(error)) {
       stop = BUDGET_SKIP;
-      clientManager.reset(orgKey);
-    }
-    else if (isConnectionError(error)) {
+    } else if (isConnectionError(error)) {
       stop = CONNECTION_SKIP;
       clientManager.reset(orgKey);
     }

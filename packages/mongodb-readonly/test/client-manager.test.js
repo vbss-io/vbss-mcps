@@ -86,7 +86,7 @@ test("createClient builds the driver client with pool and timeout options and co
       maxPoolSize: 3,
       serverSelectionTimeoutMS: 10000,
       connectTimeoutMS: 10000,
-      socketTimeoutMS: 30000,
+      socketTimeoutMS: 65000,
       tlsAllowInvalidCertificates: true,
     },
   });
