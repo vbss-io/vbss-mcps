@@ -1,8 +1,11 @@
+import { BudgetTimeoutError, isBudgetTimeout, withDeadline } from "./deadline.js";
 import { guardMetric } from "./metrics.js";
+
+export { BudgetTimeoutError, isBudgetTimeout, withDeadline };
 
 export const CONTRACT_VERSION = 1;
 
-export const ORG_BUDGET_MS = 75000;
+export const TOOL_BUDGET_MS = 75000;
 const MAX_TIME_MS = 60000;
 const MAX_ERROR_CODE = 99999;
 const TIMEOUT_PATTERN = /timed out|timeout|MaxTimeMSExpired/i;
@@ -17,29 +20,6 @@ const NAME_SHAPE = /^[A-Za-z]{1,40}$/;
 const GENERIC_FAILURE = "aggregation failed";
 
 export class GuardError extends Error {}
-
-const budgetErrors = new WeakSet();
-
-export class BudgetTimeoutError extends Error {
-  constructor() {
-    super("budget timeout");
-    this.name = "BudgetTimeoutError";
-    budgetErrors.add(this);
-  }
-}
-
-export function isBudgetTimeout(error) {
-  return budgetErrors.has(error);
-}
-
-export function withDeadline(work, ms) {
-  let timer;
-  const expiry = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new BudgetTimeoutError()), ms);
-  });
-  work.catch(() => {});
-  return Promise.race([work, expiry]).finally(() => clearTimeout(timer));
-}
 
 export function guard(config, metric, pipeline) {
   try {

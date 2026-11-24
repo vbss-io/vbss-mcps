@@ -82,7 +82,13 @@ test("createClient builds the driver client with pool and timeout options and co
   assert.ok(client instanceof FakeMongoClient);
   assert.deepEqual(seen[0], {
     url: "mongodb://x/y",
-    options: { maxPoolSize: 3, serverSelectionTimeoutMS: 10000, connectTimeoutMS: 10000, tlsAllowInvalidCertificates: true },
+    options: {
+      maxPoolSize: 3,
+      serverSelectionTimeoutMS: 10000,
+      connectTimeoutMS: 10000,
+      socketTimeoutMS: 30000,
+      tlsAllowInvalidCertificates: true,
+    },
   });
   assert.equal(seen[1], "connected");
   await createClient({ url: "mongodb://x/y", tlsAllowInvalidCertificates: false }, FakeMongoClient);

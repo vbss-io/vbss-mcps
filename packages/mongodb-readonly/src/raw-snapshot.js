@@ -4,7 +4,7 @@ import { buildMetricPipeline, metricKey } from "./metrics.js";
 import { addDays, buildWindows, isPartial, monthEnd, monthStart, parseRange, todayIn } from "./period.js";
 import {
   CONTRACT_VERSION,
-  ORG_BUDGET_MS,
+  TOOL_BUDGET_MS,
   describeErrorRaw as describeError,
   granularNote,
   guard,
@@ -210,7 +210,7 @@ function compareSeries(a, b) {
 export async function collectRawSnapshot(
   clientManager,
   { from, to },
-  { now = new Date(), timezone = "UTC", maxRows = 1000, budgetMs = ORG_BUDGET_MS } = {}
+  { now = new Date(), timezone = "UTC", maxRows = 1000, budgetMs = TOOL_BUDGET_MS } = {}
 ) {
   const range = parseRange(from, to);
   const today = todayIn(now, timezone);
@@ -222,12 +222,12 @@ export async function collectRawSnapshot(
   let periodFrom = range.fromDay;
   let periodTo = range.toDay;
   let planned = false;
+  const deadline = Date.now() + budgetMs;
   for (const { key, config } of metricOrgs(clientManager)) {
     let unreachable = false;
     let exhausted = false;
     let notQueried = 0;
     let budgetSkipped = 0;
-    const deadline = Date.now() + budgetMs;
     for (const metric of config.metrics) {
       const label = `${key}/${metricKey(metric)}`;
       const plan = metricPlan(metric, range, today);
@@ -284,8 +284,13 @@ export async function collectRawSnapshot(
         notes.push(`${label}: ${describeError(error)}`);
         failed.push(label);
         series.push(failedSeries(metric, view));
-        if (isBudgetTimeout(error)) exhausted = true;
-        else if (isConnectionError(error)) unreachable = true;
+        if (isBudgetTimeout(error)) {
+          exhausted = true;
+          clientManager.reset(key);
+        } else if (isConnectionError(error)) {
+          unreachable = true;
+          clientManager.reset(key);
+        }
       }
     }
     if (notQueried > 0) notes.push(`${key}: ${UNREACHABLE_NOTE} (${notQueried} not queried)`);

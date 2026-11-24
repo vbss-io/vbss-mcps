@@ -155,22 +155,161 @@ test("a slow database is bounded by the budget and keeps what was already read",
   parseSourceSnapshot(snapshot);
 });
 
-test("the budget is per organization", async () => {
-  const live = liveFactory(() => new Promise(() => {}));
-  const instance = new ClientManager({ clientFactory: live.factory });
-  const small = realShapedMetrics()
+function twoOrgs(factory, options = {}) {
+  const instance = new ClientManager({ clientFactory: factory, ...options });
+  const second = realShapedMetrics()
     .slice(0, 3)
     .map((metric) => ({ ...metric, name: `b_${metric.name}` }));
   instance.initialize(
     new Map([
       ["a", org("a", realShapedAllow(), { database: "alpha", metrics: realShapedMetrics() })],
-      ["b", org("b", realShapedAllow(), { database: "alpha", metrics: small })],
+      ["b", org("b", realShapedAllow(), { database: "alpha", metrics: second })],
     ])
   );
-  const snapshot = await collectRawSnapshot(instance, RANGE, { now: NOW, budgetMs: 150 });
-  assert.equal(live.aggregates, 2);
+  return instance;
+}
+
+test("one budget is shared by every organization of a snapshot call", async () => {
+  const live = liveFactory(() => new Promise(() => {}));
+  const started = Date.now();
+  const snapshot = await collectRawSnapshot(twoOrgs(live.factory), RANGE, { now: NOW, budgetMs: 300 });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 250 && elapsed < 600, `took ${elapsed} ms`);
+  assert.equal(live.aggregates, 1);
   assert.ok(snapshot.notes.includes(`a: time budget exhausted (${COUNT - 1} not queried)`));
-  assert.ok(snapshot.notes.includes("b: time budget exhausted (2 not queried)"));
+  assert.ok(snapshot.notes.includes("b: time budget exhausted (3 not queried)"));
+});
+
+test("one budget is shared by every organization of a health call", async () => {
+  const live = liveFactory(() => new Promise(() => {}));
+  const started = Date.now();
+  const health = await collectSourceHealth(twoOrgs(live.factory), NOW, "UTC", { budgetMs: 300 });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 250 && elapsed < 600, `took ${elapsed} ms`);
+  assert.ok(health.problems.includes("b: time budget exhausted"));
+  assert.equal(health.details["b.connected"], false);
+  assert.equal(health.credential.state, "unknown");
+  parseSourceHealth(health);
+});
+
+test("source_health is bounded when the server completes the handshake but hangs on commands", async () => {
+  let closed = 0;
+  const instance = shaped(
+    async () => ({
+      db: () => ({ command: () => new Promise(() => {}) }),
+      close: async () => {
+        closed += 1;
+      },
+    }),
+    { pingTimeoutMs: 120 }
+  );
+  const started = Date.now();
+  const health = await collectSourceHealth(instance, NOW);
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(health.details["demo.connected"], false);
+  assert.deepEqual(
+    health.problems.filter((problem) => problem.startsWith("demo:")),
+    ["demo: connection failed (network error)"]
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(closed, 1);
+  parseSourceHealth(health);
+});
+
+test("the connection test is cut by the shared deadline even when the connection never completes", async () => {
+  const instance = shaped(() => new Promise(() => {}));
+  const started = Date.now();
+  const health = await collectSourceHealth(instance, NOW, "UTC", { budgetMs: 200 });
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(health.details["demo.connected"], false);
+});
+
+test("three hung snapshots release their clients and the fourth call succeeds on a recovered server", async () => {
+  const closes = [];
+  let builds = 0;
+  const instance = shaped(async () => {
+    builds += 1;
+    const id = builds;
+    const hung = id <= 3;
+    return {
+      db: () => ({
+        collection: () => ({
+          aggregate: () => ({
+            toArray: () =>
+              hung
+                ? new Promise(() => {})
+                : Promise.resolve([{ _id: { period: "2026-10", d0: "x", d1: "y" }, value: 5, count: 9 }]),
+          }),
+        }),
+      }),
+      close: async (force) => closes.push([id, force]),
+    };
+  });
+  for (let call = 0; call < 3; call += 1) {
+    assertAllUnknown(await collectSourceSnapshot(instance, RANGE, { now: NOW, budgetMs: 150 }));
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(closes, [[1, true], [2, true], [3, true]]);
+  const recovered = await collectSourceSnapshot(instance, RANGE, { now: NOW, budgetMs: 5000 });
+  assert.equal(builds, 4);
+  assert.ok(recovered.series.some((series) => series.points.some((point) => point.value === 5)));
+  assert.equal(recovered.notes.some((note) => note.includes("budget")), false);
+});
+
+test("a hung connection attempt abandoned by the budget does not block the next call", async () => {
+  let builds = 0;
+  const instance = shaped(async () => {
+    builds += 1;
+    if (builds === 1) return new Promise(() => {});
+    return deterministicClient().client;
+  });
+  assertAllUnknown(await collectSourceSnapshot(instance, RANGE, { now: NOW, budgetMs: 150 }));
+  const second = await collectSourceSnapshot(instance, RANGE, { now: NOW, budgetMs: 5000 });
+  assert.equal(builds, 2);
+  assert.ok(second.series.some((series) => series.points.some((point) => point.value !== null)));
+});
+
+test("a connection that finishes after its attempt was reset is closed and never cached", async () => {
+  const closes = [];
+  let release;
+  const manager = new ClientManager({
+    clientFactory: () =>
+      new Promise((resolve) => {
+        release = () => resolve({ close: async (force) => closes.push(force) });
+      }),
+  });
+  manager.initialize(new Map([["a", org("a")]]));
+  const abandoned = manager.getClient("a");
+  manager.reset("a");
+  release();
+  await abandoned;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(closes, [true]);
+  assert.equal(manager.clients.has("a"), false);
+});
+
+test("a replayed failure never extends the failure memory, so health recovers once the database is back", async () => {
+  let now = 0;
+  let up = false;
+  let connects = 0;
+  const manager = new ClientManager({
+    clock: () => now,
+    clientFactory: async () => {
+      connects += 1;
+      if (!up) throw named("MongoServerSelectionError");
+      return { db: () => ({ command: async () => ({ ok: 1 }) }), close: async () => {} };
+    },
+  });
+  const metrics = realShapedMetrics().slice(0, 2);
+  manager.initialize(new Map([["demo", org("demo", realShapedAllow(), { database: "alpha", metrics })]]));
+  assert.equal((await collectSourceHealth(manager, NOW)).details["demo.connected"], false);
+  up = true;
+  now = 10000;
+  assert.equal((await collectSourceHealth(manager, NOW)).details["demo.connected"], false);
+  assert.equal(connects, 1);
+  now = 16000;
+  assert.equal((await collectSourceHealth(manager, NOW)).details["demo.connected"], true);
+  assert.equal(connects, 2);
 });
 
 test("the success path of a real-shaped collection is byte for byte the one of main", async () => {
@@ -325,4 +464,44 @@ test("source_health with a slow database stops once its budget is spent", async 
   assert.ok(live.aggregates < COUNT);
   assert.ok(Object.values(health.details).includes("skipped: time budget exhausted"));
   parseSourceHealth(health);
+});
+
+test("a connection error during a query drops the client and the next call reconnects without waiting", async () => {
+  const closes = [];
+  let builds = 0;
+  const instance = shaped(async () => {
+    builds += 1;
+    const id = builds;
+    return {
+      db: () => ({
+        collection: () => ({
+          aggregate: () => ({
+            toArray: () =>
+              id === 1 ? Promise.reject(named("MongoNetworkTimeoutError")) : Promise.resolve([{ _id: { period: "2026-10", d0: "x", d1: "y" }, value: 7, count: 9 }]),
+          }),
+        }),
+      }),
+      close: async (force) => closes.push([id, force]),
+    };
+  });
+  assertAllUnknown(await collectSourceSnapshot(instance, RANGE, { now: NOW }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(closes, [[1, true]]);
+  const next = await collectSourceSnapshot(instance, RANGE, { now: NOW });
+  assert.equal(builds, 2);
+  assert.ok(next.series.some((series) => series.points.some((point) => point.value === 7)));
+});
+
+test("source_health drops the client after a connection error during a metric check", async () => {
+  const closes = [];
+  const instance = shaped(async () => ({
+    db: () => ({
+      command: async () => ({ ok: 1 }),
+      collection: () => ({ aggregate: () => ({ toArray: () => Promise.reject(named("MongoNetworkError")) }) }),
+    }),
+    close: async (force) => closes.push(force),
+  }));
+  await collectSourceHealth(instance, NOW);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(closes, [true]);
 });

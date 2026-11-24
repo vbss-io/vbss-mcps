@@ -4,13 +4,14 @@ import { addDays, parseRange, todayIn } from "./period.js";
 import { readNumber } from "./safe-values.js";
 import { harden } from "./harden.js";
 import { collectRawSnapshot } from "./raw-snapshot.js";
-import { BudgetTimeoutError, CONTRACT_VERSION, ORG_BUDGET_MS, isBudgetTimeout, describeError, granularNote, guard, metricOrgs, runAggregate, withDeadline } from "./source-common.js";
+import { BudgetTimeoutError, CONTRACT_VERSION, TOOL_BUDGET_MS, isBudgetTimeout, describeError, granularNote, guard, metricOrgs, runAggregate, withDeadline } from "./source-common.js";
 
 export { CONTRACT_VERSION };
 
 const HEALTH_MAX_TIME_MS = 15000;
 const CONNECTION_SKIP = "skipped: connection failed";
 const BUDGET_SKIP = "skipped: time budget exhausted";
+const BUDGET_PROBLEM = "time budget exhausted";
 const HEALTH_WINDOW_DAYS = 90;
 const MIN_YEAR = 2000;
 const MAX_YEAR = 2100;
@@ -105,13 +106,19 @@ async function checkMetric(clientManager, orgKey, config, metric, window, timezo
     facts[`${prefix}.ok`] = false;
     facts[`${prefix}.error`] = describeError(error);
     problems.push(`${orgKey}/${metricKey(metric)}: ${describeError(error)}`);
-    if (isBudgetTimeout(error)) stop = BUDGET_SKIP;
-    else if (isConnectionError(error)) stop = CONNECTION_SKIP;
+    if (isBudgetTimeout(error)) {
+      stop = BUDGET_SKIP;
+      clientManager.reset(orgKey);
+    }
+    else if (isConnectionError(error)) {
+      stop = CONNECTION_SKIP;
+      clientManager.reset(orgKey);
+    }
   }
   return { facts, problems, latest, stop };
 }
 
-export async function collectSourceHealth(clientManager, now = new Date(), timezone = "UTC", { budgetMs = ORG_BUDGET_MS } = {}) {
+export async function collectSourceHealth(clientManager, now = new Date(), timezone = "UTC", { budgetMs = TOOL_BUDGET_MS } = {}) {
   const details = {};
   const problems = [];
   const today = todayIn(now, timezone);
@@ -120,8 +127,10 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
   let allConnected = true;
   let authFailed = false;
   const orgs = metricOrgs(clientManager);
+  const deadline = Date.now() + budgetMs;
   for (const { key, config } of orgs) {
-    const status = await clientManager.testConnection(key);
+    const remaining = deadline - Date.now();
+    const status = remaining <= 0 ? { connected: false, exhausted: true } : await clientManager.testConnection(key, { timeoutMs: remaining });
     details[`${key}.connected`] = status.connected === true;
     details[`${key}.metrics`] = config.metrics.length;
     details[`${key}.allowlistActive`] = Boolean(config.allowlist);
@@ -134,6 +143,14 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
     if (!config.allowlist) problems.push(`${key}: no allowlist: metrics may read any database`);
     if (status.connected !== true) {
       allConnected = false;
+      if (status.exhausted) {
+        problems.push(`${key}: ${BUDGET_PROBLEM}`);
+        for (const metric of config.metrics) {
+          details[`${key}.${metricKey(metric)}.ok`] = false;
+          details[`${key}.${metricKey(metric)}.error`] = BUDGET_SKIP;
+        }
+        continue;
+      }
       const failure = connectionClass(typeof status.error === "string" ? status.error : "", status.unreachable);
       if (failure === "authentication failed") authFailed = true;
       problems.push(`${key}: connection failed (${failure})`);
@@ -144,7 +161,6 @@ export async function collectSourceHealth(clientManager, now = new Date(), timez
       continue;
     }
     let stopReason = null;
-    const deadline = Date.now() + budgetMs;
     for (const metric of config.metrics) {
       if (stopReason !== null) {
         details[`${key}.${metricKey(metric)}.ok`] = false;

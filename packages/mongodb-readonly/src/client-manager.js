@@ -1,5 +1,6 @@
 import { MongoClient } from "mongodb";
 import { isConnectionError } from "./connection-error.js";
+import { withDeadline } from "./deadline.js";
 
 function messageOf(error) {
   try {
@@ -10,11 +11,19 @@ function messageOf(error) {
   }
 }
 
+const SOCKET_TIMEOUT_MS = 30000;
+const PING_TIMEOUT_MS = 10000;
+
+function timeoutError() {
+  return Object.assign(new Error("connection test timed out"), { name: "MongoNetworkTimeoutError" });
+}
+
 export async function createClient(config, ClientClass = MongoClient) {
   const client = new ClientClass(config.url, {
     maxPoolSize: 3,
     serverSelectionTimeoutMS: 10000,
     connectTimeoutMS: 10000,
+    socketTimeoutMS: SOCKET_TIMEOUT_MS,
     ...(config.tlsAllowInvalidCertificates && { tlsAllowInvalidCertificates: true }),
   });
   await client.connect();
@@ -24,14 +33,21 @@ export async function createClient(config, ClientClass = MongoClient) {
 const UNREACHABLE_COOLDOWN_MS = 15000;
 
 export class ClientManager {
-  constructor({ clientFactory = createClient, unreachableCooldownMs = UNREACHABLE_COOLDOWN_MS, clock = Date.now } = {}) {
+  constructor({
+    clientFactory = createClient,
+    unreachableCooldownMs = UNREACHABLE_COOLDOWN_MS,
+    pingTimeoutMs = PING_TIMEOUT_MS,
+    clock = Date.now,
+  } = {}) {
     this.configs = new Map();
     this.clients = new Map();
     this.pending = new Map();
     this.unreachable = new Map();
+    this.epochs = new Map();
     this.clientFactory = clientFactory;
     this.unreachableCooldownMs = unreachableCooldownMs;
     this.clock = clock;
+    this.pingTimeoutMs = pingTimeoutMs;
   }
 
   initialize(organizations) {
@@ -57,21 +73,31 @@ export class ClientManager {
     const config = this.getOrgConfig(orgKey);
     const recent = this.unreachable.get(orgKey);
     if (recent && this.clock() - recent.at < this.unreachableCooldownMs) throw recent.error;
-    if (!this.pending.has(orgKey)) this.pending.set(orgKey, this.connect(orgKey, config));
+    if (!this.pending.has(orgKey)) {
+      const attempt = this.connect(orgKey, config);
+      this.pending.set(orgKey, attempt);
+      const clear = () => {
+        if (this.pending.get(orgKey) === attempt) this.pending.delete(orgKey);
+      };
+      attempt.then(clear, clear);
+    }
     return this.pending.get(orgKey);
   }
 
   async connect(orgKey, config) {
+    const epoch = this.epochs.get(orgKey) ?? 0;
     try {
       const client = await this.clientFactory(config);
+      if ((this.epochs.get(orgKey) ?? 0) !== epoch) {
+        this.forceClose(client);
+        return client;
+      }
       this.clients.set(orgKey, client);
       this.unreachable.delete(orgKey);
       return client;
     } catch (error) {
       this.markUnreachable(orgKey, error);
       throw error;
-    } finally {
-      this.pending.delete(orgKey);
     }
   }
 
@@ -79,14 +105,25 @@ export class ClientManager {
     if (isConnectionError(error)) this.unreachable.set(orgKey, { error, at: this.clock() });
   }
 
-  discard(orgKey, error) {
-    const client = this.clients.get(orgKey);
-    this.markUnreachable(orgKey, error);
-    if (!client || !isConnectionError(error)) return;
-    this.clients.delete(orgKey);
+  forceClose(client) {
     Promise.resolve()
-      .then(() => client.close())
+      .then(() => client.close(true))
       .catch(() => {});
+  }
+
+  reset(orgKey) {
+    this.epochs.set(orgKey, (this.epochs.get(orgKey) ?? 0) + 1);
+    this.pending.delete(orgKey);
+    const client = this.clients.get(orgKey);
+    if (!client) return;
+    this.clients.delete(orgKey);
+    this.forceClose(client);
+  }
+
+  discard(orgKey, error) {
+    if (!this.clients.has(orgKey) || !isConnectionError(error)) return;
+    this.markUnreachable(orgKey, error);
+    this.reset(orgKey);
   }
 
   getDatabase(orgKey, database) {
@@ -111,10 +148,13 @@ export class ClientManager {
     }));
   }
 
-  async testConnection(orgKey) {
+  async testConnection(orgKey, { timeoutMs } = {}) {
     try {
-      const client = await this.getClient(orgKey);
-      await client.db("admin").command({ ping: 1 });
+      const check = async () => {
+        const client = await this.getClient(orgKey);
+        await withDeadline(Promise.resolve(client.db("admin").command({ ping: 1 })), this.pingTimeoutMs, timeoutError);
+      };
+      await (timeoutMs === undefined ? check() : withDeadline(check(), Math.max(timeoutMs, 1), timeoutError));
       return { connected: true };
     } catch (error) {
       this.discard(orgKey, error);
