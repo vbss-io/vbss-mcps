@@ -1,6 +1,6 @@
 import { createPrivateKey, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { TimeBudgetError } from "./deadline.js";
+import { currentScope, detached, raceAbort, TimeBudgetError } from "./deadline.js";
 import { fetchWithRetry, defaultSleep, parseJsonSafe, readText } from "./http.js";
 import { redactSecrets } from "./util.js";
 
@@ -9,6 +9,7 @@ export const JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 const ASSERTION_LIFETIME_SECONDS = 3600;
 const EXPIRY_SKEW_MS = 60000;
 const DEFAULT_EXPIRES_IN_SECONDS = 3600;
+const TOKEN_TIMEOUT_MS = 30000;
 const PEM_HEADER = "-----BEGIN";
 
 export class GoogleAuthError extends Error {
@@ -75,6 +76,7 @@ export function createTokenProvider({
   now = () => new Date(),
   sleep = defaultSleep,
   readFile = readFileSync,
+  timeoutMs = TOKEN_TIMEOUT_MS,
 }) {
   const account = loadServiceAccount(credentialsPath, { readFile });
   let key;
@@ -103,6 +105,7 @@ export function createTokenProvider({
           method: "POST",
           headers: { "content-type": "application/x-www-form-urlencoded" },
           body: new URLSearchParams({ grant_type: JWT_BEARER_GRANT, assertion: lastAssertion }).toString(),
+          signal: AbortSignal.timeout(timeoutMs),
         },
         { sleep, now: () => now().getTime() }
       );
@@ -130,11 +133,11 @@ export function createTokenProvider({
   async function getToken() {
     if (cached && now().getTime() < cached.expiresAt - EXPIRY_SKEW_MS) return cached.token;
     if (!pending) {
-      pending = exchange().finally(() => {
+      pending = detached(exchange).finally(() => {
         pending = null;
       });
     }
-    return pending;
+    return raceAbort(pending, currentScope()?.signal);
   }
 
   function invalidate() {

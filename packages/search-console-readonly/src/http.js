@@ -128,7 +128,7 @@ export function createGoogleClient({ auth, fetchImpl, sleep = defaultSleep, now 
     assertAllowedRequest(method, url);
     let refreshed = false;
     for (;;) {
-      const token = await raceAbort(auth.getToken(), currentScope()?.signal);
+      const token = await auth.getToken();
       let response;
       const attempt = onAttempt
         ? async (target, init) => {

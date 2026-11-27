@@ -140,7 +140,7 @@ async function healthWithin({ client, config }, now) {
   config.repos.forEach((repo, index) => {
     const result = checked[index];
     if (result === null) {
-      details[`repo.${repo.key}.reachable`] = false;
+      details[`repo.${repo.key}.reachable`] = isBudget(account) ? null : false;
       details[`repo.${repo.key}.error`] = `skipped: ${skipReason}`;
       allReposOk = false;
       return;

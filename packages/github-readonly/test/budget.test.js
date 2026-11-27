@@ -182,7 +182,10 @@ test("health: a hung token check ends in a failed, class-only document at the de
   assert.equal(health.details["account.ok"], false);
   assert.equal(health.details["account.error"], "time budget exhausted");
   assert.equal(health.details["billing.actionsMinutes"], "skipped: time budget exhausted");
-  for (const repo of SCENARIO_REPOS) assert.equal(health.details[`repo.${repo.key}.error`], "skipped: time budget exhausted");
+  for (const repo of SCENARIO_REPOS) {
+    assert.equal(health.details[`repo.${repo.key}.error`], "skipped: time budget exhausted");
+    assert.equal(health.details[`repo.${repo.key}.reachable`], null);
+  }
   assert.deepEqual(health.problems, ["token verification failed: time budget exhausted"]);
   assert.equal(fake.state.inFlight, 0);
 });

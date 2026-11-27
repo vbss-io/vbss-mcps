@@ -118,6 +118,10 @@ export function pause(sleep, ms) {
   return raceAbort(sleep(ms, scope.signal), scope.signal);
 }
 
+export function detached(work) {
+  return storage.exit(work);
+}
+
 export function isBudgetError(error) {
   return error?.name === "TimeBudgetError";
 }

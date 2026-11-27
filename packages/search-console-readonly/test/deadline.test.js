@@ -249,24 +249,36 @@ test("the client turns a deadline into the budget class, not a network error", a
   }
 });
 
-test("a token exchange that hangs ends with the budget error and does not poison the next call", async () => {
+test("a caller that hits its deadline stops waiting for the shared token fetch, which keeps its own timeout", async () => {
   let hang = true;
-  const env = createEnv({
-    token: async () => {
-      if (hang) await new Promise(() => {});
-      return { access_token: TEST_TOKEN, expires_in: 3600 };
-    },
-    api: async () => ({ ok: true }),
-  });
-  const scope = createCallScope({ budgetMs: 60 });
+  let aborted = 0;
+  const fetchImpl = async (_url, init) => {
+    if (!hang) return jsonResponse(200, { access_token: TEST_TOKEN, expires_in: 3600 });
+    return new Promise((_resolve, reject) => {
+      init.signal.addEventListener(
+        "abort",
+        () => {
+          aborted += 1;
+          reject(Object.assign(new Error("timeout"), { name: "TimeoutError" }));
+        },
+        { once: true }
+      );
+    });
+  };
+  const auth = createTokenProvider({ credentialsPath: "/fake/service-account.json", scope: SCOPE, fetchImpl, timeoutMs: 150, readFile: () => serviceAccountText() });
+  const scope = createCallScope({ budgetMs: 40 });
   try {
-    const failure = await scope.run(() => env.auth.getToken()).catch((error) => error);
+    const failure = await scope.run(() => auth.getToken()).catch((error) => error);
     assert.equal(failure.name, "TimeBudgetError");
   } finally {
     scope.dispose();
   }
+  assert.equal(aborted, 0);
+  const [shared] = await Promise.all([auth.getToken().catch((error) => error), tick(250)]);
+  assert.equal(shared.name, "GoogleAuthError");
+  assert.equal(aborted, 1);
   hang = false;
-  assert.equal(await env.auth.getToken(), TEST_TOKEN);
+  assert.equal(await auth.getToken(), TEST_TOKEN);
 });
 
 test("a token exchange with a hung body is abandoned at the deadline", async () => {

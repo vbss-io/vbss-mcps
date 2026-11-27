@@ -42,6 +42,7 @@ function fakeSearchConsole({ api = healthyApi, latencyMs = 0, hang = () => null,
           );
         });
       }
+      if (mode === "slow") await tick(400);
       if (latencyMs > 0) await tick(latencyMs);
       if (call.token) return jsonResponse(200, { access_token: TEST_TOKEN, expires_in: 3600 });
       const value = await api(call);
@@ -203,7 +204,20 @@ test("health: a hung token exchange ends in a failed, class-only document at the
   assert.equal(health.credential.state, "unknown");
   assert.equal(health.details.tokenOk, false);
   assert.deepEqual(health.problems, ["token exchange failed: time budget exhausted"]);
-  assert.equal(fake.state.inFlight, 0);
+  assert.equal(fake.state.aborted, 0);
+});
+
+test("a health deadline does not abort the token fetch another call is sharing", async () => {
+  const fake = fakeSearchConsole({ hang: (call) => (call.token ? "slow" : null), config: scenarioConfig(SCENARIOS.monthlyOnly.env) });
+  const [health, snapshot] = await Promise.all([
+    collectSourceHealth(fake.ctx, { budgetMs: 200 }),
+    collectSourceSnapshot(fake.ctx, SCENARIO_RANGE, { budgetMs: 10000 }),
+  ]);
+  assert.deepEqual(health.problems, ["token exchange failed: time budget exhausted"]);
+  assert.equal(snapshot.notes.some((note) => /time budget/.test(note)), false);
+  assert.equal(fake.state.urls.filter((url) => url === "https://oauth2.googleapis.com/token").length, 1);
+  assert.ok(pointsOf(snapshot, "clicks", "acme-site").every((point) => point.value !== null));
+  noZeroWithoutValue(snapshot.series);
 });
 
 test("health: a hung site lookup is unknown, not a failure, with one note for the site", async () => {
