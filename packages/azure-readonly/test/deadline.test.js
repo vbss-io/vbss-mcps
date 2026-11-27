@@ -54,6 +54,35 @@ test("the limiter rejects queued and new tasks once the signal aborted", async (
   assert.equal(limiter.active, 0);
 });
 
+test("the limiter rejects every queued task when the signal aborts", async () => {
+  const controller = new AbortController();
+  const limiter = createLimiter(1);
+  const first = limiter.run(() => tick(30), controller.signal);
+  const queued = [limiter.run(() => "never", controller.signal), limiter.run(() => "never", controller.signal), limiter.run(() => "never", controller.signal)];
+  controller.abort();
+  const settled = await Promise.race([Promise.allSettled(queued), tick(500).then(() => "hung")]);
+  assert.notEqual(settled, "hung");
+  assert.deepEqual(settled.map((result) => result.reason?.name), ["TimeBudgetError", "TimeBudgetError", "TimeBudgetError"]);
+  await first;
+  assert.equal(limiter.active, 0);
+});
+
+test("raceAbort handles the late rejection of a promise raced against an aborted signal", async () => {
+  const unhandled = [];
+  const listener = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", listener);
+  try {
+    const controller = new AbortController();
+    controller.abort();
+    const late = new Promise((_resolve, reject) => setTimeout(() => reject(new Error("late")), 5));
+    await assert.rejects(() => raceAbort(late, controller.signal), TimeBudgetError);
+    await tick(30);
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", listener);
+  }
+});
+
 test("raceAbort passes values through, rejects on abort and ignores a missing signal", async () => {
   assert.equal(await raceAbort(Promise.resolve(1)), 1);
   const controller = new AbortController();

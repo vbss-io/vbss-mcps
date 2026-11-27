@@ -45,7 +45,16 @@ export function createLimiter(limit) {
           );
       };
       if (limiter.active < limit) return start();
-      const entry = () => (signal?.aborted ? reject(new TimeBudgetError()) : start());
+      const entry = () => {
+        signal?.removeEventListener("abort", onAbort);
+        start();
+      };
+      const onAbort = () => {
+        const index = waiting.indexOf(entry);
+        if (index !== -1) waiting.splice(index, 1);
+        reject(new TimeBudgetError());
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       waiting.push(entry);
     });
   return limiter;
@@ -54,7 +63,10 @@ export function createLimiter(limit) {
 export function raceAbort(promise, signal) {
   if (!signal) return promise;
   return new Promise((resolve, reject) => {
-    if (signal.aborted) return reject(new TimeBudgetError());
+    if (signal.aborted) {
+      promise.catch(() => {});
+      return reject(new TimeBudgetError());
+    }
     const onAbort = () => reject(new TimeBudgetError());
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
