@@ -114,8 +114,19 @@ Sem `GITHUB_TOKEN` ou `GITHUB_REPOS` válidos o servidor encerra na partida com 
 - Limitador único por processo: `x-ratelimit-remaining` e `x-ratelimit-reset` são lidos em toda resposta. Na primeira recusa (403 de rate limit secundário, 429, ou `remaining` zerado) o cliente calcula o bloqueio (`Retry-After`, o reset, ou 60 s sem header). Cada execução (um `source_health`, um `source_snapshot` ou uma chamada de tool) pode dormir no máximo uma vez, até 60 s, e tentar de novo; se for recusada de novo, ou se o bloqueio passar de 60 s, o cliente não dorme mais.
 - Enquanto o bloqueio vale, toda requisição falha na hora com a classe `rate limited`, sem ir à rede. Num snapshot isso termina a execução com pontos `unknown`, notas com a classe e a nota final `rate limit reached: ...`; no health vira o problema `rate limit reached: some checks were skipped`.
 - 5xx é repetido até 2 vezes, com espera de 1 s e 2 s.
-- As chamadas são sequenciais, para não acionar o limite de concorrência.
+- As requisições de `source_health` e `source_snapshot` rodam em paralelo, no máximo 4 por vez (abaixo do limite de concorrência secundário do GitHub); veja a próxima seção. As demais tools continuam sequenciais.
 - Header `X-GitHub-Api-Version: 2022-11-28` em todas as chamadas.
+
+## Prazo e concorrência por chamada (`source_health` e `source_snapshot`)
+
+O Hub corta qualquer `tools/call` em 120 s, então cada chamada tem um prazo único e as requisições independentes rodam em paralelo. As constantes ficam em `src/deadline.js`.
+
+- Prazo: `source_snapshot` 90 s e `source_health` 30 s, contados do início da chamada. Passou do prazo, o que falta é abandonado, as requisições em voo são abortadas (`AbortController`, nada continua rodando) e o resultado sai com o que já terminou
+- Concorrência: no máximo 4 requisições em voo por chamada (limite do GitHub para chamadas simultâneas). Repositórios, meses, listagens de atividade, alertas e a cobrança andam em paralelo dentro desse limite; as páginas de uma mesma listagem continuam em sequência. Requisição na fila quando o prazo chega nem é enviada
+- `Retry-After`, reset do rate limit e a espera de 1 s e 2 s do 5xx nunca dormem além do prazo restante: se a espera não cabe, o item falha na hora com a classe de origem (`rate limited` ou `github error <status>`). Uma recusa de rate limit com a espera já em curso aproveita essa mesma espera em vez de abrir outra, e o limite de uma espera por execução continua valendo
+- Abandonado por prazo: valores `null` com `completeness: unknown`, nunca 0. Uma nota por repositório, só com a classe: `<owner>/<repo>: time budget exhausted (N not collected)`, onde N conta meses de execuções, listagens de atividade e de alertas que não terminaram; as Actions minutes da conta têm a própria nota `actions_minutes: time budget exhausted (N not collected)`
+- `source_health`: o que o prazo cortar vira `skipped: time budget exhausted` (a verificação do token abandonada deixa `account.error` com a classe, `credential.state` `unknown` e `ok` falso). Repositório cuja checagem inicial não terminou fica com `reachable: null`, não `false`, e um problema `<owner>/<repo>/<projeto>: time budget exhausted (N not collected)`
+- Conteúdo igual com o GitHub respondendo a tempo: a saída do caminho feliz é idêntica à da versão anterior para as mesmas respostas (teste diferencial contra a saída gravada da `main`, com camada HTTP falsa)
 
 ## Segurança
 

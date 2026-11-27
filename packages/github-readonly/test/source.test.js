@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { MAX_CONCURRENCY } from "../src/deadline.js";
 import { collectSourceHealth, collectSourceSnapshot } from "../src/source.js";
 import {
   NOW,
@@ -318,7 +319,7 @@ test("a secondary limit on a 13 month two repository snapshot stops the whole ru
   const snapshot = await collectSourceSnapshot(ctx, { from: "2025-11-01", to: "2026-11-18" }, NOW);
   assertSnapshotShape(snapshot);
   parseSourceSnapshot(snapshot);
-  assert.ok(ctx.calls.length <= 3);
+  assert.ok(ctx.calls.length <= 3 * MAX_CONCURRENCY, `calls ${ctx.calls.length}`);
   assert.ok(ctx.delays.reduce((total, ms) => total + ms, 0) <= 60000);
   for (const series of snapshot.series) {
     for (const point of series.points) {

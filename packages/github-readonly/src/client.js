@@ -1,3 +1,4 @@
+import { combineSignals, currentScope, raceAbort, scopedCall, TimeBudgetError } from "./deadline.js";
 import { MAX_RETRY_DELAY_MS, defaultSleep, messageOf, nextLink, parseRetryAfter } from "./util.js";
 
 export const BASE_URL = "https://api.github.com";
@@ -65,7 +66,27 @@ export function createClient({
 }) {
   const secrets = [token];
   const origin = new URL(baseUrl).origin;
-  const state = { blockedUntilMs: 0, waitUsed: false, hitLimit: false, rateLimit: null, tokenExpiresAt: null };
+  const state = { blockedUntilMs: 0, waitUsed: false, waiting: null, hitLimit: false, rateLimit: null, tokenExpiresAt: null };
+
+  function fitsBudget(ms) {
+    const scope = currentScope();
+    return scope === null || ms < scope.remainingMs();
+  }
+
+  function pause(ms) {
+    const scope = currentScope();
+    if (scope === null) return sleep(ms);
+    return raceAbort(sleep(ms, scope.signal), scope.signal);
+  }
+
+  function sharedWait(ms) {
+    state.waitUsed = true;
+    const wait = pause(ms).finally(() => {
+      if (state.waiting === wait) state.waiting = null;
+    });
+    state.waiting = wait;
+    return wait;
+  }
 
   function rateLimitDelay(response) {
     const headers = response.headers;
@@ -114,15 +135,15 @@ export function createClient({
   }
 
   async function waitIfBlocked() {
+    if (state.waiting !== null) await state.waiting;
     const wait = state.blockedUntilMs - now();
     if (wait <= 0) return;
-    if (wait > MAX_RETRY_DELAY_MS || state.waitUsed) {
+    if (wait > MAX_RETRY_DELAY_MS || state.waitUsed || !fitsBudget(wait)) {
       state.hitLimit = true;
       throw new GithubApiError("rate limit active", { status: 429, rateLimited: true, retryAfterMs: wait, blocked: true });
     }
-    state.waitUsed = true;
     state.blockedUntilMs = 0;
-    await sleep(wait);
+    await sharedWait(wait);
   }
 
   async function send(method, pathOrUrl, { query } = {}) {
@@ -130,21 +151,28 @@ export function createClient({
       throw refusal(`Method ${method} ${pathOrUrl} is not allowed: this client is read-only`);
     }
     const url = resolveTarget(pathOrUrl, query);
-    await waitIfBlocked();
+    return scopedCall(async (scopeSignal) => {
+      await waitIfBlocked();
+      return exchange(url, scopeSignal);
+    });
+  }
+
+  async function exchange(url, scopeSignal) {
     const init = {
-      method,
+      method: "GET",
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: "application/vnd.github+json",
         "X-GitHub-Api-Version": API_VERSION,
         "User-Agent": "vbss-mcp-github-readonly",
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: combineSignals(AbortSignal.timeout(timeoutMs), scopeSignal ?? undefined),
     };
     let response;
     try {
-      response = await fetchImpl(url.toString(), init);
+      response = await raceAbort(fetchImpl(url.toString(), init), scopeSignal ?? undefined);
     } catch (error) {
+      if (scopeSignal?.aborted) throw new TimeBudgetError();
       throw new GithubApiError(`request failed: ${messageOf(error, secrets)}`);
     }
     const remaining = numberHeader(response.headers, "x-ratelimit-remaining");
@@ -157,9 +185,10 @@ export function createClient({
     let payload = null;
     let unreadable = false;
     try {
-      const text = await response.text();
+      const text = await raceAbort(response.text(), scopeSignal ?? undefined);
       payload = text ? JSON.parse(text) : null;
     } catch (error) {
+      if (scopeSignal?.aborted) throw new TimeBudgetError();
       if (!(error instanceof SyntaxError)) {
         throw new GithubApiError(`failed to read response: ${messageOf(error, secrets)}`, { status: response.status });
       }
@@ -188,17 +217,23 @@ export function createClient({
       } catch (error) {
         if (error.rateLimited && !error.blocked) {
           const delay = error.retryAfterMs ?? DEFAULT_RATE_LIMIT_WAIT_MS;
-          if (state.waitUsed || delay > MAX_RETRY_DELAY_MS) {
+          if (state.waiting !== null) {
+            state.hitLimit = true;
+            await state.waiting;
+            continue;
+          }
+          if (state.waitUsed || delay > MAX_RETRY_DELAY_MS || !fitsBudget(delay)) {
             block(delay);
             throw error;
           }
-          state.waitUsed = true;
           state.hitLimit = true;
-          await sleep(delay);
+          await sharedWait(delay);
           continue;
         }
         if (error.status >= 500 && error.status <= 599 && serverFailures < 2) {
-          await sleep(1000 * 2 ** serverFailures);
+          const delay = 1000 * 2 ** serverFailures;
+          if (!fitsBudget(delay)) throw error;
+          await pause(delay);
           serverFailures += 1;
           continue;
         }

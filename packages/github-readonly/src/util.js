@@ -44,7 +44,10 @@ export function messageOf(error, secrets = []) {
   return redact(error?.message ? error.message : String(error), secrets);
 }
 
+export const BUDGET_CLASS = "time budget exhausted";
+
 export function errorClass(error, { permission = null } = {}) {
+  if (error?.name === "TimeBudgetError") return BUDGET_CLASS;
   if (error?.name !== "GithubApiError") return "internal error";
   if (error.kind === "shape") return "unexpected response";
   if (error.kind === "refused") return "refused url";
@@ -80,8 +83,16 @@ export function parseRetryAfter(value, nowMs = Date.now()) {
 
 export const MAX_RETRY_DELAY_MS = 60000;
 
-export function defaultSleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export function defaultSleep(ms, signal) {
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener("abort", finish, { once: true });
+  });
 }
 
 export function nextLink(header) {

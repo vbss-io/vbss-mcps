@@ -37,24 +37,23 @@ export function summarizeRuns(runs) {
   };
 }
 
-export async function loadRunWindows(client, repo, windows, { today, timeZone }) {
-  const loaded = [];
-  for (const window of windows) {
-    if (window.from > today) {
-      loaded.push({ window, state: "future", runs: [], truncated: false, totalCount: null, error: null });
-      continue;
-    }
-    try {
-      const result = await fetchWorkflowRuns(client, repo, {
-        createdFrom: isoSeconds(dayStartMs(window.from, timeZone)),
-        createdTo: isoSeconds(dayEndMs(window.to, timeZone)),
-      });
-      loaded.push({ window, state: "ok", runs: result.runs, truncated: result.truncated, totalCount: result.totalCount, error: null });
-    } catch (error) {
-      loaded.push({ window, state: "error", runs: [], truncated: false, totalCount: null, error: errorClass(error, { permission: "actions" }) });
-    }
-  }
-  return loaded;
+export function loadRunWindows(client, repo, windows, { today, timeZone }) {
+  return Promise.all(
+    windows.map(async (window) => {
+      if (window.from > today) {
+        return { window, state: "future", runs: [], truncated: false, totalCount: null, error: null };
+      }
+      try {
+        const result = await fetchWorkflowRuns(client, repo, {
+          createdFrom: isoSeconds(dayStartMs(window.from, timeZone)),
+          createdTo: isoSeconds(dayEndMs(window.to, timeZone)),
+        });
+        return { window, state: "ok", runs: result.runs, truncated: result.truncated, totalCount: result.totalCount, error: null };
+      } catch (error) {
+        return { window, state: "error", runs: [], truncated: false, totalCount: null, error: errorClass(error, { permission: "actions" }) };
+      }
+    })
+  );
 }
 
 export function runWindowCompleteness(entry, today) {
@@ -86,9 +85,11 @@ export async function loadActivity(client, repo, range, { today, timeZone }) {
   const end = range.to < today ? range.to : today;
   const sinceMs = dayStartMs(range.from, timeZone);
   const untilMs = dayEndMs(end, timeZone);
-  const commits = await guarded(() => fetchCommits(client, repo, { sinceIso: isoSeconds(sinceMs), untilIso: isoSeconds(untilMs) }), "contents");
-  const pulls = await guarded(() => fetchPulls(client, repo, { sinceMs }), "pull requests");
-  const issues = await guarded(() => fetchIssues(client, repo, { sinceIso: isoSeconds(sinceMs) }), "issues");
+  const [commits, pulls, issues] = await Promise.all([
+    guarded(() => fetchCommits(client, repo, { sinceIso: isoSeconds(sinceMs), untilIso: isoSeconds(untilMs) }), "contents"),
+    guarded(() => fetchPulls(client, repo, { sinceMs }), "pull requests"),
+    guarded(() => fetchIssues(client, repo, { sinceIso: isoSeconds(sinceMs) }), "issues"),
+  ]);
   return { commits, pulls, issues };
 }
 
