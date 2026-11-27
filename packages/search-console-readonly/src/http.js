@@ -1,3 +1,5 @@
+import { currentScope, fitsBudget, pause, raceAbort, scopedCall, TimeBudgetError } from "./deadline.js";
+
 export const MAX_RETRIES = 3;
 export const BASE_DELAY_MS = 1000;
 export const MAX_DELAY_MS = 60000;
@@ -11,8 +13,16 @@ export class GoogleApiError extends Error {
   }
 }
 
-export function defaultSleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export function defaultSleep(ms, signal) {
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener("abort", finish, { once: true });
+  });
 }
 
 export function parseRetryAfter(value, nowMs) {
@@ -42,6 +52,26 @@ function isRetryable(status) {
   return status === 429 || status >= 500;
 }
 
+async function sendOnce(fetchImpl, url, init, scopeSignal) {
+  if (scopeSignal === null) return fetchImpl(url, init);
+  try {
+    return await raceAbort(fetchImpl(url, { ...init, signal: scopeSignal }), scopeSignal);
+  } catch (error) {
+    if (scopeSignal.aborted) throw new TimeBudgetError();
+    throw error;
+  }
+}
+
+export async function readText(response) {
+  const scope = currentScope();
+  try {
+    return await raceAbort(response.text(), scope?.signal);
+  } catch (error) {
+    if (scope?.signal.aborted) throw new TimeBudgetError();
+    throw error;
+  }
+}
+
 export async function fetchWithRetry(
   fetchImpl,
   url,
@@ -49,12 +79,13 @@ export async function fetchWithRetry(
   { sleep = defaultSleep, now = () => Date.now(), retries = MAX_RETRIES } = {}
 ) {
   for (let attempt = 0; ; attempt++) {
-    const response = await fetchImpl(url, init);
+    const response = await scopedCall((signal) => sendOnce(fetchImpl, url, init, signal));
     if (!isRetryable(response.status) || attempt >= retries) return response;
     const retryAfter = parseRetryAfter(response.headers?.get?.("retry-after"), now());
     const delay = Math.min(retryAfter ?? BASE_DELAY_MS * 2 ** attempt, MAX_DELAY_MS);
+    if (!fitsBudget(delay)) return response;
     await Promise.resolve(response.body?.cancel?.()).catch(() => {});
-    await sleep(delay);
+    await pause(sleep, delay);
   }
 }
 
@@ -97,7 +128,7 @@ export function createGoogleClient({ auth, fetchImpl, sleep = defaultSleep, now 
     assertAllowedRequest(method, url);
     let refreshed = false;
     for (;;) {
-      const token = await auth.getToken();
+      const token = await raceAbort(auth.getToken(), currentScope()?.signal);
       let response;
       const attempt = onAttempt
         ? async (target, init) => {
@@ -121,10 +152,10 @@ export function createGoogleClient({ auth, fetchImpl, sleep = defaultSleep, now 
           { sleep, now, retries }
         );
       } catch (error) {
-        if (error?.budgetExhausted === true || error?.stateUnavailable === true) throw error;
+        if (error instanceof TimeBudgetError || error?.budgetExhausted === true || error?.stateUnavailable === true) throw error;
         throw new GoogleApiError("Google API network error");
       }
-      const text = await response.text();
+      const text = await readText(response);
       if (response.status === 401 && !refreshed) {
         refreshed = true;
         auth.invalidate();

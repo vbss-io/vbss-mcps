@@ -2,7 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { MAX_INSPECT_PER_SITE, settingsOf } from "./config.js";
-import { errorClass, median } from "./util.js";
+import { isBudgetError } from "./deadline.js";
+import { BUDGET_CLASS, errorClass, median } from "./util.js";
 
 export const INSPECT_URL = "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect";
 export const COVERAGE_CLASSES = ["crawled_not_indexed", "discovered_not_indexed", "blocked", "error", "other"];
@@ -169,6 +170,7 @@ export async function inspectSite(ctx, site, urls, day) {
   const entry = cacheFor(ctx, site.siteUrl, day);
   const list = urls.slice(0, MAX_INSPECT_PER_SITE);
   let stateUnavailable = false;
+  let timeBudget = false;
   const onAttempt = () => {
     const slot = takeSlot(entry);
     if (slot === "error") throw new StateUnavailableError();
@@ -181,6 +183,10 @@ export async function inspectSite(ctx, site, urls, day) {
       const data = await ctx.client.request("POST", INSPECT_URL, { inspectionUrl: url, siteUrl: site.siteUrl }, { retries: 0, onAttempt });
       remember(entry, url, summarizeInspection(data, ctx.now().getTime()) ?? { failed: true });
     } catch (error) {
+      if (isBudgetError(error)) {
+        timeBudget = true;
+        break;
+      }
       if (error?.stateUnavailable === true) {
         stateUnavailable = true;
         break;
@@ -199,6 +205,7 @@ export async function inspectSite(ctx, site, urls, day) {
     failed: states.filter((state) => state?.failed).length,
     unchecked: states.filter((state) => !state).length,
     unavailable: unavailableReason(entry) ?? (stateUnavailable ? STATE_DIR_UNAVAILABLE : null),
+    ...(timeBudget ? { timeBudget: true } : {}),
   };
 }
 
@@ -223,13 +230,15 @@ export function unknownInspection(site, day) {
   return { series, notes: [] };
 }
 
-export async function collectInspection(ctx, site, urls, day) {
+export async function collectInspection(ctx, site, urls, day, tally = { missed: 0 }) {
   const label = `${site.project} (${site.siteUrl})`;
   const outcome = await inspectSite(ctx, site, urls, day);
   const dims = { project: site.project };
   const notes = [];
   if (outcome.unavailable) {
     notes.push(`${label}: url inspection unavailable, ${outcome.unavailable}`);
+  } else if (outcome.timeBudget) {
+    tally.missed += 1;
   } else if (outcome.unchecked > 0) {
     notes.push(`${label}: url inspection call budget reached (${MAX_INSPECT_PER_SITE} calls per site per day), ${outcome.unchecked} URLs not inspected today`);
   }
@@ -264,6 +273,7 @@ export async function collectInspection(ctx, site, urls, day) {
 export async function probeInspection(ctx, site, urls, day) {
   const outcome = await inspectSite(ctx, site, urls.slice(0, 1), day);
   if (outcome.unavailable) return { available: false, reason: outcome.unavailable };
+  if (outcome.timeBudget) return { available: false, reason: BUDGET_CLASS, timeBudget: true };
   if (outcome.unchecked > 0) return { available: false, reason: "call budget reached (urlInspection)" };
   if (outcome.results.length === 0) return { available: false, reason: "search console error (urlInspection)" };
   return { available: true, reason: null };

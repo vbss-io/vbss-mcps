@@ -1,5 +1,6 @@
 import { settingsOf } from "./config.js";
 import { addDays, formatDay } from "./dates.js";
+import { isBudgetError } from "./deadline.js";
 import { fetchBulkRows, LAG_DAYS } from "./gsc.js";
 import { isIsoDay, pagePath, safeCountry, safeDevice, stripPageUrl } from "./pii.js";
 import { compareStrings, errorClass, median } from "./util.js";
@@ -109,10 +110,14 @@ function groupByDay(rows, dimensionIndex) {
   return groups;
 }
 
-async function guarded(notes, label, resource, work) {
+async function guarded(notes, label, resource, work, tally) {
   try {
     return await work();
   } catch (error) {
+    if (isBudgetError(error)) {
+      tally.missed += 1;
+      return null;
+    }
     notes.push(`${label}: ${resource} query failed, ${errorClass(error, "searchAnalytics")}`);
     return null;
   }
@@ -126,10 +131,10 @@ function fetchDaily(ctx, site, windows, extra) {
   return fetchBulkRows(ctx.client, site.siteUrl, { from: windows.current.from, to: windows.current.to, dataState: "all", ...extra });
 }
 
-export async function collectDevices(ctx, site, windows, partialFrom) {
+export async function collectDevices(ctx, site, windows, partialFrom, tally = { missed: 0 }) {
   const label = `${site.project} (${site.siteUrl})`;
   const notes = [];
-  const result = await guarded(notes, label, "device", () => fetchDaily(ctx, site, windows, { dimensions: ["date", "device"] }));
+  const result = await guarded(notes, label, "device", () => fetchDaily(ctx, site, windows, { dimensions: ["date", "device"] }), tally);
   if (!result) return { series: [], notes };
   notes.push(...truncationNote(label, "device", result));
   const out = [];
@@ -142,10 +147,10 @@ export async function collectDevices(ctx, site, windows, partialFrom) {
   return { series: out, notes };
 }
 
-export async function collectCountries(ctx, site, windows, partialFrom) {
+export async function collectCountries(ctx, site, windows, partialFrom, tally = { missed: 0 }) {
   const label = `${site.project} (${site.siteUrl})`;
   const notes = [];
-  const result = await guarded(notes, label, "country", () => fetchDaily(ctx, site, windows, { dimensions: ["date", "country"] }));
+  const result = await guarded(notes, label, "country", () => fetchDaily(ctx, site, windows, { dimensions: ["date", "country"] }), tally);
   if (!result) return { series: [], notes };
   notes.push(...truncationNote(label, "country", result));
   const rows = foldRows(result.rows, 1, safeCountry);
@@ -179,14 +184,21 @@ export async function collectCountries(ctx, site, windows, partialFrom) {
   return { series: out, notes };
 }
 
-export async function collectTypes(ctx, site, windows, partialFrom, types) {
+export async function collectTypes(ctx, site, windows, partialFrom, types, tally = { missed: 0 }) {
   const label = `${site.project} (${site.siteUrl})`;
   const notes = [];
   const out = [];
-  for (const type of types) {
-    const result = await guarded(notes, label, `${type} type`, () => fetchDaily(ctx, site, windows, { dimensions: ["date"], type }));
+  const loaded = await Promise.all(
+    types.map(async (type) => {
+      const own = [];
+      const result = await guarded(own, label, `${type} type`, () => fetchDaily(ctx, site, windows, { dimensions: ["date"], type }), tally);
+      if (result) own.push(...truncationNote(label, `${type} type`, result));
+      return { type, result, own };
+    })
+  );
+  for (const { type, result, own } of loaded) {
+    notes.push(...own);
     if (!result) continue;
-    notes.push(...truncationNote(label, `${type} type`, result));
     out.push(
       ...dailySeries(
         site.project,
@@ -212,14 +224,23 @@ async function dailyMap(ctx, site, windows, filters) {
   return { byDay: groupByDay(result.rows, null).get("") ?? new Map(), truncated: result.truncated, hasRows: result.rows.length > 0 };
 }
 
-export async function collectBrand(ctx, site, windows, partialFrom, regex) {
+export async function collectBrand(ctx, site, windows, partialFrom, regex, tally = { missed: 0 }) {
   const label = `${site.project} (${site.siteUrl})`;
   const notes = [];
-  const loaded = await guarded(notes, label, "brand", async () => ({
-    total: await dailyMap(ctx, site, windows, []),
-    branded: await dailyMap(ctx, site, windows, [{ dimension: "query", operator: "includingRegex", expression: regex }]),
-    nonBranded: await dailyMap(ctx, site, windows, [{ dimension: "query", operator: "excludingRegex", expression: regex }]),
-  }));
+  const loaded = await guarded(
+    notes,
+    label,
+    "brand",
+    async () => {
+      const [total, branded, nonBranded] = await Promise.all([
+        dailyMap(ctx, site, windows, []),
+        dailyMap(ctx, site, windows, [{ dimension: "query", operator: "includingRegex", expression: regex }]),
+        dailyMap(ctx, site, windows, [{ dimension: "query", operator: "excludingRegex", expression: regex }]),
+      ]);
+      return { total, branded, nonBranded };
+    },
+    tally
+  );
   if (!loaded) return { series: [], notes };
   const truncated = loaded.total.truncated || loaded.branded.truncated || loaded.nonBranded.truncated;
   if (truncated) notes.push(`${label}: brand rows hit the cap, values are partial`);
@@ -339,7 +360,7 @@ const GROUP_METRICS = [
   ["pages_with_clicks", "pages", "pagesWithClicks"],
 ];
 
-export async function collectGroups(ctx, site, windows, partialFrom, groups) {
+export async function collectGroups(ctx, site, windows, partialFrom, groups, tally = { missed: 0 }) {
   const label = `${site.project} (${site.siteUrl})`;
   const notes = [];
   const names = [...groups.map((group) => group.name), "other"];
@@ -347,16 +368,27 @@ export async function collectGroups(ctx, site, windows, partialFrom, groups) {
     { window: windows.previous, partial: windows.previous.to >= partialFrom },
     { window: windows.current, partial: windows.current.to >= partialFrom },
   ];
+  const loaded = await Promise.all(
+    frames.map(async (frame) => {
+      const own = [];
+      const result = await guarded(
+        own,
+        label,
+        "page group",
+        () => fetchBulkRows(ctx.client, site.siteUrl, { from: frame.window.from, to: frame.window.to, dimensions: ["page"] }),
+        tally
+      );
+      if (result) own.push(...truncationNote(label, "page group", result));
+      return { frame, result, own };
+    })
+  );
   const summaries = [];
-  for (const frame of frames) {
-    const result = await guarded(notes, label, "page group", () =>
-      fetchBulkRows(ctx.client, site.siteUrl, { from: frame.window.from, to: frame.window.to, dimensions: ["page"] })
-    );
+  for (const { frame, result, own } of loaded) {
+    notes.push(...own);
     if (!result) {
       summaries.push(null);
       continue;
     }
-    notes.push(...truncationNote(label, "page group", result));
     const aggregated = aggregatePages(result.rows);
     summaries.push({
       groups: new Map(summarizeGroups(aggregated.entities, groups).map((entry) => [entry.name, entry])),
@@ -443,31 +475,43 @@ export function summarizePositionBuckets(entities) {
   return totals;
 }
 
-async function loadEntities(ctx, site, notes, label, kind, window, aggregate) {
-  const result = await guarded(notes, label, `${kind} opportunity`, () =>
-    fetchBulkRows(ctx.client, site.siteUrl, { from: window.from, to: window.to, dimensions: [kind] })
+async function loadEntities(ctx, site, notes, label, kind, window, aggregate, tally) {
+  const result = await guarded(
+    notes,
+    label,
+    `${kind} opportunity`,
+    () => fetchBulkRows(ctx.client, site.siteUrl, { from: window.from, to: window.to, dimensions: [kind] }),
+    tally
   );
   if (!result) return null;
   notes.push(...truncationNote(label, `${kind} opportunity`, result));
   return { entities: aggregate(result.rows).entities, partial: result.truncated, empty: result.rows.length === 0 };
 }
 
-export async function collectOpportunities(ctx, site, windows, partialFrom) {
+export async function collectOpportunities(ctx, site, windows, partialFrom, tally = { missed: 0 }) {
   const settings = settingsOf(ctx.config);
   const label = `${site.project} (${site.siteUrl})`;
   const notes = [];
   const current = windows.moverCurrent;
   const dims = { project: site.project };
   const windowPartial = current.to >= partialFrom;
-  const loaded = {};
-  for (const [kind, aggregate] of [
-    ["query", aggregateQueries],
-    ["page", aggregatePages],
-  ]) {
-    loaded[kind] = {
-      current: await loadEntities(ctx, site, notes, label, kind, current, aggregate),
-      previous: await loadEntities(ctx, site, notes, label, kind, windows.moverPrevious, aggregate),
-    };
+  const jobs = [
+    ["query", "current", current, aggregateQueries],
+    ["query", "previous", windows.moverPrevious, aggregateQueries],
+    ["page", "current", current, aggregatePages],
+    ["page", "previous", windows.moverPrevious, aggregatePages],
+  ];
+  const loadedJobs = await Promise.all(
+    jobs.map(async ([kind, which, window, aggregate]) => {
+      const own = [];
+      const value = await loadEntities(ctx, site, own, label, kind, window, aggregate, tally);
+      return { kind, which, value, own };
+    })
+  );
+  const loaded = { query: {}, page: {} };
+  for (const job of loadedJobs) {
+    notes.push(...job.own);
+    loaded[job.kind][job.which] = job.value;
   }
   const completeness = (...frames) => (windowPartial || frames.some((frame) => frame.partial) ? "partial" : "complete");
   const out = [];

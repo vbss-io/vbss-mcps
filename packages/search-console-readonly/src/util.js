@@ -83,7 +83,10 @@ export function int64Of(value) {
   return typeof value === "string" && /^\d{1,15}$/.test(value) ? Number(value) : null;
 }
 
+export const BUDGET_CLASS = "time budget exhausted";
+
 export function errorClass(error, resource) {
+  if (error?.name === "TimeBudgetError") return BUDGET_CLASS;
   const status = error?.status ?? null;
   if (status === null) return `network error (${resource})`;
   if (status === 404) return `not found (${resource})`;

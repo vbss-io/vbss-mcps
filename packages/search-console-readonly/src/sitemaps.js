@@ -1,3 +1,4 @@
+import { isBudgetError } from "./deadline.js";
 import { siteUrlPath } from "./gsc.js";
 import { safeContentType, safeSitemapPath } from "./pii.js";
 import { compareStrings, errorClass, int64Of } from "./util.js";
@@ -34,12 +35,16 @@ function point(day, value) {
   return { from: day, to: day, value, completeness: "complete" };
 }
 
-export async function collectSitemaps(ctx, site, today) {
+export async function collectSitemaps(ctx, site, today, tally = { missed: 0 }) {
   const label = `${site.project} (${site.siteUrl})`;
   let entries;
   try {
     entries = await listSitemaps(ctx, site);
   } catch (error) {
+    if (isBudgetError(error)) {
+      tally.missed += 1;
+      return { series: [], notes: [] };
+    }
     return { series: [], notes: [`${label}: sitemaps list failed, ${errorClass(error, "sitemaps")}`] };
   }
   const nowMs = ctx.now().getTime();

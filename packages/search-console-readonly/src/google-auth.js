@@ -1,6 +1,7 @@
 import { createPrivateKey, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { fetchWithRetry, defaultSleep, parseJsonSafe } from "./http.js";
+import { TimeBudgetError } from "./deadline.js";
+import { fetchWithRetry, defaultSleep, parseJsonSafe, readText } from "./http.js";
 import { redactSecrets } from "./util.js";
 
 export const TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -106,9 +107,10 @@ export function createTokenProvider({
         { sleep, now: () => now().getTime() }
       );
     } catch (error) {
+      if (error instanceof TimeBudgetError) throw error;
       throw new GoogleAuthError("Token exchange network error");
     }
-    const data = parseJsonSafe(await response.text());
+    const data = parseJsonSafe(await readText(response));
     if (!response.ok) {
       const code = /^[a-z][a-z_]{1,39}$/.test(data?.error ?? "") ? data.error : null;
       throw new GoogleAuthError(`Token exchange failed (HTTP ${response.status}${code ? `, ${code}` : ""})`, {

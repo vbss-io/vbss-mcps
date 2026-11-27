@@ -1,12 +1,13 @@
 import { collectBrand, collectCountries, collectDevices, collectGroups, collectOpportunities, collectTypes, enrichWindows } from "./analytics.js";
 import { settingsOf } from "./config.js";
+import { createCallScope, HEALTH_BUDGET_MS, isBudgetError, MAX_CONCURRENCY, SNAPSHOT_BUDGET_MS } from "./deadline.js";
 import { addDays, formatDay, isPartialWindow, monthWindows, parseRange, partialThreshold } from "./dates.js";
 import { LAG_DAYS, fetchSearchRows, lagNote, siteUrlPath } from "./gsc.js";
 import { collectInspection, probeInspection, unknownInspection } from "./inspection.js";
 import { isIsoDay, safePermissionLevel } from "./pii.js";
 import { collectSitemaps, listSitemaps } from "./sitemaps.js";
 import { GoogleAuthError } from "./google-auth.js";
-import { compareStrings, errorClass, messageOf, sha256, sortedDimensions } from "./util.js";
+import { BUDGET_CLASS, compareStrings, errorClass, messageOf, sha256, sortedDimensions } from "./util.js";
 
 export const CONTRACT_VERSION = 1;
 export const MAX_SNAPSHOT_MONTHS = 18;
@@ -31,23 +32,54 @@ function failureProblem(ctx, site, step, error, resource) {
   return `${site.project} (${site.siteUrl}): ${step} failed (${status ?? "no status"})${hint}: ${errorClass(error, resource)}`;
 }
 
+function budgetNote(label, count) {
+  return `${label}: ${BUDGET_CLASS} (${count} not collected)`;
+}
+
+function plannedProbes(settings, site) {
+  return (settings.features.has("sitemaps") ? 1 : 0) + ((settings.inspectUrls.get(site.siteUrl) ?? []).length > 0 ? 1 : 0);
+}
+
+async function probeSitemaps(ctx, site) {
+  try {
+    return { count: (await listSitemaps(ctx, site)).length };
+  } catch (error) {
+    return isBudgetError(error) ? { budget: true } : { error: errorClass(error, "sitemaps") };
+  }
+}
+
 async function probeFeatures(ctx, site, today, facts) {
   const prefix = site.project;
   const settings = settingsOf(ctx.config);
-  if (settings.features.has("sitemaps")) {
-    try {
-      const entries = await listSitemaps(ctx, site);
-      facts[`${prefix}.sitemaps`] = "available";
-      facts[`${prefix}.sitemapCount`] = entries.length;
-    } catch (error) {
-      facts[`${prefix}.sitemaps`] = `unavailable: ${errorClass(error, "sitemaps")}`;
-    }
-  }
   const urls = settings.inspectUrls.get(site.siteUrl) ?? [];
-  if (urls.length > 0) {
-    const probe = await probeInspection(ctx, site, urls, formatDay(today));
-    facts[`${prefix}.urlInspection`] = probe.available ? "available" : `unavailable: ${probe.reason}`;
+  const [sitemaps, inspection] = await Promise.all([
+    settings.features.has("sitemaps") ? probeSitemaps(ctx, site) : null,
+    urls.length > 0 ? probeInspection(ctx, site, urls, formatDay(today)) : null,
+  ]);
+  let missed = 0;
+  if (sitemaps?.budget) {
+    facts[`${prefix}.sitemaps`] = `skipped: ${BUDGET_CLASS}`;
+    missed += 1;
+  } else if (sitemaps?.error) {
+    facts[`${prefix}.sitemaps`] = `unavailable: ${sitemaps.error}`;
+  } else if (sitemaps) {
+    facts[`${prefix}.sitemaps`] = "available";
+    facts[`${prefix}.sitemapCount`] = sitemaps.count;
   }
+  if (inspection?.timeBudget) {
+    facts[`${prefix}.urlInspection`] = `skipped: ${BUDGET_CLASS}`;
+    missed += 1;
+  } else if (inspection) {
+    facts[`${prefix}.urlInspection`] = inspection.available ? "available" : `unavailable: ${inspection.reason}`;
+  }
+  return missed;
+}
+
+function abandonedSite(site, facts, count) {
+  facts[`${site.project}.reportOk`] = null;
+  facts[`${site.project}.errorStatus`] = null;
+  facts[`${site.project}.error`] = BUDGET_CLASS;
+  return { ok: false, facts, problems: [budgetNote(`${site.project} (${site.siteUrl})`, count)], latest: null, error: null };
 }
 
 async function checkSite(ctx, site, today) {
@@ -69,6 +101,7 @@ async function checkSite(ctx, site, today) {
       problems.push(`${site.project} (${site.siteUrl}): the service account is an unverified user, no data is available`);
     }
   } catch (error) {
+    if (isBudgetError(error)) return abandonedSite(site, facts, 2 + plannedProbes(settings, site));
     facts[`${prefix}.reportOk`] = false;
     facts[`${prefix}.errorStatus`] = error?.status ?? null;
     facts[`${prefix}.error`] = errorClass(error, "sites");
@@ -89,9 +122,11 @@ async function checkSite(ctx, site, today) {
     facts[`${prefix}.reportOk`] = true;
     facts[`${prefix}.recentDays`] = result.rows.length;
     facts[`${prefix}.latestDataDay`] = latest;
-    await probeFeatures(ctx, site, today, facts);
-    return { ok: permissionLevel !== "siteUnverifiedUser", facts, problems, latest, error: null };
+    const missed = await probeFeatures(ctx, site, today, facts);
+    if (missed > 0) problems.push(budgetNote(`${site.project} (${site.siteUrl})`, missed));
+    return { ok: permissionLevel !== "siteUnverifiedUser" && missed === 0, facts, problems, latest, error: null };
   } catch (error) {
+    if (isBudgetError(error)) return abandonedSite(site, facts, 1 + plannedProbes(settings, site));
     facts[`${prefix}.reportOk`] = false;
     facts[`${prefix}.errorStatus`] = error?.status ?? null;
     facts[`${prefix}.error`] = errorClass(error, "searchAnalytics");
@@ -100,7 +135,16 @@ async function checkSite(ctx, site, today) {
   }
 }
 
-export async function collectSourceHealth(ctx) {
+export async function collectSourceHealth(ctx, options = {}) {
+  const scope = createCallScope({ budgetMs: options.budgetMs ?? HEALTH_BUDGET_MS, concurrency: options.concurrency ?? MAX_CONCURRENCY });
+  try {
+    return await scope.run(() => healthWithin(ctx));
+  } finally {
+    scope.dispose();
+  }
+}
+
+async function healthWithin(ctx) {
   const now = ctx.now();
   const today = new Date(`${formatDay(now)}T00:00:00Z`);
   const settings = settingsOf(ctx.config);
@@ -120,22 +164,21 @@ export async function collectSourceHealth(ctx) {
   } catch (error) {
     tokenOk = false;
     credentialState = error?.code === "invalid_grant" ? "expired" : "unknown";
-    problems.push(`token exchange failed: ${error instanceof GoogleAuthError ? messageOf(error) : "unexpected error"}`);
+    const reason = isBudgetError(error) ? BUDGET_CLASS : error instanceof GoogleAuthError ? messageOf(error) : "unexpected error";
+    problems.push(`token exchange failed: ${reason}`);
   }
   details.tokenOk = tokenOk;
   let latestDataAt = null;
   let allOk = tokenOk;
-  if (tokenOk) {
-    for (const site of ctx.config.sites) {
-      const result = await checkSite(ctx, site, today);
-      Object.assign(details, result.facts);
-      problems.push(...result.problems);
-      if (!result.ok) allOk = false;
-      if (result.latest !== null && (latestDataAt === null || result.latest > latestDataAt)) {
-        latestDataAt = result.latest;
-      }
-      if (result.error?.status === 401) credentialState = "unknown";
+  const results = tokenOk ? await Promise.all(ctx.config.sites.map((site) => checkSite(ctx, site, today))) : [];
+  for (const result of results) {
+    Object.assign(details, result.facts);
+    problems.push(...result.problems);
+    if (!result.ok) allOk = false;
+    if (result.latest !== null && (latestDataAt === null || result.latest > latestDataAt)) {
+      latestDataAt = result.latest;
     }
+    if (result.error?.status === 401) credentialState = "unknown";
   }
   return {
     contractVersion: CONTRACT_VERSION,
@@ -184,7 +227,7 @@ function usesWindowSeries(ctx, site) {
   );
 }
 
-async function resolveFirstIncomplete(ctx, site, now, toDate, notes) {
+async function resolveFirstIncomplete(ctx, site, now, toDate, notes, tally) {
   if (!usesWindowSeries(ctx, site)) return null;
   const today = new Date(`${formatDay(now)}T00:00:00Z`);
   if (toDate < addDays(today, -PROBE_WINDOW_DAYS)) return null;
@@ -198,6 +241,10 @@ async function resolveFirstIncomplete(ctx, site, now, toDate, notes) {
     });
     return result.firstIncompleteDate;
   } catch (error) {
+    if (isBudgetError(error)) {
+      tally.missed += 1;
+      return null;
+    }
     notes.push(
       `${site.project} (${site.siteUrl}): first incomplete date unavailable, ${errorClass(error, "searchAnalytics")}, using the ${LAG_DAYS} day lag rule`
     );
@@ -205,90 +252,117 @@ async function resolveFirstIncomplete(ctx, site, now, toDate, notes) {
   }
 }
 
-async function collectEnrichment(ctx, site, { fromDate, toDate, now, firstIncomplete }) {
+async function collectEnrichment(ctx, site, { fromDate, toDate, now, firstIncomplete }, tally) {
   const settings = settingsOf(ctx.config);
   const today = formatDay(now);
   const todayDate = new Date(`${today}T00:00:00Z`);
   const partialFrom = partialThreshold(today, LAG_DAYS, firstIncomplete);
   const label = `${site.project} (${site.siteUrl})`;
-  const series = [];
-  const notes = [];
-  const absorb = (result) => {
-    series.push(...result.series);
-    notes.push(...result.notes);
-  };
+  const fixed = (notes, extra = []) => Promise.resolve({ series: extra, notes });
+  const tasks = [];
   const windows = enrichWindows(fromDate, toDate, now);
   if (windows) {
     const groups = settings.pageGroups.get(site.project) ?? [];
     const brand = settings.brandRegexes.get(site.project);
-    if (settings.features.has("devices")) absorb(await collectDevices(ctx, site, windows, partialFrom));
-    if (settings.features.has("countries")) absorb(await collectCountries(ctx, site, windows, partialFrom));
-    if (settings.types.length > 0) absorb(await collectTypes(ctx, site, windows, partialFrom, settings.types));
-    if (brand) absorb(await collectBrand(ctx, site, windows, partialFrom, brand));
-    if (groups.length > 0) absorb(await collectGroups(ctx, site, windows, partialFrom, groups));
-    if (settings.features.has("opportunities")) absorb(await collectOpportunities(ctx, site, windows, partialFrom));
+    if (settings.features.has("devices")) tasks.push(collectDevices(ctx, site, windows, partialFrom, tally));
+    if (settings.features.has("countries")) tasks.push(collectCountries(ctx, site, windows, partialFrom, tally));
+    if (settings.types.length > 0) tasks.push(collectTypes(ctx, site, windows, partialFrom, settings.types, tally));
+    if (brand) tasks.push(collectBrand(ctx, site, windows, partialFrom, brand, tally));
+    if (groups.length > 0) tasks.push(collectGroups(ctx, site, windows, partialFrom, groups, tally));
+    if (settings.features.has("opportunities")) tasks.push(collectOpportunities(ctx, site, windows, partialFrom, tally));
   } else {
-    notes.push(`${label}: the period starts in the future, enriched series were skipped`);
+    tasks.push(fixed([`${label}: the period starts in the future, enriched series were skipped`]));
   }
   const urls = settings.inspectUrls.get(site.siteUrl) ?? [];
   const wantsSitemaps = settings.features.has("sitemaps");
   if (fromDate <= todayDate && todayDate <= toDate) {
-    if (wantsSitemaps) absorb(await collectSitemaps(ctx, site, today));
-    if (urls.length > 0) absorb(await collectInspection(ctx, site, urls, today));
+    if (wantsSitemaps) tasks.push(collectSitemaps(ctx, site, today, tally));
+    if (urls.length > 0) tasks.push(collectInspection(ctx, site, urls, today, tally));
   } else if (wantsSitemaps || urls.length > 0) {
-    notes.push(`${label}: sitemap and url inspection series describe today, the period does not include it so they are unknown`);
-    if (urls.length > 0) absorb(unknownInspection(site, formatDay(toDate)));
+    tasks.push(fixed([`${label}: sitemap and url inspection series describe today, the period does not include it so they are unknown`]));
+    if (urls.length > 0) tasks.push(Promise.resolve(unknownInspection(site, formatDay(toDate))));
+  }
+  const series = [];
+  const notes = [];
+  for (const result of await Promise.all(tasks)) {
+    series.push(...result.series);
+    notes.push(...result.notes);
   }
   return { series, notes };
 }
 
-export async function collectSourceSnapshot(ctx, { from, to }) {
+async function collectSite(ctx, site, { windows, fromDate, toDate, now }) {
+  const label = `${site.project} (${site.siteUrl})`;
+  const today = formatDay(now);
+  const notes = [];
+  const tally = { missed: 0 };
+  const byMonth = new Map();
+  let failed = false;
+  const fetchWindow = async (window) => {
+    try {
+      return { window, result: await fetchSearchRows(ctx.client, site.siteUrl, { from: window.from, to: window.to, dimensions: [], limit: 1 }) };
+    } catch (error) {
+      return { window, error };
+    }
+  };
+  const first = await fetchWindow(windows[0]);
+  const rest = first.error
+    ? windows.slice(1).map((window) => ({ window, skipped: true }))
+    : await Promise.all(windows.slice(1).map(fetchWindow));
+  for (const outcome of [first, ...rest]) {
+    if (outcome.skipped) {
+      tally.missed += 1;
+      continue;
+    }
+    if (outcome.error) {
+      failed = true;
+      if (isBudgetError(outcome.error)) {
+        tally.missed += 1;
+        continue;
+      }
+      notes.push(`${label}: query for ${outcome.window.key} failed (${outcome.error?.status ?? "no status"}): ${errorClass(outcome.error, "searchAnalytics")}`);
+      break;
+    }
+    const row = outcome.result.rows[0];
+    if (row) {
+      byMonth.set(outcome.window.key, { clicks: row.clicks, impressions: row.impressions, ctr: row.ctr, position: row.position });
+    }
+  }
+  if (!failed && byMonth.size === 0) {
+    notes.push(`${label}: no rows returned for the period`);
+  }
+  const firstIncomplete = failed ? null : await resolveFirstIncomplete(ctx, site, now, toDate, notes, tally);
+  const series = seriesFor(site.project, windows, byMonth, today, firstIncomplete);
+  if (!failed) {
+    const enriched = await collectEnrichment(ctx, site, { fromDate, toDate, now, firstIncomplete }, tally);
+    series.push(...enriched.series);
+    notes.push(...enriched.notes);
+  }
+  if (tally.missed > 0) notes.push(budgetNote(label, tally.missed));
+  return { series, notes };
+}
+
+export async function collectSourceSnapshot(ctx, { from, to }, options = {}) {
   const now = ctx.now();
   const { fromDate, toDate } = parseRange(from, to);
   const windows = monthWindows(fromDate, toDate);
   if (windows.length > MAX_SNAPSHOT_MONTHS) {
     throw new Error(`Snapshot period spans ${windows.length} months, the maximum is ${MAX_SNAPSHOT_MONTHS}`);
   }
-  const today = formatDay(now);
   const fromDay = formatDay(fromDate);
   const toDay = formatDay(toDate);
-  const series = [];
   const notes = [];
   const lag = lagNote(toDate, now);
   if (lag) notes.push(lag);
-  for (const site of ctx.config.sites) {
-    const label = `${site.project} (${site.siteUrl})`;
-    const byMonth = new Map();
-    let failed = false;
-    for (const window of windows) {
-      try {
-        const result = await fetchSearchRows(ctx.client, site.siteUrl, {
-          from: window.from,
-          to: window.to,
-          dimensions: [],
-          limit: 1,
-        });
-        const row = result.rows[0];
-        if (row) {
-          byMonth.set(window.key, { clicks: row.clicks, impressions: row.impressions, ctr: row.ctr, position: row.position });
-        }
-      } catch (error) {
-        notes.push(`${label}: query for ${window.key} failed (${error?.status ?? "no status"}): ${errorClass(error, "searchAnalytics")}`);
-        failed = true;
-        break;
-      }
-    }
-    if (!failed && byMonth.size === 0) {
-      notes.push(`${label}: no rows returned for the period`);
-    }
-    const firstIncomplete = failed ? null : await resolveFirstIncomplete(ctx, site, now, toDate, notes);
-    series.push(...seriesFor(site.project, windows, byMonth, today, firstIncomplete));
-    if (!failed) {
-      const enriched = await collectEnrichment(ctx, site, { fromDate, toDate, now, firstIncomplete });
-      series.push(...enriched.series);
-      notes.push(...enriched.notes);
-    }
+  const scope = createCallScope({ budgetMs: options.budgetMs ?? SNAPSHOT_BUDGET_MS, concurrency: options.concurrency ?? MAX_CONCURRENCY });
+  let parts;
+  try {
+    parts = await scope.run(() => Promise.all(ctx.config.sites.map((site) => collectSite(ctx, site, { windows, fromDate, toDate, now }))));
+  } finally {
+    scope.dispose();
   }
+  const series = parts.flatMap((part) => part.series);
+  notes.push(...parts.flatMap((part) => part.notes));
   const key = (entry) => `${entry.dimensions.project}|${entry.metric}|${sortedDimensions(entry.dimensions)}`;
   series.sort((a, b) => compareStrings(key(a), key(b)));
   const period = { from: `${fromDay}T00:00:00.000Z`, to: `${toDay}T23:59:59.000Z` };

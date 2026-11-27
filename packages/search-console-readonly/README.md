@@ -111,7 +111,19 @@ Chamadas à API por site em um snapshot com tudo ligado (no padrão, sem nenhuma
 | `sitemaps` | 1, mais 1 por sitemap index (até 20); só se o período inclui hoje |
 | `GSC_INSPECT_URLS` | até 20 inspeções (orçamento diário); só se o período inclui hoje |
 
-Rode um snapshot por dia: o limite de carga do Google (10 minutos e 1 dia) não tem número publicado e as consultas vão em sequência.
+Rode um snapshot por dia: o limite de carga do Google (10 minutos e 1 dia) não tem número publicado e as consultas passam por um limitador de 4 requisições em voo por chamada (seção abaixo).
+
+## Prazo e concorrência por chamada (`source_health` e `source_snapshot`)
+
+O Hub corta qualquer `tools/call` em 120 s, então cada chamada tem um prazo único e as consultas independentes rodam em paralelo. As constantes ficam em `src/deadline.js`.
+
+- Prazo: `source_snapshot` 90 s e `source_health` 30 s, contados do início da chamada. Passou do prazo, o que falta é abandonado, as requisições em voo são abortadas (`AbortController`, nada continua rodando) e o resultado sai com o que já terminou. A tool `search_analytics` não tem prazo próprio
+- Concorrência: no máximo 4 requisições em voo por chamada (limite adotado para respeitar a cota do Search Console). Sites, meses, coletores de série (devices, countries, tipos, marca, grupos, oportunidades, sitemaps, inspeção) e as consultas de cada coletor andam em paralelo dentro desse limite. A URL Inspection de um mesmo site continua em sequência, para o orçamento de chamadas por dia ser consumido na mesma ordem de antes. Requisição na fila quando o prazo chega nem é enviada
+- `Retry-After` e o backoff do 429 e do 5xx nunca dormem além do prazo restante: se a espera não cabe, a resposta de erro é devolvida na hora e o item vira `null` com `unknown` e a nota com a classe (`rate limited (searchAnalytics)`). Espera que cabe continua sendo feita, e o sono é interrompido no prazo
+- Abandonado por prazo: valores `null` com `completeness: unknown`, nunca 0. As séries mensais saem como pontos `unknown`; as séries de forma variável (devices, countries, tipos, marca, sitemaps) não saem; grupos de página, oportunidades e inspeção saem `unknown` ou `partial` como já saíam quando a consulta falhava. Uma nota por site, só com a classe: `<projeto> (<siteUrl>): time budget exhausted (N not collected)`, onde N conta meses, coletores e sondagens que não terminaram
+- Inspeção abandonada por prazo não é gravada como falha do dia (o resultado só é lembrado quando o Google respondeu). A chamada já enviada continua contando no orçamento de 20 por dia
+- `source_health`: o que o prazo cortar vira `skipped: time budget exhausted` (sitemaps e URL Inspection), e a consulta do site abandonada deixa `reportOk` e `errorStatus` em `null` e `error` com a classe, com um problema `<projeto> (<siteUrl>): time budget exhausted (N not collected)` e `ok` falso. Troca de token abandonada gera `token exchange failed: time budget exhausted`, `tokenOk` falso e `credential.state` `unknown`
+- Conteúdo igual com o Google respondendo a tempo: a saída do caminho feliz é idêntica à da versão anterior para as mesmas respostas (teste diferencial contra a saída gravada da `main`, com camada HTTP falsa)
 
 ## Limites e segurança
 

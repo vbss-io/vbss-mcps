@@ -204,9 +204,10 @@ test("source_health reports a healthy source with the contract shape", async () 
   }
   assert.equal(env.apiCalls[0].method, "GET");
   assert.equal(env.apiCalls[0].url, "https://www.googleapis.com/webmasters/v3/sites/https%3A%2F%2Fwww.acme.test%2F");
-  assert.deepEqual(env.apiCalls[1].body.dimensions, ["date"]);
-  assert.equal(env.apiCalls[1].body.startDate, "2026-11-08");
-  assert.equal(env.apiCalls[1].body.endDate, "2026-11-18");
+  const acmeQuery = env.apiCalls.find((call) => call.method === "POST" && call.url.includes("acme.test"));
+  assert.deepEqual(acmeQuery.body.dimensions, ["date"]);
+  assert.equal(acmeQuery.body.startDate, "2026-11-08");
+  assert.equal(acmeQuery.body.endDate, "2026-11-18");
 });
 
 test("source_health with no recent data is ok with a null latestDataAt", async () => {
