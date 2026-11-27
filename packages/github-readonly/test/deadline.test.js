@@ -72,6 +72,8 @@ test("raceAbort passes values through, rejects on abort and ignores a missing si
   await assert.rejects(hung, TimeBudgetError);
   await assert.rejects(() => raceAbort(neverSettles(), controller.signal), TimeBudgetError);
   await assert.rejects(() => raceAbort(Promise.reject(new Error("inner")), new AbortController().signal), /inner/);
+  await assert.rejects(() => raceAbort(Promise.reject(new Error("late")), controller.signal), TimeBudgetError);
+  await tick(5);
 });
 
 test("the call scope expires once, aborts its signal and exposes the remaining budget", async () => {

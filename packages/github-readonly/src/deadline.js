@@ -63,7 +63,10 @@ export function createLimiter(limit) {
 export function raceAbort(promise, signal) {
   if (!signal) return promise;
   return new Promise((resolve, reject) => {
-    if (signal.aborted) return reject(new TimeBudgetError());
+    if (signal.aborted) {
+      promise.catch(() => {});
+      return reject(new TimeBudgetError());
+    }
     const onAbort = () => reject(new TimeBudgetError());
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
