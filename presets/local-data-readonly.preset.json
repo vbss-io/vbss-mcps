@@ -1,0 +1,29 @@
+{
+  "id": "local-data-readonly",
+  "name": "Local CSV and JSON data",
+  "description": "Monthly totals computed from CSV or JSON exports in a local folder (bank statements, sales exports, spreadsheets), mapped to metrics by a small configuration file. Nothing leaves your machine and nothing is written.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "local-data-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-local-data-readonly"],
+    "collect": { "everyHours": 24, "lookbackDays": 62 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "LOCAL_DATA_DIR", "description": "Absolute path of the folder that holds your exports. Everything the server reads stays inside it.", "required": true, "secret": false, "example": "/path/to/exports" },
+    { "key": "LOCAL_DATA_CONFIG", "description": "Optional path of the mapping JSON, relative to the data folder. Without it the server reads local-data.config.json inside the data folder.", "required": false, "secret": false, "example": "local-data.config.json" },
+    { "key": "LOCAL_DATA_TIMEZONE", "description": "Optional IANA time zone used to turn timestamps with a time zone into calendar dates, and to decide what today is. Defaults to UTC.", "required": false, "secret": false, "example": "America/New_York" }
+  ],
+  "steps": [
+    "Put the CSV or JSON files you want to summarize in one folder and use its absolute path as LOCAL_DATA_DIR.",
+    "Create local-data.config.json in that folder with a datasets list. Each dataset needs: name, files (a glob relative to the folder), format (csv or json), dateField, dateFormat (YYYY-MM-DD, DD/MM/YYYY or ISO), valueField, unit and metric.",
+    "Optional dataset fields: delimiter for CSV (comma, semicolon, tab or vertical bar), decimal (a dot or a comma), dimensions (columns to split by) and filters (field equals or notEquals a value).",
+    "Keep dimensions to categories such as a plan or a status, never to columns with names, e-mails or other personal data.",
+    "Create the env file template from this preset, fill in the values yourself and point the source at that file. Delete any optional line you do not use.",
+    "Test the source: problems with the folder or the mapping file are listed there, and the file is read again on every call, so you can fix it without restarting.",
+    "Collect once and check that the monthly totals match your files."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/local-data-readonly#readme"
+}

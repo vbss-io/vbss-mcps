@@ -1,0 +1,38 @@
+{
+  "id": "search-console-readonly",
+  "name": "Google Search Console",
+  "description": "Monthly Search Console clicks, impressions, CTR and position per site, with optional device and country splits, page groups, brand versus non-brand, ranking opportunities, sitemap health and URL indexing checks.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "search-console-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-search-console-readonly"],
+    "collect": { "everyHours": 24, "lookbackDays": 62 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "GOOGLE_APPLICATION_CREDENTIALS", "description": "Absolute path of the service account JSON key file you download from Google Cloud (IAM and admin > Service accounts > Keys). Keep the file outside any repository.", "required": true, "secret": true },
+    { "key": "GSC_SITES", "description": "Comma-separated list of siteUrl|project entries. The site is exactly the Search Console property: a URL prefix ending in a slash, or sc-domain:example.com for a domain property. The project is the name you want in CC Hub and must be unique.", "required": true, "secret": false, "example": "sc-domain:example.com|my-site" },
+    { "key": "GSC_SNAPSHOT_FEATURES", "description": "Optional comma-separated extra series: devices, countries, opportunities, sitemaps. Off by default; none also means off.", "required": false, "secret": false, "example": "devices,countries" },
+    { "key": "GSC_TYPES", "description": "Optional comma-separated extra search types with their own daily series: web, image, video, news, discover, googleNews, webMultimodal.", "required": false, "secret": false, "example": "web,image" },
+    { "key": "GSC_PAGE_GROUPS", "description": "Optional page groups by path glob, written project:name=glob,glob and separated by semicolons. A glob starts with a slash; * matches inside one path segment and ** several. The first matching rule wins and the rest fall into other.", "required": false, "secret": false, "example": "my-site:blog=/blog/**;my-site:docs=/docs/**" },
+    { "key": "GSC_BRAND_REGEX_MY_SITE", "description": "Optional brand regex (RE2, run by Google) splitting brand from non-brand queries. Name pattern: GSC_BRAND_REGEX_<PROJECT>, project in uppercase, other characters as underscores (my-site gives MY_SITE). Delete this line if no project has that name: it would stop the server.", "required": false, "secret": false, "example": "(?i)example" },
+    { "key": "GSC_INSPECT_URLS", "description": "Optional absolute URLs, separated by a vertical bar, sampled with URL Inspection to count indexed pages. Each URL must sit under a listed site; at most 20 per site.", "required": false, "secret": false, "example": "https://www.example.com/|https://www.example.com/blog/" },
+    { "key": "GSC_STATE_DIR", "description": "Optional absolute path of a folder that lets several processes share the daily URL Inspection budget. Without it the budget is per process.", "required": false, "secret": false, "example": "/path/to/gsc-state" },
+    { "key": "GSC_MIN_IMPRESSIONS", "description": "Optional impressions floor, default 50. Query rows below it are suppressed and counted.", "required": false, "secret": false, "example": "50" },
+    { "key": "GSC_MOVER_MIN_CLICKS", "description": "Optional minimum click change for a query or page to count as a mover, default 5.", "required": false, "secret": false, "example": "5" },
+    { "key": "GSC_ALLOW_RAW_QUERIES", "description": "Optional. Set to 1 to let agents ask for raw query text in the live search analytics tool. Any other value keeps it blocked, and snapshots never carry query text.", "required": false, "secret": false, "example": "0" }
+  ],
+  "steps": [
+    "In the Google Cloud Console pick or create a project and enable the Google Search Console API under APIs and services > Library.",
+    "Under IAM and admin > Service accounts create a service account. It needs no role in the Cloud project.",
+    "Open the service account > Keys > Add key > Create new key > JSON, and save the file outside any repository. Use its absolute path in GOOGLE_APPLICATION_CREDENTIALS.",
+    "In Search Console open the property > Settings > Users and permissions > Add user, enter the service account e-mail and choose the Restricted permission. Repeat for every property you list.",
+    "List each property exactly as Search Console names it, as siteUrl|project in GSC_SITES: a URL prefix ends with a slash, a domain property starts with sc-domain:.",
+    "Optional: turn on extra series, page groups, brand regular expressions or URL Inspection. URL Inspection may need more than the Restricted permission, so test it before relying on it. Delete any optional line you do not use.",
+    "Create the env file template from this preset, fill in the values yourself and point the source at that file.",
+    "Test the source: a 403 means the service account was not added to that property, a 404 means the site URL does not match exactly. Then collect once."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/search-console-readonly#readme"
+}

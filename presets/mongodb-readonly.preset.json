@@ -1,0 +1,43 @@
+{
+  "id": "mongodb-readonly",
+  "name": "MongoDB metrics",
+  "description": "Aggregated counts and sums from MongoDB or Cosmos DB (Mongo API) collections, by month or day with optional safe dimensions, defined in a metrics file. Only aggregates leave the database, never documents.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "mongodb-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-mongodb-readonly"],
+    "collect": { "everyHours": 24, "lookbackDays": 62 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "MONGO_ORGS", "description": "Comma-separated list of organization keys you choose (one per database server). Every key needs its own MONGO_<ORG>_* variables; this template shows one org called ACME, rename ACME to your key in uppercase.", "required": true, "secret": false, "example": "acme" },
+    { "key": "MONGO_ACME_METRICS_FILE", "description": "Absolute path of the JSON file that defines the metrics (see the setup steps). Without it the source tools are not available at all.", "required": true, "secret": false, "example": "/path/to/acme-metrics.json" },
+    { "key": "MONGO_ACME_URL", "description": "Connection string of a read-only database user, for example mongodb://user:password@host:27017/dbname?authSource=admin. It contains a password. Use this or the HOST variable below; leave the other empty.", "required": false, "secret": true },
+    { "key": "MONGO_ACME_HOST", "description": "Database host, used only when no connection string is set.", "required": false, "secret": false, "example": "db.example.com" },
+    { "key": "MONGO_ACME_PORT", "description": "Optional database port when using the host variable. Defaults to 27017.", "required": false, "secret": false, "example": "27017" },
+    { "key": "MONGO_ACME_USER", "description": "Read-only database user name, used with the host variable.", "required": false, "secret": false, "example": "readonly" },
+    { "key": "MONGO_ACME_PASSWORD", "description": "Password of that database user, used with the host variable.", "required": false, "secret": true },
+    { "key": "MONGO_ACME_DATABASE", "description": "Optional default database name when using the host variable. Defaults to test.", "required": false, "secret": false, "example": "mydb" },
+    { "key": "MONGO_ACME_AUTH_SOURCE", "description": "Optional authentication database when using the host variable. Defaults to admin.", "required": false, "secret": true },
+    { "key": "MONGO_ACME_TLS", "description": "Optional. Set to true to connect with TLS when using the host variable.", "required": false, "secret": false, "example": "true" },
+    { "key": "MONGO_ACME_TLS_VERIFY", "description": "Optional. Set to false only as a last resort to skip certificate verification. For a private certificate authority set NODE_EXTRA_CA_CERTS instead.", "required": false, "secret": false, "example": "true" },
+    { "key": "MONGO_ACME_LABEL", "description": "Optional friendly name for this organization. Defaults to the organization key.", "required": false, "secret": false, "example": "Acme Corp" },
+    { "key": "MONGO_ACME_ALLOW", "description": "Optional comma-separated allowlist of databases (db or db.*) and collections (db.collection) the server may touch. Delete this line to allow everything the user can read; an empty value stops the server.", "required": false, "secret": false, "example": "mydb.orders,mydb.users" },
+    { "key": "MONGO_TIMEZONE", "description": "Optional IANA time zone used to group by day or month and to decide what today is. Defaults to UTC.", "required": false, "secret": false, "example": "America/New_York" },
+    { "key": "MONGO_MAX_DOCS", "description": "Optional maximum documents returned by one live query tool call. Defaults to 1000.", "required": false, "secret": false, "example": "1000" }
+  ],
+  "steps": [
+    "Create a database user that can only read, ideally limited to the collections you will aggregate.",
+    "Choose an organization key (for example acme), put it in MONGO_ORGS and rename every MONGO_ACME_ variable to your key in uppercase. Repeat the block for each extra organization.",
+    "Fill either the connection string or the host, user and password variables, not both. Delete the lines of the style you do not use.",
+    "Write the metrics file as JSON with a metrics list. Each metric needs name, unit, database, collection, dateField (a BSON date field) and granularity (month or day).",
+    "Optional metric fields: valueExpr (a field such as $total, or a simple expression, summed per period; without it documents are counted), match (a literal filter), dimensions (up to 5 category fields), project (the name you want in CC Hub), minGroupSize and maxDistinct.",
+    "Dimensions must be categories such as a plan or a status. Identifiers, e-mails, names, addresses and similar personal fields are refused at start-up, and groups smaller than minGroupSize (default 5) are never emitted.",
+    "Put the absolute path of the metrics file in MONGO_<ORG>_METRICS_FILE.",
+    "Create the env file template from this preset, fill in the values yourself and point the source at that file. Delete every optional line you do not use.",
+    "Test the source: an invalid metric stops the server at start-up with a message naming the metric. Then collect once."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/mongodb-readonly#readme"
+}

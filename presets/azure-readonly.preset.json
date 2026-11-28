@@ -1,0 +1,44 @@
+{
+  "id": "azure-readonly",
+  "name": "Azure costs and health",
+  "description": "Monthly Azure costs per subscription and service, cost forecast, credit estimate, Key Vault secret expiry, Azure OpenAI usage, VM metrics, Advisor, Resource Health and quotas.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "azure-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-azure-readonly"],
+    "collect": { "everyHours": 24, "lookbackDays": 95 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "AZURE_ORGS", "description": "Comma-separated list of organization keys you choose (one per Azure tenant or billing account). Every key needs its own AZURE_<ORG>_* variables; this template shows one org called ACME, rename ACME to your key in uppercase.", "required": true, "secret": false, "example": "acme" },
+    { "key": "AZURE_ACME_TENANT_ID", "description": "Directory (tenant) ID of the app registration: Azure portal > Microsoft Entra ID > App registrations > your app > Overview. Optional when AUTH_MODE is cli.", "required": true, "secret": false, "example": "your-tenant-id" },
+    { "key": "AZURE_ACME_CLIENT_ID", "description": "Application (client) ID of the app registration: same Overview page. Not needed when AUTH_MODE is cli.", "required": true, "secret": false, "example": "your-client-id" },
+    { "key": "AZURE_ACME_CLIENT_SECRET", "description": "Client secret value of the app registration: Certificates and secrets > New client secret. Copy the Value column right away, it is shown only once. Not needed when AUTH_MODE is cli.", "required": true, "secret": true },
+    { "key": "AZURE_ACME_SUBSCRIPTION_ID", "description": "ID of the main subscription to read: Azure portal > Subscriptions > your subscription > Overview.", "required": true, "secret": false, "example": "your-subscription-id" },
+    { "key": "AZURE_ACME_AUTH_MODE", "description": "Leave empty or sp to sign in with the app registration above. Use cli to reuse an az login session instead; then only the subscription ID is required.", "required": false, "secret": false, "example": "sp" },
+    { "key": "AZURE_ACME_LABEL", "description": "Friendly name for this organization, shown in reports. Defaults to the organization key.", "required": false, "secret": false, "example": "Acme Corp" },
+    { "key": "AZURE_ACME_SUBSCRIPTION_IDS", "description": "Optional comma-separated extra subscription IDs of the same organization. Only costs and health read them.", "required": false, "secret": false, "example": "your-second-subscription-id" },
+    { "key": "AZURE_ACME_CREDIT_START", "description": "Optional start date of a prepaid or sponsorship credit, as YYYY-MM-DD. Turns on the credit consumption estimate.", "required": false, "secret": false, "example": "2026-01-01" },
+    { "key": "AZURE_ACME_CREDIT_END", "description": "Optional end date of the credit, as YYYY-MM-DD. Turns on the days-remaining series.", "required": false, "secret": false, "example": "2026-12-31" },
+    { "key": "AZURE_ACME_CREDIT_INITIAL", "description": "Optional starting credit amount, a number above zero, read from the Azure portal. Needs the credit start date. Turns on the remaining-credit estimate.", "required": false, "secret": false, "example": "1000" },
+    { "key": "AZURE_ACME_CREDIT_CURRENCY", "description": "Optional 3-letter currency code of the starting credit. Without it the cost currency is assumed.", "required": false, "secret": false, "example": "USD" },
+    { "key": "AZURE_ACME_KEYVAULTS", "description": "Optional comma-separated Key Vault names whose secret expiry dates are tracked (metadata only, never values). Needs Key Vault Reader on each vault.", "required": false, "secret": true },
+    { "key": "AZURE_ACME_AI_RESOURCES", "description": "Optional comma-separated names or resource IDs of Azure OpenAI or AI Foundry accounts. Without it they are discovered by type in the subscription.", "required": false, "secret": false, "example": "my-openai-account" },
+    { "key": "AZURE_ACME_VMS", "description": "Optional comma-separated names or resource IDs of virtual machines to track. Without it they are discovered by type in the subscription.", "required": false, "secret": false, "example": "my-vm" },
+    { "key": "AZURE_COST_TAG", "description": "Optional tag key used to split cost by tag. Delete this line to use the default tag key project; an empty value turns the cost-by-tag series off.", "required": false, "secret": false, "example": "project" },
+    { "key": "AZURE_KEYVAULT_EXCLUDE", "description": "Optional case-insensitive regular expression of Key Vault secret names to ignore.", "required": false, "secret": true }
+  ],
+  "steps": [
+    "In the Azure portal open Microsoft Entra ID > App registrations > New registration, and create an app for this source. Copy its tenant ID and client ID.",
+    "Open Certificates and secrets on that app, create a client secret and copy the Value immediately.",
+    "Open your subscription > Access control (IAM) and give the app these roles: Reader, Cost Management Reader and Monitoring Reader. Add Key Vault Reader on each vault you want tracked.",
+    "Choose an organization key (for example acme), put it in AZURE_ORGS, and rename every AZURE_ACME_ variable to your key in uppercase. Repeat the block for each extra organization.",
+    "Optional: to skip the app registration, sign in with az login on this machine and set AZURE_<ORG>_AUTH_MODE to cli; then only the subscription ID is needed.",
+    "Optional: fill the credit, Key Vault, AI and VM variables to turn on those series. Delete any optional line you do not use.",
+    "Create the env file template from this preset, fill in the values yourself and point the source at that file.",
+    "Test the source: a missing role shows up as one unavailable feature while the rest keeps working. Then collect once and check the cost series."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/azure-readonly#readme"
+}

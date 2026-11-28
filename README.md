@@ -84,6 +84,32 @@ npm start -w @vbss-ai/mcp-postgres-readonly
 node packages/postgres-readonly/src/index.js
 ```
 
+## CC Hub presets
+
+The [`presets`](presets) folder has one ready-made source preset for CC Hub per package that implements the CC Hub source contract (`source_health` and `source_snapshot`). A preset lists the command, the collect defaults, every environment variable (where to get it, whether it is required or secret) and the steps to finish the setup, so you can create a source without reading the package README first. `mysql-readonly` and `postgres-readonly` do not implement the contract and have no preset.
+
+To use them:
+
+- Clone this repository or download the `presets` folder.
+- In CC Hub open Operations > Setup > Settings and add the absolute path of the `presets` folder under Preset folders.
+- Choose New source and pick a preset. Follow its steps, create the env file template, fill in the values yourself and point the source at that file.
+
+Presets:
+
+- `azure-readonly`: Azure costs, forecast, credit, Key Vault expiry, OpenAI usage, VM metrics and quotas
+- `clarity-readonly`: Microsoft Clarity behaviour insights, accumulated daily
+- `cloudflare-readonly`: Cloudflare zone traffic, per-host traffic, security events, certificates and R2
+- `github-readonly`: GitHub Actions results, security alerts and repository activity
+- `google-analytics-readonly`: GA4 users, sessions, engagement and key events
+- `http-health-readonly`: uptime, latency and TLS expiry of public HTTPS endpoints
+- `instagram-readonly`: Instagram professional account insights
+- `local-data-readonly`: monthly totals from CSV and JSON exports in a local folder
+- `mongodb-readonly`: aggregated MongoDB metrics from a metrics file
+- `search-console-readonly`: Google Search Console clicks, impressions and indexing checks
+- `stripe-readonly`: Stripe revenue, fees, payouts, subscriptions and MRR
+- `tiktok-readonly`: TikTok account and video stats
+- `vercel-readonly`: Vercel deployments, Web Analytics, billing, domains and observability
+
 ## Layout
 
 ```md

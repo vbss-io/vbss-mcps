@@ -1,0 +1,33 @@
+{
+  "id": "stripe-readonly",
+  "name": "Stripe revenue",
+  "description": "Monthly Stripe gross revenue, refunds, disputes, fees, net and payouts, new and canceled subscriptions, failed payments, and current active subscriptions and MRR, per account and optionally per app.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "stripe-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-stripe-readonly"],
+    "collect": { "everyHours": 24, "lookbackDays": 62 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "STRIPE_ACCOUNTS", "description": "Comma-separated list of account keys you choose (letters, digits, underscore), one per Stripe account. Every key needs its own STRIPE_<KEY>_API_KEY; this template shows one account called MAIN, rename MAIN to your key in uppercase.", "required": true, "secret": false, "example": "main" },
+    { "key": "STRIPE_MAIN_API_KEY", "description": "Restricted read-only key (rk_live_ or rk_test_) from Stripe Dashboard > Developers > API keys > Create restricted key. The variable name follows the pattern STRIPE_<KEY>_API_KEY with the key in uppercase. Secret keys (sk_) are refused.", "required": true, "secret": true },
+    { "key": "STRIPE_MAIN_LABEL", "description": "Optional friendly name of this account, shown in reports. Defaults to the account key.", "required": false, "secret": false, "example": "Main account" },
+    { "key": "STRIPE_MAIN_PROJECT", "description": "Optional default project name (as shown in CC Hub) for money that cannot be tied to an app, including standalone fees and payouts. Without it that money is reported as unattributed.", "required": false, "secret": false, "example": "my-project" },
+    { "key": "STRIPE_APP_PROJECTS", "description": "Optional comma-separated appId:project entries that map the appId you set in Stripe metadata to a project name, so revenue is split per app.", "required": false, "secret": false, "example": "my-app:my-project" },
+    { "key": "STRIPE_TIMEZONE", "description": "Optional IANA time zone used to group by day and month. Defaults to UTC.", "required": false, "secret": false, "example": "America/New_York" },
+    { "key": "STRIPE_API_VERSION", "description": "Optional Stripe API version sent in the Stripe-Version header, written like 2025-02-24.acacia. Leave it out to use the default of the server.", "required": false, "secret": false, "example": "2025-02-24.acacia" }
+  ],
+  "steps": [
+    "In the Stripe Dashboard open Developers > API keys and choose Create restricted key. If you are offered preset permissions, start with none.",
+    "Name the key, then set Read for: Balance, Account, Balance transaction sources, Charges and Refunds, Disputes, PaymentIntents, Invoices, Subscriptions, Customers and Payouts. Leave everything else on None and never grant Write.",
+    "Create the key, complete the two-factor check and copy the rk_live_ value right away, it cannot be shown again. Use a test-mode key first if you want to try it safely.",
+    "Choose an account key (for example main), put it in STRIPE_ACCOUNTS and rename the key variable to STRIPE_<KEY>_API_KEY with the key in uppercase. Repeat for every Stripe account.",
+    "Optional: to split revenue per app, write the app id in the metadata of your Stripe objects and map it in STRIPE_APP_PROJECTS. Delete any optional line you do not use.",
+    "Create the env file template from this preset, fill in the values yourself and point the source at that file.",
+    "Test the source: it checks every endpoint and names the permission that is missing, if any. Then collect once and compare the totals with the Dashboard."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/stripe-readonly#readme"
+}

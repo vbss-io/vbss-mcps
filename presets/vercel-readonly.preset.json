@@ -1,0 +1,31 @@
+{
+  "id": "vercel-readonly",
+  "name": "Vercel projects",
+  "description": "Vercel deployment counts and failures per project, plus Web Analytics visits, billing charges, domain and certificate expiry, and Observability and Web Vitals series where the plan allows them.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "vercel-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-vercel-readonly"],
+    "collect": { "everyHours": 24, "lookbackDays": 35 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "VERCEL_TOKEN", "description": "Vercel access token: Account Settings > Tokens > Create. Scope it to the team you read and give it an expiration date.", "required": true, "secret": true },
+    { "key": "VERCEL_PROJECTS", "description": "Comma-separated list of projectIdOrName:project entries. The first part is the Vercel project name or its prj_ ID; the second is the name you want in CC Hub. Only listed projects are read.", "required": true, "secret": false, "example": "my-web-app:my-project" },
+    { "key": "VERCEL_TEAM_ID", "description": "Optional team ID (starts with team_), found in the team Settings. Leave it out to read your personal account.", "required": false, "secret": false, "example": "team_example" },
+    { "key": "VERCEL_FEATURES", "description": "Optional comma-separated subset of web-analytics, billing, domains, observability. Leave it empty to turn all on (each one is detected at run time) or use none to turn all off.", "required": false, "secret": false, "example": "web-analytics,domains" },
+    { "key": "VERCEL_WEB_ANALYTICS_WINDOW_MONTHS", "description": "Optional report window of your Web Analytics plan in months, from 1 to 36. Without it the window is read from your plan.", "required": false, "secret": false, "example": "12" }
+  ],
+  "steps": [
+    "In Vercel open Account Settings > Tokens and create a token scoped to the team that owns the projects, with an expiration date.",
+    "Use a token owner who can read deployments, domains, certificates, Web Analytics and, if you want billing, billing charges. A team role with read access is enough; the server only sends read requests.",
+    "Copy the token for VERCEL_TOKEN. For a team, copy the team ID from the team Settings into VERCEL_TEAM_ID.",
+    "List each project as nameOrId:project in VERCEL_PROJECTS.",
+    "Optional: limit the extra features with VERCEL_FEATURES. Observability function metrics need Observability Plus. Delete any optional line you do not use.",
+    "Create the env file template from this preset, fill in the values yourself and point the source at that file.",
+    "Test the source: a feature your plan does not include shows as unavailable without breaking the rest. Then collect once."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/vercel-readonly#readme"
+}

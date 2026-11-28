@@ -1,0 +1,34 @@
+{
+  "id": "cloudflare-readonly",
+  "name": "Cloudflare traffic",
+  "description": "Daily Cloudflare zone traffic analytics, plus optional per-host traffic, security events, edge certificates, plan subscriptions and R2 storage usage and estimated cost.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "cloudflare-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-cloudflare-readonly"],
+    "collect": { "everyHours": 24, "lookbackDays": 30 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "CLOUDFLARE_API_TOKEN", "description": "Read-only Cloudflare API token used for the GraphQL analytics (and for the REST calls too when no separate REST token is set). Create it under My Profile > API Tokens.", "required": true, "secret": true },
+    { "key": "CLOUDFLARE_ZONES", "description": "Comma-separated list of zoneId:project entries. The zone ID is on the zone Overview page (API section); the project is the name you want in CC Hub. Only listed zones are read.", "required": true, "secret": false, "example": "your-zone-id:my-project" },
+    { "key": "CLOUDFLARE_ACCOUNT_ID", "description": "Optional Account ID. Needed for the r2 feature and used to verify account-scoped tokens.", "required": false, "secret": false, "example": "your-account-id" },
+    { "key": "CLOUDFLARE_REST_API_TOKEN", "description": "Optional separate read-only token for the REST calls (zone, certificates, subscriptions, R2 metrics). Without it the main token is used. Both tokens must be the same kind, account or user.", "required": false, "secret": true },
+    { "key": "CLOUDFLARE_HOSTS", "description": "Optional comma-separated host:project entries that turn on per-host traffic. A host is exact or starts with a wildcard. Unmapped hosts are kept under the project name unmapped.", "required": false, "secret": false, "example": "app.example.com:my-project,*.example.org:my-other-project" },
+    { "key": "CLOUDFLARE_R2_BUCKETS", "description": "Optional comma-separated bucket:project entries naming the project of each R2 bucket. Only used when the r2 feature is on.", "required": false, "secret": false, "example": "my-bucket:my-project" },
+    { "key": "CLOUDFLARE_FEATURES", "description": "Optional comma-separated opt-in features: r2, security, certificates, subscriptions. Per-host traffic turns on by itself when hosts are set. r2 needs the account ID.", "required": false, "secret": false, "example": "security,certificates" }
+  ],
+  "steps": [
+    "In the Cloudflare dashboard open My Profile > API Tokens (or Manage Account > Account API Tokens) and create a custom token with read-only permissions.",
+    "Give the token Zone > Analytics > Read and Zone > Zone > Read, limited to the zones you will list. Add Zone > SSL and Certificates > Read for the certificates feature.",
+    "For R2 add Account > Account Analytics > Read and, optionally, Account > Workers R2 Storage > Read. For subscriptions add Account > Billing > Read.",
+    "Copy the token when it is shown and keep it for CLOUDFLARE_API_TOKEN. Optionally create a second token for the REST calls.",
+    "On each zone Overview page copy the Zone ID and list it as zoneId:project in CLOUDFLARE_ZONES.",
+    "Optional: set CLOUDFLARE_HOSTS for per-host traffic and CLOUDFLARE_FEATURES for security, certificates, subscriptions or r2. Delete any optional line you do not use.",
+    "Create the env file template from this preset, fill in the values yourself and point the source at that file.",
+    "Test the source: a missing permission turns off only that series and says which one. Then collect once. Cloudflare keeps about 31 days of detailed data, so the first collection cannot go further back."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/cloudflare-readonly#readme"
+}

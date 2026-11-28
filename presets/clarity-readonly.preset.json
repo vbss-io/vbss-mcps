@@ -1,0 +1,31 @@
+{
+  "id": "clarity-readonly",
+  "name": "Microsoft Clarity behaviour",
+  "description": "Daily Clarity behaviour insights per project (sessions, devices, engagement signals), accumulated locally because the Clarity API only returns the last three days and allows 10 requests per project per day.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "clarity-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-clarity-readonly"],
+    "collect": { "everyHours": 24, "lookbackDays": 30 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "CLARITY_PROJECTS", "description": "Comma-separated list of key:project entries. The key is a short name you pick for the Clarity project (letters, digits, dash, underscore); the project is the name you want in CC Hub.", "required": true, "secret": false, "example": "site:my-project" },
+    { "key": "CLARITY_SITE_TOKEN", "description": "Data Export API token of that Clarity project. The variable name follows the pattern CLARITY_<KEY>_TOKEN: the key in uppercase with dashes turned into underscores (key site gives CLARITY_SITE_TOKEN). Add one variable per project.", "required": true, "secret": true },
+    { "key": "CLARITY_STATE_DIR", "description": "Absolute path of a folder where the server keeps its daily history and request budget. Its parent folder must already exist. Keep it outside any repository.", "required": true, "secret": false, "example": "/path/to/clarity-state" },
+    { "key": "CLARITY_TIMEZONE", "description": "Optional IANA time zone that defines the local day of each data point. Defaults to UTC.", "required": false, "secret": false, "example": "America/New_York" },
+    { "key": "CLARITY_DAILY_BUDGET", "description": "Optional maximum API calls per project per day, from 1 to 10. Defaults to 6, which leaves room for manual use under the Clarity limit of 10.", "required": false, "secret": false, "example": "6" }
+  ],
+  "steps": [
+    "Sign in at clarity.microsoft.com and open the project you want to read. Only project admins can manage tokens.",
+    "Open Settings > Data Export > Generate new API token. Name it (4 to 32 letters, digits, dash, underscore or dot) and copy the token right away, it is shown only once.",
+    "Pick a short key for the project (for example site), put key:project in CLARITY_PROJECTS and rename the token variable to CLARITY_<KEY>_TOKEN with the key in uppercase.",
+    "Repeat for every Clarity project: one token and one variable each, since a token works for a single project.",
+    "Create an empty folder for CLARITY_STATE_DIR and use its absolute path.",
+    "Create the env file template from this preset, fill in the values yourself and point the source at that file.",
+    "Test the source, then collect once. The first collection spends one API call per project; history builds up day by day."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/clarity-readonly#readme"
+}

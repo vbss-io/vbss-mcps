@@ -1,0 +1,37 @@
+{
+  "id": "tiktok-readonly",
+  "name": "TikTok account stats",
+  "description": "TikTok account and video stats per account through the TikTok Display API: followers, likes, video count, and views, likes, comments and shares of recent videos, with token renewal handled automatically.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "tiktok-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-tiktok-readonly"],
+    "collect": { "everyHours": 24, "lookbackDays": 35 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "TIKTOK_CLIENT_KEY", "description": "Client key of your app in TikTok for Developers (the sandbox app while it is in sandbox mode).", "required": true, "secret": true },
+    { "key": "TIKTOK_CLIENT_SECRET", "description": "Client secret of the same app, from the same page.", "required": true, "secret": true },
+    { "key": "TIKTOK_REDIRECT_URI", "description": "The https URL you registered as the redirect URI in the Login Kit of the app. It must have no query string and no fragment. The page itself does nothing: you copy the code from the address bar.", "required": true, "secret": false, "example": "https://www.example.com/" },
+    { "key": "TIKTOK_ACCOUNTS", "description": "Comma-separated list of accountKey:project entries. The key is a nickname you pick for the account (letters, digits, dot, dash, underscore); the project is the name you want in CC Hub.", "required": true, "secret": false, "example": "main:my-project" },
+    { "key": "TIKTOK_STATE_DIR", "description": "Absolute path of a folder where the server keeps tokens and the daily history. It holds tokens, so keep it outside any repository. Its parent folder must already exist.", "required": true, "secret": false, "example": "/path/to/tiktok-state" },
+    { "key": "TIKTOK_MAIN_REFRESH_TOKEN", "description": "Optional refresh token seed of one account, adopted once on first sight. Usually not needed: the authorization helper stores the tokens in the state folder. The variable name follows the pattern TIKTOK_<KEY>_REFRESH_TOKEN with the key in uppercase and every other character turned into an underscore.", "required": false, "secret": true },
+    { "key": "TIKTOK_TIMEZONE", "description": "Optional IANA time zone used to close days and months. Defaults to UTC.", "required": false, "secret": false, "example": "America/New_York" },
+    { "key": "TIKTOK_PKCE", "description": "Optional. Set to true to use PKCE in the authorization helper. Off by default.", "required": false, "secret": false, "example": "false" }
+  ],
+  "steps": [
+    "At developers.tiktok.com sign in with the TikTok account that owns the app, open Manage apps and create an app.",
+    "Add the products Login Kit and Display API to the app.",
+    "In Login Kit register a redirect URI: any static https URL you control, with no query string and no fragment. Use exactly the same value in TIKTOK_REDIRECT_URI.",
+    "Enable only the scopes user.info.basic, user.info.stats and video.list. Never enable publish or upload scopes.",
+    "While the app is not approved, create a Sandbox for it, repeat the products, redirect URI and scopes there and apply the changes. Under Target users add every TikTok account you want to read; this can take up to an hour.",
+    "Copy the client key and client secret into TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET.",
+    "Choose an account key (for example main), set TIKTOK_ACCOUNTS as key:project, and create an empty folder for TIKTOK_STATE_DIR.",
+    "Create the env file template from this preset and fill in the values yourself. Delete any optional line you do not use.",
+    "Run the authorization helper of the package once per account (the binary is vbss-mcp-tiktok-auth, see the README for the exact command). Open the URL it prints, approve with the right TikTok account, then paste the address you were redirected to back into the terminal.",
+    "Point the source at the env file, test it and make sure every account shows as valid, then collect once. If a token expires, run the helper again for that account."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/tiktok-readonly#readme"
+}

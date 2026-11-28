@@ -1,0 +1,32 @@
+{
+  "id": "github-readonly",
+  "name": "GitHub CI and activity",
+  "description": "Monthly GitHub Actions results and duration, open Dependabot and code scanning alerts, commits, pull requests and issues per repository, plus optional Actions minutes for a personal account.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "github-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-github-readonly"],
+    "collect": { "everyHours": 24, "lookbackDays": 62 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "GITHUB_TOKEN", "description": "Fine-grained personal access token with read-only repository permissions. Create it at GitHub > Settings > Developer settings > Personal access tokens > Fine-grained tokens.", "required": true, "secret": true },
+    { "key": "GITHUB_REPOS", "description": "Comma-separated list of owner/repo:project entries. The project is the name you want in CC Hub. Only listed repositories are read.", "required": true, "secret": false, "example": "my-org/web-app:my-project,my-org/api:my-project" },
+    { "key": "GITHUB_TIMEZONE", "description": "Optional IANA time zone used to split months and period limits at local midnight. Defaults to UTC.", "required": false, "secret": false, "example": "America/New_York" },
+    { "key": "GITHUB_OWNER", "description": "Optional login of the personal account that owns the repositories. Only used to read Actions minutes from the billing usage report.", "required": false, "secret": false, "example": "my-user" },
+    { "key": "GITHUB_ACCOUNT_PROJECT", "description": "Optional project name that the personal Actions minutes are attributed to. Needs GITHUB_OWNER; without it the minutes series is skipped.", "required": false, "secret": false, "example": "my-project" }
+  ],
+  "steps": [
+    "At GitHub open Settings > Developer settings > Personal access tokens > Fine-grained tokens > Generate new token.",
+    "Choose the account or organization that owns the repositories as resource owner. For an organization, it must allow fine-grained tokens and may need to approve this one.",
+    "Set an expiration date, choose Only select repositories and pick just the repositories you will list.",
+    "Give these Repository permissions, all Read-only: Metadata, Actions, Contents, Pull requests, Issues, Dependabot alerts, and optionally Code scanning alerts.",
+    "Optional, for Actions minutes only: add the Account permission Plan (Read-only). The token must belong to the personal account named in GITHUB_OWNER.",
+    "Copy the token for GITHUB_TOKEN and list the repositories as owner/repo:project in GITHUB_REPOS.",
+    "Create the env file template from this preset, fill in the values yourself and point the source at that file. Delete any optional line you do not use.",
+    "Test the source, then collect once and check the workflow and alert series."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/github-readonly#readme"
+}

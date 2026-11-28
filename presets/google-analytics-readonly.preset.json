@@ -1,0 +1,36 @@
+{
+  "id": "google-analytics-readonly",
+  "name": "Google Analytics 4",
+  "description": "GA4 users, sessions, engagement and key events per property, by month or day, with optional breakdowns by channel, source and medium, device, country and landing page, and a proxy event funnel.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "google-analytics-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-google-analytics-readonly"],
+    "collect": { "everyHours": 24, "lookbackDays": 62 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "GOOGLE_APPLICATION_CREDENTIALS", "description": "Absolute path of the service account JSON key file you download from Google Cloud (IAM and admin > Service accounts > Keys). Keep the file outside any repository.", "required": true, "secret": true },
+    { "key": "GA4_PROPERTIES", "description": "Comma-separated list of propertyId:project entries. The property ID is the number in Google Analytics Admin > Property details; the project is the name you want in CC Hub and must be unique.", "required": true, "secret": false, "example": "123456789:my-site" },
+    { "key": "GA4_TIMEZONE", "description": "Optional IANA time zone of the property (Admin > Property details), used to decide which months are still partial. Defaults to UTC.", "required": false, "secret": false, "example": "America/New_York" },
+    { "key": "GA4_SNAPSHOT_GRANULARITY", "description": "Optional month (default) or day. With day the snapshot has one point per day, up to 62 days per call.", "required": false, "secret": false, "example": "month" },
+    { "key": "GA4_SNAPSHOT_DIMENSIONS", "description": "Optional comma-separated extra breakdowns, each costing one request per property: channel, first_user_channel, source_medium, device, country, landing_page, new_vs_returning.", "required": false, "secret": false, "example": "channel,device" },
+    { "key": "GA4_SNAPSHOT_CHANNELS", "description": "Optional true to add series by default channel group. Same as adding channel to the breakdown list above.", "required": false, "secret": false, "example": "false" },
+    { "key": "GA4_KEY_EVENTS_TOP", "description": "Optional number from 0 to 50 of key events (by name) kept in the snapshot. Defaults to 10; 0 turns the per-event series off.", "required": false, "secret": true },
+    { "key": "GA4_FUNNEL_EVENTS", "description": "Optional ordered list of GA4 event names forming a proxy funnel, comma-separated, up to 10. Use project=event1,event2 to limit it to one property and ; to separate several funnels.", "required": false, "secret": false, "example": "view_item,sign_up,purchase" }
+  ],
+  "steps": [
+    "In the Google Cloud Console pick or create a project and enable the Google Analytics Data API under APIs and services > Library.",
+    "Optional: enable the Google Analytics Admin API in the same project to list key events and custom definitions. Everything else works without it.",
+    "Under IAM and admin > Service accounts create a service account. It needs no role in the Cloud project.",
+    "Open the service account > Keys > Add key > Create new key > JSON, and save the file outside any repository. Use its absolute path in GOOGLE_APPLICATION_CREDENTIALS.",
+    "In Google Analytics open Admin > Property access management > Add users, enter the service account e-mail and give it the Viewer role. Repeat for every property you list.",
+    "Copy each numeric property ID from Admin > Property details and list it as propertyId:project in GA4_PROPERTIES.",
+    "Optional: set the time zone, granularity, breakdowns and funnel. Delete any optional line you do not use.",
+    "Create the env file template from this preset, fill in the values yourself and point the source at that file.",
+    "Test the source: a 403 means the Viewer role is still missing on that property. Then collect once."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/google-analytics-readonly#readme"
+}

@@ -1,0 +1,29 @@
+{
+  "id": "http-health-readonly",
+  "name": "HTTP uptime and TLS checks",
+  "description": "Uptime, latency and TLS certificate expiry of public HTTPS endpoints, sampled each time the source is collected. No credentials are needed.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "http-health-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-http-health-readonly"],
+    "collect": { "everyHours": 1, "lookbackDays": 30 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "HEALTH_TARGETS", "description": "Checks separated by semicolons, each written name|url|project with optional |expectStatus and |expectBodyRegex. The name is a unique short id; the url must be https without credentials; the project is the name you want in CC Hub. Status defaults to 200.", "required": true, "secret": false, "example": "site|https://www.example.com/|my-project|200;api|https://api.example.com/health|my-project|200|ok" },
+    { "key": "HEALTH_STATE_DIR", "description": "Absolute path of a folder where the check history is stored. Its parent folder must already exist. Keep it outside any repository.", "required": true, "secret": false, "example": "/path/to/health-state" },
+    { "key": "HEALTH_TIMEZONE", "description": "Optional IANA time zone that defines the local day of each point. Defaults to UTC.", "required": false, "secret": false, "example": "America/New_York" },
+    { "key": "HEALTH_TIMEOUT_MS", "description": "Optional total time allowed per check, redirects included, from 500 to 60000 milliseconds. Defaults to 10000.", "required": false, "secret": false, "example": "10000" }
+  ],
+  "steps": [
+    "List the public https endpoints worth watching, for example the home page and a health route of each service.",
+    "Write each one as name|url|project in HEALTH_TARGETS and separate several with semicolons. Optionally add the expected status and a regular expression the response body must match.",
+    "Create an empty folder for HEALTH_STATE_DIR and use its absolute path.",
+    "Create the env file template from this preset, fill in the values yourself and point the source at that file. Delete any optional line you do not use.",
+    "Test the source: it runs a first check of every target and reports status, latency and certificate days left.",
+    "Collect once. Each collection is one sample, so uptime is only as fine as the collection schedule; collect more often if you need finer numbers."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/http-health-readonly#readme"
+}

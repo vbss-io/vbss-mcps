@@ -1,0 +1,33 @@
+{
+  "id": "instagram-readonly",
+  "name": "Instagram account insights",
+  "description": "Instagram professional account insights per account: followers and post count history, reach, views and interactions, with the long-lived access token renewed automatically.",
+  "kind": "mcp",
+  "mode": "collect",
+  "mcp": {
+    "serverName": "instagram-readonly",
+    "command": "npx",
+    "args": ["-y", "@vbss-ai/mcp-instagram-readonly"],
+    "collect": { "everyHours": 24, "lookbackDays": 30 },
+    "agentAccess": "snapshots"
+  },
+  "env": [
+    { "key": "INSTAGRAM_ACCOUNTS", "description": "Comma-separated list of key:project entries. The key is a short name you pick for the account (letters, digits, dash, underscore); the project is the name you want in CC Hub.", "required": true, "secret": false, "example": "main:my-project" },
+    { "key": "INSTAGRAM_MAIN_TOKEN", "description": "Long-lived token of that account, from the Meta app dashboard (Generate token). Name pattern: INSTAGRAM_<KEY>_TOKEN, key in uppercase, dashes as underscores (main gives INSTAGRAM_MAIN_TOKEN). One per account.", "required": true, "secret": true },
+    { "key": "INSTAGRAM_STATE_DIR", "description": "Absolute path of a folder where the server keeps the current tokens, the daily history and caches. It holds tokens, so treat it as a secret and keep it outside any repository. Its parent folder must already exist.", "required": true, "secret": false, "example": "/path/to/instagram-state" },
+    { "key": "INSTAGRAM_TIMEZONE", "description": "Optional IANA time zone used to close days and months. Defaults to UTC.", "required": false, "secret": false, "example": "America/New_York" },
+    { "key": "INSTAGRAM_API_VERSION", "description": "Optional Instagram Graph API version, written like v27.0. Leave it out to use the default of the server.", "required": false, "secret": false, "example": "v27.0" }
+  ],
+  "steps": [
+    "Switch the Instagram account to a professional account (Creator or Business) in the Instagram app: Settings > Account type and tools. No Facebook Page is needed.",
+    "At developers.facebook.com create an app of type Business, add the Instagram product and open API setup with Instagram login.",
+    "Add the account as an Instagram tester (App roles > Roles > Instagram Testers) and accept the invitation from the account itself, under Settings > Apps and websites > Tester invitations.",
+    "In the app permissions enable instagram_business_basic and instagram_business_manage_insights.",
+    "Next to the account click Generate token, sign in when asked and copy the token. It is long-lived (60 days) and the server renews it by itself afterwards.",
+    "Pick a short key for the account (for example main), put key:project in INSTAGRAM_ACCOUNTS and rename the token variable to INSTAGRAM_<KEY>_TOKEN with the key in uppercase. Repeat for every account.",
+    "Create an empty folder for INSTAGRAM_STATE_DIR and use its absolute path.",
+    "Create the env file template from this preset, fill in the values yourself and point the source at that file. Delete any optional line you do not use.",
+    "Test the source: it records the first day of history and adopts the token. Then collect once; follower history grows day by day."
+  ],
+  "docsUrl": "https://github.com/vbss-io/vbss-mcps/tree/main/packages/instagram-readonly#readme"
+}
