@@ -1,6 +1,6 @@
 {
   "name": "@vbss-ai/mcp-instagram-readonly",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "description": "Read-only Instagram MCP server for the owner's own professional accounts: followers, reach, views and per-post performance, with a source contract v1 snapshot",
   "keywords": [

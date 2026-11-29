@@ -15,7 +15,7 @@ export function createServer({ env = process.env, fetchImpl = globalThis.fetch, 
   const store = createStore({ dir: config.stateDir, fs, sleep });
   const state = createState({ store, config, now });
   const service = createService({ config, state, clients, now });
-  const server = new McpServer({ name: "Clarity Readonly MCP", version: "1.1.0" });
+  const server = new McpServer({ name: "Clarity Readonly MCP", version: "1.1.1" });
   registerTools(server, { service, config, now });
   return server;
 }

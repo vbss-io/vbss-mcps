@@ -1,6 +1,6 @@
 {
   "name": "@vbss-ai/mcp-http-health-readonly",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "description": "Read-only HTTP health MCP server checking uptime, latency and TLS expiry of configured public endpoints with a source contract v1 snapshot",
   "keywords": [

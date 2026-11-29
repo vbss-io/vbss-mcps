@@ -10,7 +10,7 @@ export function createServer({ env = process.env, fetchImpl = globalThis.fetch, 
   const client = createClient({ fetchImpl, version: config.apiVersion, sleep });
   const store = createStore({ dir: config.stateDir, fs, sleep, now: () => now().getTime() });
   const tokens = createTokenManager({ store, client, now });
-  const server = new McpServer({ name: "Instagram Readonly MCP", version: "1.1.0" });
+  const server = new McpServer({ name: "Instagram Readonly MCP", version: "1.1.1" });
   registerTools(server, { ctx: { client, config, store, tokens }, now });
   return server;
 }

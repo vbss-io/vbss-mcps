@@ -11,7 +11,7 @@ clientManager.initialize(organizations);
 
 const server = new McpServer({
   name: "Azure Readonly MCP",
-  version: "1.2.1",
+  version: "1.2.2",
 });
 
 registerTools(server, clientManager);

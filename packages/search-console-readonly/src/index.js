@@ -13,7 +13,7 @@ const client = createGoogleClient({ auth, fetchImpl: fetch, now: () => now().get
 
 const server = new McpServer({
   name: "Search Console Readonly MCP",
-  version: "2.1.0",
+  version: "2.1.1",
 });
 
 registerTools(server, { config, auth, client, now });

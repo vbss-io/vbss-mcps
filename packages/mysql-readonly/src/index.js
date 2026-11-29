@@ -12,7 +12,7 @@ poolManager.initialize(organizations);
 
 const server = new McpServer({
   name: "MySQL Readonly MCP",
-  version: "1.0.0",
+  version: "1.0.1",
 });
 
 registerTools(server, poolManager, maxRows);

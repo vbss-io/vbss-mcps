@@ -1,6 +1,6 @@
 {
   "name": "@vbss-ai/mcp-vercel-readonly",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "description": "Read-only Vercel MCP server for projects, deploy health, Web Analytics, billing, domains, Observability and a source contract v1 snapshot",
   "keywords": [

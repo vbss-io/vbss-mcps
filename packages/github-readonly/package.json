@@ -1,6 +1,6 @@
 {
   "name": "@vbss-ai/mcp-github-readonly",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "description": "Read-only GitHub MCP server for repository engineering health (workflow runs, security alerts, activity) and a source contract v1 snapshot",
   "keywords": [

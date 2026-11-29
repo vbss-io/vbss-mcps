@@ -1,6 +1,6 @@
 {
   "name": "@vbss-ai/mcp-google-analytics-readonly",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "description": "Read-only Google Analytics 4 MCP server with a service account, a safe metric allowlist and source contract v1",
   "keywords": [

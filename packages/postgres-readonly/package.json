@@ -1,6 +1,6 @@
 {
   "name": "@vbss-ai/mcp-postgres-readonly",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "Read-only multi-org PostgreSQL MCP server for extracting reports and KPIs",
   "keywords": [
