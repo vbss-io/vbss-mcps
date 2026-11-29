@@ -67,7 +67,7 @@ export function isIdOfKind(kind, value) {
 }
 
 function Ref(kind) {
-  return z.unknown().transform((value) => {
+  return z.unknown().optional().transform((value) => {
     if (value === null || value === undefined) return null;
     const id = typeof value === "string" ? value : typeof value === "object" && typeof value.id === "string" ? value.id : null;
     return isIdOfKind(kind, id) ? id : INVALID_ID;
@@ -149,7 +149,7 @@ const Plan = z.object({
 const SubscriptionItem = z
   .object({
     price: Price.nullable().optional(),
-    plan: z.unknown(),
+    plan: z.unknown().optional(),
     quantity: Unsigned.nullable().optional(),
   })
   .transform((item, context) => {

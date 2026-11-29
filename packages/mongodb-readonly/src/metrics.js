@@ -107,7 +107,7 @@ const metricSchema = z
     collection: z.string().trim().min(1),
     dateField: fieldPath,
     valueExpr: z
-      .union([z.string(), z.number(), z.record(z.any())])
+      .union([z.string(), z.number(), z.record(z.string(), z.any())])
       .superRefine((value, ctx) => {
         if (typeof value === "string" && !VALUE_PATH.test(value)) {
           ctx.addIssue({
@@ -117,7 +117,7 @@ const metricSchema = z
         }
       })
       .optional(),
-    match: z.record(z.any()).optional(),
+    match: z.record(z.string(), z.any()).optional(),
     dimensions: z.array(fieldPath).max(5).default([]),
     maxDistinct: z.number().int().min(1).max(200).default(50),
     minGroupSize: z.number().int().min(1).max(1000).default(5),
@@ -129,6 +129,40 @@ const metricSchema = z
   .strict();
 
 const definitionSchema = z.object({ metrics: z.array(metricSchema).min(1) }).strict();
+
+const LEGACY_EXPECTED = { int: "integer", record: "object" };
+const LEGACY_SIZE = {
+  string: { too_small: "String must contain at least {n} character(s)", too_big: "String must contain at most {n} character(s)" },
+  array: { too_small: "Array must contain at least {n} element(s)", too_big: "Array must contain at most {n} element(s)" },
+  number: { too_small: "Number must be greater than or equal to {n}", too_big: "Number must be less than or equal to {n}" },
+};
+
+function receivedType(input) {
+  if (input === null) return "null";
+  if (Array.isArray(input)) return "array";
+  if (typeof input === "number") return Number.isNaN(input) ? "nan" : "number";
+  return typeof input;
+}
+
+function legacyMessage(issue) {
+  if (issue.input === undefined && (issue.code === "invalid_type" || issue.code === "invalid_value")) return "Required";
+  if (issue.code === "invalid_type") {
+    const expected = LEGACY_EXPECTED[issue.expected] ?? issue.expected;
+    const received = issue.expected === "int" && typeof issue.input === "number" ? "float" : receivedType(issue.input);
+    return `Expected ${expected}, received ${received}`;
+  }
+  if ((issue.code === "too_small" || issue.code === "too_big") && issue.inclusive !== false && !issue.exact) {
+    const template = LEGACY_SIZE[issue.origin]?.[issue.code];
+    if (template) return template.replace("{n}", String(issue.code === "too_small" ? issue.minimum : issue.maximum));
+  }
+  if (issue.code === "unrecognized_keys") return `Unrecognized key(s) in object: ${issue.keys.map((key) => `'${key}'`).join(", ")}`;
+  if (issue.code === "invalid_value") {
+    const options = issue.values.map((value) => (typeof value === "string" ? `'${value}'` : value)).join(" | ");
+    return `Invalid enum value. Expected ${options}, received '${issue.input}'`;
+  }
+  if (issue.code === "invalid_union") return "Invalid input";
+  return undefined;
+}
 
 function formatIssues(issues) {
   return issues
@@ -402,7 +436,7 @@ export function parseMetricsDefinition(raw, envName) {
   } catch (error) {
     throw new Error(`${envName} is not valid JSON: ${error.message}`);
   }
-  const result = definitionSchema.safeParse(parsed);
+  const result = definitionSchema.safeParse(parsed, { error: legacyMessage });
   if (!result.success) {
     throw new Error(`Invalid metrics definition in ${envName}: ${formatIssues(result.error.issues)}`);
   }

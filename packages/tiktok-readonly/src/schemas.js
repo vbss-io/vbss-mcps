@@ -49,8 +49,8 @@ export const TokenResponse = z.object({
   access_token: TokenString,
   refresh_token: TokenString,
   expires_in: Lifetime,
-  scope: z.unknown().transform((value) => scopeOf(value) ?? undefined),
-  refresh_expires_in: z.unknown().transform((value) => (value === undefined ? undefined : Lifetime.safeParse(value).success ? value : null)),
+  scope: z.unknown().optional().transform((value) => scopeOf(value) ?? undefined),
+  refresh_expires_in: z.unknown().optional().transform((value) => (value === undefined ? undefined : Lifetime.safeParse(value).success ? value : null)),
 });
 
 export const UserInfoResponse = z.object({

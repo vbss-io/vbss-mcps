@@ -511,3 +511,37 @@ test("overriddenDimensions lists only the allowed fields that the denylist would
   assert.deepEqual(overriddenDimensions(metric), ["planName", "paid"]);
   assert.deepEqual(overriddenDimensions(parse([base()])[0]), []);
 });
+
+test("schema errors keep the original wording for every issue kind", () => {
+  const messageOf = (definition) => {
+    try {
+      parseMetricsDefinition(JSON.stringify(definition), ENV);
+    } catch (error) {
+      return error.message.replace(`Invalid metrics definition in ${ENV}: `, "");
+    }
+    return null;
+  };
+  const without = (key) => {
+    const metric = base();
+    delete metric[key];
+    return metric;
+  };
+  assert.equal(messageOf([]), "(root): Expected object, received array");
+  assert.equal(messageOf({}), "metrics: Required");
+  assert.equal(messageOf({ metrics: [] }), "metrics: Array must contain at least 1 element(s)");
+  assert.equal(messageOf({ metrics: [base()], other: 1 }), "(root): Unrecognized key(s) in object: 'other'");
+  assert.equal(messageOf({ metrics: [base({ foo: 1, bar: 2 })] }), "metrics.0: Unrecognized key(s) in object: 'foo', 'bar'");
+  assert.equal(messageOf({ metrics: [without("name")] }), "metrics.0.name: Required");
+  assert.equal(messageOf({ metrics: [base({ collection: null })] }), "metrics.0.collection: Expected string, received null");
+  assert.equal(messageOf({ metrics: [base({ name: "   " })] }), "metrics.0.name: String must contain at least 1 character(s)");
+  assert.equal(messageOf({ metrics: [base({ unit: "a".repeat(41) })] }), "metrics.0.unit: String must contain at most 40 character(s)");
+  assert.equal(messageOf({ metrics: [base({ dimensions: ["a", "b", "c", "d", "e", "f"] })] }), "metrics.0.dimensions: Array must contain at most 5 element(s)");
+  assert.equal(messageOf({ metrics: [base({ maxDistinct: 0 })] }), "metrics.0.maxDistinct: Number must be greater than or equal to 1");
+  assert.equal(messageOf({ metrics: [base({ maxDistinct: 201 })] }), "metrics.0.maxDistinct: Number must be less than or equal to 200");
+  assert.equal(messageOf({ metrics: [base({ maxDistinct: 1.5 })] }), "metrics.0.maxDistinct: Expected integer, received float");
+  assert.equal(messageOf({ metrics: [base({ maxDistinct: "5" })] }), "metrics.0.maxDistinct: Expected number, received string");
+  assert.equal(messageOf({ metrics: [base({ match: [] })] }), "metrics.0.match: Expected object, received array");
+  assert.equal(messageOf({ metrics: [base({ granularity: "week" })] }), "metrics.0.granularity: Invalid enum value. Expected 'month' | 'day', received 'week'");
+  assert.equal(messageOf({ metrics: [without("granularity")] }), "metrics.0.granularity: Required");
+  assert.equal(messageOf({ metrics: [base({ valueExpr: true })] }), "metrics.0.valueExpr: Invalid input");
+});
