@@ -41,7 +41,7 @@ function certCovers(cert, domain, apex) {
 
 function certExpiry(certs, domain, apex, nowMs) {
   const days = certs.filter((cert) => certCovers(cert, domain, apex)).map((cert) => daysUntil(cert.expiresAt, nowMs));
-  return days.length === 0 ? null : Math.min(...days);
+  return days.length === 0 ? null : Math.max(...days);
 }
 
 async function registrarExpiry(client, apex, cache, nowMs) {

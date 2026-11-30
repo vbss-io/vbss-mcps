@@ -61,7 +61,7 @@ test("snapshot gauges days to expiry per domain and counts misconfigured domains
   assert.deepEqual(misconfigured.points, [{ from: "2026-11-18", to: "2026-11-18", value: 1, completeness: "partial" }]);
   assert.equal(find(snapshot, "domain_days_to_expiry", "app.example.com").points[0].value, 40);
   assert.equal(find(snapshot, "domain_days_to_expiry", "app.example.com").unit, "days");
-  assert.equal(find(snapshot, "cert_days_to_expiry", "app.example.com").points[0].value, 10);
+  assert.equal(find(snapshot, "cert_days_to_expiry", "app.example.com").points[0].value, 60);
   assert.equal(find(snapshot, "cert_days_to_expiry", "wildcard.wild.example.org").points[0].value, 100);
   assert.equal(find(snapshot, "domain_days_to_expiry", "wildcard.wild.example.org"), undefined);
   const text = JSON.stringify(snapshot);
@@ -182,7 +182,7 @@ test("inspectProjectDomains returns the verified flag, configuration and both ex
     verified: true,
     misconfigured: false,
     configuredBy: "CNAME",
-    certDaysToExpiry: 10,
+    certDaysToExpiry: 60,
     certUnknown: false,
     registrarDaysToExpiry: 40,
     registrarUnknown: false,
