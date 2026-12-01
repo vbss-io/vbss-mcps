@@ -53,6 +53,7 @@ test("parseMetricsDefinition applies defaults and keeps optional fields", () => 
     minGroupSize: 5,
     allowDimensions: [],
     allowMatch: [],
+    emptyAsZero: false,
   });
   assert.deepEqual(parse([base()])[0].dimensions, []);
 });

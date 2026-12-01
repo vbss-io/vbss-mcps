@@ -29,10 +29,11 @@ function toNumber(value) {
   return Number.isFinite(number) ? number : null;
 }
 
-function pointsFor(windows, values, today, withheld) {
+function pointsFor(windows, values, today, withheld, zeroKeys = null) {
   return windows.map((window) => {
     if (window.key === withheld) return { from: window.from, to: window.to, value: null, completeness: "partial" };
-    const value = values.get(window.key);
+    const found = values.get(window.key);
+    const value = (found === undefined || found === null) && zeroKeys?.has(window.key) ? 0 : found;
     if (value === undefined || value === null) {
       return { from: window.from, to: window.to, value: null, completeness: "unknown" };
     }
@@ -126,8 +127,13 @@ function mergeRows(rows) {
   return [...groups.values()];
 }
 
+function emptySeries(metric, view) {
+  if (!view.zeroKeys || metric.dimensions.length > 0) return failedSeries(metric, view);
+  return { metric: metric.name, unit: metric.unit, dimensions: dimensionsOf(metric, []), points: pointsFor(view.windows, new Map(), view.today, view.withheld, view.zeroKeys) };
+}
+
 function seriesFor(metric, rows, view) {
-  if (rows.length === 0) return { series: [failedSeries(metric, view)], emitted: [] };
+  if (rows.length === 0) return { series: [emptySeries(metric, view)], emitted: [] };
   const minSize = metric.minGroupSize;
   const kept = new Map();
   const others = new Map();
@@ -162,7 +168,7 @@ function seriesFor(metric, rows, view) {
       metric: metric.name,
       unit: metric.unit,
       dimensions: dimensionsOf(metric, group.tuple),
-      points: pointsFor(view.windows, group.values, view.today, view.withheld),
+      points: pointsFor(view.windows, group.values, view.today, view.withheld, view.zeroKeys),
     };
   });
   return { series, emitted };
@@ -271,7 +277,8 @@ export async function collectRawSnapshot(
           series.push(failedSeries(metric, view));
           continue;
         }
-        const built = seriesFor(metric, rows, view);
+        const zeroKeys = metric.emptyAsZero ? new Set(queried.map((window) => window.key)) : null;
+        const built = seriesFor(metric, rows, { ...view, zeroKeys });
         series.push(...built.series);
         if (hasUnpublishedPoint(built.series, queried)) notes.push(`${metricKey(metric)}: ${NO_DATA_NOTE}`);
         for (const row of built.emitted) {

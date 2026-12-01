@@ -140,6 +140,7 @@ Campos de cada métrica:
 - `dimensions`: até 5 campos para agrupar; viram `dimensions` da série (valor ausente vira `unknown`). Veja as regras abaixo.
 - `maxDistinct`: máximo de combinações distintas de dimensões por métrica na janela (default 50, máximo 200). Acima disso a métrica não emite nenhum valor de dimensão (veja abaixo).
 - `minGroupSize`: tamanho mínimo de grupo por métrica, inteiro de 1 a 1000 (default 5). Grupo com menos documentos que isso nunca é emitido (veja abaixo).
+- `emptyAsZero`: booleano (default `false`), aceito só com `minGroupSize: 1`. Período consultado com sucesso e sem documentos sai como `0` em vez de `null`; com dimensões, o zero preenche só os valores de dimensão que já apareceram na janela. Consulta que falha e o mês corrente retido continuam `null`. Com `minGroupSize` acima de 1 a inicialização falha, porque o zero revelaria que um grupo pequeno foi suprimido.
 - `allowDimensions`: lista explícita, escrita pelo operador (nunca por agente), de campos de `dimensions` que passam pela lista de recusa (veja abaixo). Cada campo precisa estar em `dimensions`.
 - `allowMatch`: lista de no máximo 1 campo, escrita pelo operador (nunca por agente), que pode filtrar o `match` mesmo sendo recusado pela lista de recusa (veja "Override do filtro por tenant" abaixo). O campo precisa estar no `match`.
 - `project`: id do projeto; vai em `dimensions.project` da série.

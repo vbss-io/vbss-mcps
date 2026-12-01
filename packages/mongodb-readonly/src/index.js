@@ -12,7 +12,7 @@ clientManager.initialize(organizations);
 
 const server = new McpServer({
   name: "MongoDB Readonly MCP",
-  version: "1.1.3",
+  version: "1.2.0",
 });
 
 registerTools(server, clientManager, maxDocs, { timezone: getTimezone(organizations) });

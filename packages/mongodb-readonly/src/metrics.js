@@ -125,8 +125,18 @@ const metricSchema = z
     allowMatch: z.array(fieldPath).max(1).default([]),
     project: z.string().trim().min(1).max(100).optional(),
     granularity: z.enum(["month", "day"]),
+    emptyAsZero: z.boolean().default(false),
   })
-  .strict();
+  .strict()
+  .superRefine((metric, ctx) => {
+    if (metric.emptyAsZero && metric.minGroupSize !== 1) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["emptyAsZero"],
+        message: "emptyAsZero needs minGroupSize 1, otherwise a zero would reveal that a small group was withheld",
+      });
+    }
+  });
 
 const definitionSchema = z.object({ metrics: z.array(metricSchema).min(1) }).strict();
 
@@ -385,6 +395,7 @@ const SHARED_COLLECTION_FIELDS = [
   "allowDimensions",
   "allowMatch",
   "project",
+  "emptyAsZero",
 ];
 const SHARED_COLLECTION_RULE =
   "metrics on the same collection may differ only in name, unit and valueExpr (and, when both declare the same allowMatch field, in that field's value and in project)";

@@ -867,3 +867,69 @@ test("source_health caps the count of documents whose dateField is not a date", 
   assert.equal(counters.length, 2);
   assert.equal(counters.every((pipeline) => pipeline.some((stage) => stage.$limit === 10001)), true);
 });
+
+const ZERO_METRICS = (extra = {}) =>
+  parseMetricsDefinition(
+    JSON.stringify({
+      metrics: [
+        { name: "orders", unit: "count", database: "shop", collection: "orders", dateField: "createdAt", granularity: "month", minGroupSize: 1, emptyAsZero: true, ...extra },
+      ],
+    }),
+    "MONGO_DEMO_METRICS_FILE"
+  );
+
+test("emptyAsZero turns a queried period without documents into a real zero", async () => {
+  const rows = { orders: [{ _id: { period: "2026-09" }, value: 4, count: 4 }] };
+  const { server } = setup({ metrics: ZERO_METRICS(), managerOptions: { rows } });
+  const snapshot = parseText(await server.call("source_snapshot", { from: "2026-09-01", to: "2026-11-18" }));
+  assert.deepEqual(snapshot.series[0].points, [
+    { from: "2026-09-01", to: "2026-09-30", value: 4, completeness: "complete" },
+    { from: "2026-10-01", to: "2026-10-31", value: 0, completeness: "complete" },
+    { from: "2026-11-01", to: "2026-11-30", value: 0, completeness: "partial" },
+  ]);
+  assert.deepEqual(snapshot.notes, []);
+});
+
+test("emptyAsZero emits zeros when no document exists at all and keeps the series unknown when the query fails", async () => {
+  const empty = setup({ metrics: ZERO_METRICS(), managerOptions: { rows: { orders: [] } } });
+  const snapshot = parseText(await empty.server.call("source_snapshot", { from: "2026-09-01", to: "2026-10-31" }));
+  assert.deepEqual(snapshot.series[0].points.map((point) => point.value), [0, 0]);
+  assert.deepEqual(snapshot.series[0].dimensions, {});
+
+  const failing = setup({
+    metrics: ZERO_METRICS(),
+    managerOptions: {
+      aggregateResult: () => {
+        throw new Error("boom");
+      },
+    },
+  });
+  const failed = parseText(await failing.server.call("source_snapshot", { from: "2026-09-01", to: "2026-10-31" }));
+  assert.deepEqual(failed.series[0].points.map((point) => point.value), [null, null]);
+});
+
+test("emptyAsZero fills the gaps of each known dimension value and never the withheld month", async () => {
+  const rows = { orders: [{ _id: { period: "2026-09", d0: "pro" }, value: 2, count: 2 }] };
+  const { server } = setup({ metrics: ZERO_METRICS({ dimensions: ["plan"] }), managerOptions: { rows } });
+  const snapshot = parseText(await server.call("source_snapshot", { from: "2026-09-01", to: "2026-11-18" }));
+  assert.deepEqual(snapshot.series[0].points, [
+    { from: "2026-09-01", to: "2026-09-30", value: 2, completeness: "complete" },
+    { from: "2026-10-01", to: "2026-10-31", value: 0, completeness: "complete" },
+    { from: "2026-11-01", to: "2026-11-30", value: null, completeness: "partial" },
+  ]);
+  const none = setup({ metrics: ZERO_METRICS({ dimensions: ["plan"] }), managerOptions: { rows: { orders: [] } } });
+  const without = parseText(await none.server.call("source_snapshot", { from: "2026-09-01", to: "2026-10-31" }));
+  assert.deepEqual(without.series[0].points.map((point) => point.value), [null, null]);
+});
+
+test("emptyAsZero is refused unless minGroupSize is 1", () => {
+  assert.throws(() => ZERO_METRICS({ minGroupSize: 5 }), /emptyAsZero needs minGroupSize 1/);
+  assert.throws(
+    () =>
+      parseMetricsDefinition(
+        JSON.stringify({ metrics: [{ name: "orders", unit: "count", database: "shop", collection: "orders", dateField: "createdAt", granularity: "month", emptyAsZero: true }] }),
+        "MONGO_DEMO_METRICS_FILE"
+      ),
+    /emptyAsZero needs minGroupSize 1/
+  );
+});
