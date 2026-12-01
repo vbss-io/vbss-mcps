@@ -85,7 +85,7 @@ export function registerSourceTools(server, clientManager, { now = () => new Dat
 
   server.tool(
     "source_health",
-    "Source contract v1 health document: per organization and subscription, authentication status, subscription state, quotaId (offer type) and whether a minimal Cost Management query for the current month succeeded. Also reports per feature (forecast, metrics, advisor, resourceHealth, quotas, keyvault) available, unavailable with the error class and the missing role, or off when not configured.",
+    "Source contract v1 health document: per organization and subscription, authentication status, subscription state, quotaId (offer type) and whether a minimal Cost Management query for the current month succeeded. Also reports per feature (forecast, budgets, metrics, advisor, resourceHealth, quotas, keyvault) available, unavailable with the error class and the missing role, or off when not configured.",
     {},
     async () => {
       try {
@@ -98,7 +98,7 @@ export function registerSourceTools(server, clientManager, { now = () => new Dat
 
   server.tool(
     "source_snapshot",
-    "Source contract v1 snapshot: monthly ActualCost per subscription and service for the period. The current month is partial; missing data is null with unknown completeness, never 0. Also emits cost by tag, month-end forecast, credit estimates, Key Vault secret expiry, AI and VM metrics, Advisor, Resource Health and quota series for the features that are configured and permitted.",
+    "Source contract v1 snapshot: monthly ActualCost per subscription and service for the period. The current month is partial; missing data is null with unknown completeness, never 0. Also emits cost by tag, month-end forecast, cost budgets (budget, spent, forecast, used and forecast percent), credit estimates, Key Vault secret expiry, AI and VM metrics, Advisor, Resource Health and quota series for the features that are configured and permitted.",
     {
       from: z.string().describe("Start date (ISO, e.g., 2026-08-01)"),
       to: z.string().describe("End date (ISO, e.g., 2026-11-18)"),

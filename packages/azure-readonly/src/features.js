@@ -1,6 +1,7 @@
 import { createBudget, createGate, createPacing } from "./cost-gate.js";
 import { collectAdvisor, collectResourceHealth, unknownAdvisorSeries, unknownResourceHealthSeries } from "./advisor.js";
 import { collectAiUsage } from "./ai.js";
+import { budgetsUrl, collectBudgets, unknownBudgetSeries } from "./budgets.js";
 import { collectCredit } from "./credit.js";
 import { describeFailure, failureNote } from "./errors.js";
 import { collectForecast, FORECAST_API_VERSION, unknownForecastSeries } from "./forecast.js";
@@ -15,6 +16,7 @@ import { collectVmMetrics } from "./vm.js";
 const COLLECTORS = [
   ["cost by tag", collectCostByTag],
   ["cost forecast", collectForecast, unknownForecastSeries],
+  ["cost budgets", collectBudgets, unknownBudgetSeries],
   ["credit", collectCredit],
   ["ai usage", collectAiUsage],
   ["vm metrics", collectVmMetrics],
@@ -178,7 +180,7 @@ export const SKIPPED_BUDGET = "skipped: time budget exhausted";
 
 export function featureKeys(org, subscriptionId, config) {
   const prefix = `${org}.${subscriptionId}`;
-  const keys = ["forecast", "metrics", "advisor", "resourceHealth", "quotas"].map((name) => ({ key: `${prefix}.feature.${name}` }));
+  const keys = ["forecast", "budgets", "metrics", "advisor", "resourceHealth", "quotas"].map((name) => ({ key: `${prefix}.feature.${name}` }));
   if (subscriptionId === config.subscriptionId) {
     const vaults = config.keyVaults ?? [];
     if (vaults.length === 0) {
@@ -212,6 +214,12 @@ export async function probeFeatures(ctx, sink = null) {
       { resource: "cost forecast", maxRetries: 0 }
     ));
     return response.body === null ? "unavailable: no forecast data" : "available";
+  });
+
+  add("budgets", "cost", async () => {
+    if (!rest) return off("rest client unavailable");
+    await ctx.gate.once(1, () => rest.get(budgetsUrl(ctx.subscriptionId), { resource: "cost budgets", maxRetries: 0 }));
+    return "available";
   });
 
   add("metrics", "metrics", async () => {

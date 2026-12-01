@@ -26,6 +26,7 @@
     "vbss.11111111-1111-1111-1111-111111111111.authOk": true,
     "vbss.11111111-1111-1111-1111-111111111111.costQueryOk": true,
     "vbss.11111111-1111-1111-1111-111111111111.feature.forecast": "available",
+    "vbss.11111111-1111-1111-1111-111111111111.feature.budgets": "available",
     "vbss.11111111-1111-1111-1111-111111111111.feature.metrics": "available",
     "vbss.11111111-1111-1111-1111-111111111111.feature.advisor": "available",
     "vbss.11111111-1111-1111-1111-111111111111.feature.resourceHealth": "available",
@@ -37,6 +38,7 @@
     "sponsor.22222222-2222-2222-2222-222222222222.authOk": true,
     "sponsor.22222222-2222-2222-2222-222222222222.costQueryOk": true,
     "sponsor.22222222-2222-2222-2222-222222222222.feature.forecast": "unavailable: no forecast data",
+    "sponsor.22222222-2222-2222-2222-222222222222.feature.budgets": "available",
     "sponsor.22222222-2222-2222-2222-222222222222.feature.metrics": "available",
     "sponsor.22222222-2222-2222-2222-222222222222.feature.advisor": "available",
     "sponsor.22222222-2222-2222-2222-222222222222.feature.resourceHealth": "available",
@@ -48,7 +50,7 @@
   },
   "snapshot": {
    "contractVersion": 1,
-   "revision": "8ecd872d731121aa5fbd453f0eb5b4fcd07b2794e4f78be667dc4075c6c7b7a5",
+   "revision": "2da36082d7f3c1e15b233505269f995c1a978d673e2fa206a1edab19aa708bd0",
    "period": {
     "from": "2026-08-01T00:00:00.000Z",
     "to": "2026-11-18T23:59:59.000Z"
@@ -361,6 +363,91 @@
        "from": "2026-11-18",
        "to": "2026-11-18",
        "value": 1,
+       "completeness": "complete"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget_forecast_percent",
+     "unit": "percent",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 120,
+       "completeness": "partial"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget_forecast",
+     "unit": "USD",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 120,
+       "completeness": "partial"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget_spent",
+     "unit": "USD",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 40,
+       "completeness": "partial"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget_used_percent",
+     "unit": "percent",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 40,
+       "completeness": "partial"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget",
+     "unit": "USD",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 100,
        "completeness": "complete"
       }
      ]
@@ -2479,6 +2566,7 @@
     "vbss/11111111-1111-1111-1111-111111111111: ai metrics limited to the last 31 days of the period",
     "vbss/11111111-1111-1111-1111-111111111111: vm metrics limited to the last 31 days of the period",
     "sponsor/22222222-2222-2222-2222-222222222222: forecast returned no data for this offer, used run-rate",
+    "sponsor/22222222-2222-2222-2222-222222222222: no cost budget is configured for this subscription",
     "sponsor/22222222-2222-2222-2222-222222222222: ai metrics limited to the last 31 days of the period",
     "sponsor/22222222-2222-2222-2222-222222222222: vm metrics limited to the last 31 days of the period"
    ]
@@ -2511,6 +2599,7 @@
     "vbss.11111111-1111-1111-1111-111111111111.authOk": true,
     "vbss.11111111-1111-1111-1111-111111111111.costQueryOk": true,
     "vbss.11111111-1111-1111-1111-111111111111.feature.forecast": "available",
+    "vbss.11111111-1111-1111-1111-111111111111.feature.budgets": "available",
     "vbss.11111111-1111-1111-1111-111111111111.feature.metrics": "available",
     "vbss.11111111-1111-1111-1111-111111111111.feature.advisor": "unavailable: permission denied (resourceGraph)",
     "vbss.11111111-1111-1111-1111-111111111111.feature.advisor.role": "Reader",
@@ -2524,6 +2613,7 @@
     "sponsor.22222222-2222-2222-2222-222222222222.authOk": true,
     "sponsor.22222222-2222-2222-2222-222222222222.costQueryOk": true,
     "sponsor.22222222-2222-2222-2222-222222222222.feature.forecast": "unavailable: no forecast data",
+    "sponsor.22222222-2222-2222-2222-222222222222.feature.budgets": "available",
     "sponsor.22222222-2222-2222-2222-222222222222.feature.metrics": "available",
     "sponsor.22222222-2222-2222-2222-222222222222.feature.advisor": "unavailable: permission denied (resourceGraph)",
     "sponsor.22222222-2222-2222-2222-222222222222.feature.advisor.role": "Reader",
@@ -2536,7 +2626,7 @@
   },
   "snapshot": {
    "contractVersion": 1,
-   "revision": "d5bb01078c119fad612abaa88bef710e7b78a4094630d6f2c979cc971297048c",
+   "revision": "df7cc8e8eceac14030a416937bce495520e081d30d497a4af524d0b9a51a1833",
    "period": {
     "from": "2026-08-01T00:00:00.000Z",
     "to": "2026-11-18T23:59:59.000Z"
@@ -2850,6 +2940,91 @@
        "to": "2026-11-18",
        "value": null,
        "completeness": "unknown"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget_forecast_percent",
+     "unit": "percent",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 120,
+       "completeness": "partial"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget_forecast",
+     "unit": "USD",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 120,
+       "completeness": "partial"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget_spent",
+     "unit": "USD",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 40,
+       "completeness": "partial"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget_used_percent",
+     "unit": "percent",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 40,
+       "completeness": "partial"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget",
+     "unit": "USD",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 100,
+       "completeness": "complete"
       }
      ]
     },
@@ -4935,6 +5110,7 @@
     "vbss/11111111-1111-1111-1111-111111111111: advisor recommendations unavailable: permission denied (advisor) (missing role: Reader)",
     "vbss/11111111-1111-1111-1111-111111111111: key vault kv-main secrets unavailable: permission denied (keyvault) (missing role: Key Vault Reader)",
     "sponsor/22222222-2222-2222-2222-222222222222: forecast returned no data for this offer, used run-rate",
+    "sponsor/22222222-2222-2222-2222-222222222222: no cost budget is configured for this subscription",
     "sponsor/22222222-2222-2222-2222-222222222222: ai metrics limited to the last 31 days of the period",
     "sponsor/22222222-2222-2222-2222-222222222222: vm metrics limited to the last 31 days of the period",
     "sponsor/22222222-2222-2222-2222-222222222222: advisor recommendations unavailable: permission denied (advisor) (missing role: Reader)"
@@ -4968,6 +5144,7 @@
     "vbss.11111111-1111-1111-1111-111111111111.authOk": true,
     "vbss.11111111-1111-1111-1111-111111111111.costQueryOk": true,
     "vbss.11111111-1111-1111-1111-111111111111.feature.forecast": "available",
+    "vbss.11111111-1111-1111-1111-111111111111.feature.budgets": "available",
     "vbss.11111111-1111-1111-1111-111111111111.feature.metrics": "available",
     "vbss.11111111-1111-1111-1111-111111111111.feature.advisor": "available",
     "vbss.11111111-1111-1111-1111-111111111111.feature.resourceHealth": "available",
@@ -4979,6 +5156,7 @@
     "sponsor.22222222-2222-2222-2222-222222222222.authOk": true,
     "sponsor.22222222-2222-2222-2222-222222222222.costQueryOk": true,
     "sponsor.22222222-2222-2222-2222-222222222222.feature.forecast": "unavailable: no forecast data",
+    "sponsor.22222222-2222-2222-2222-222222222222.feature.budgets": "available",
     "sponsor.22222222-2222-2222-2222-222222222222.feature.metrics": "available",
     "sponsor.22222222-2222-2222-2222-222222222222.feature.advisor": "available",
     "sponsor.22222222-2222-2222-2222-222222222222.feature.resourceHealth": "available",
@@ -4990,7 +5168,7 @@
   },
   "snapshot": {
    "contractVersion": 1,
-   "revision": "8ecd872d731121aa5fbd453f0eb5b4fcd07b2794e4f78be667dc4075c6c7b7a5",
+   "revision": "2da36082d7f3c1e15b233505269f995c1a978d673e2fa206a1edab19aa708bd0",
    "period": {
     "from": "2026-08-01T00:00:00.000Z",
     "to": "2026-11-18T23:59:59.000Z"
@@ -5303,6 +5481,91 @@
        "from": "2026-11-18",
        "to": "2026-11-18",
        "value": 1,
+       "completeness": "complete"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget_forecast_percent",
+     "unit": "percent",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 120,
+       "completeness": "partial"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget_forecast",
+     "unit": "USD",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 120,
+       "completeness": "partial"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget_spent",
+     "unit": "USD",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 40,
+       "completeness": "partial"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget_used_percent",
+     "unit": "percent",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 40,
+       "completeness": "partial"
+      }
+     ]
+    },
+    {
+     "metric": "cost_budget",
+     "unit": "USD",
+     "dimensions": {
+      "organization": "vbss",
+      "subscriptionId": "11111111-1111-1111-1111-111111111111",
+      "budget": "monthly-cap"
+     },
+     "points": [
+      {
+       "from": "2026-11-01",
+       "to": "2026-11-30",
+       "value": 100,
        "completeness": "complete"
       }
      ]
@@ -7419,6 +7682,7 @@
     "vbss/11111111-1111-1111-1111-111111111111: ai metrics limited to the last 31 days of the period",
     "vbss/11111111-1111-1111-1111-111111111111: vm metrics limited to the last 31 days of the period",
     "sponsor/22222222-2222-2222-2222-222222222222: forecast returned no data for this offer, used run-rate",
+    "sponsor/22222222-2222-2222-2222-222222222222: no cost budget is configured for this subscription",
     "sponsor/22222222-2222-2222-2222-222222222222: ai metrics limited to the last 31 days of the period",
     "sponsor/22222222-2222-2222-2222-222222222222: vm metrics limited to the last 31 days of the period"
    ]

@@ -141,21 +141,21 @@ test("QPU budget of a sample setup: 2 orgs, credit set, 3 month period", async (
   const clock = fakeClock();
   const settings = fastSettings(TAGGED, clock);
   const calls = [];
-  const posts = [];
-  const rest = fakeRest(async (_method, url) => {
-    posts.push({ at: clock.at, qpu: 1, url });
-    return { status: 204, body: null };
+  const restCalls = [];
+  const rest = fakeRest(async (method, url) => {
+    restCalls.push({ at: clock.at, qpu: 1, url });
+    return method === "PAGED" ? { items: [], truncated: false } : { status: 204, body: null };
   });
   const { manager } = makeManager(ownerConfig(), { usage: usageRecorder(clock, calls), clients: () => ({ rest }) });
   const first = await collectSourceSnapshot(manager, { from: "2026-09-01", to: "2026-11-30" }, NOW, settings);
   const firstQuery = calls.reduce((sum, call) => sum + call.qpu, 0);
-  const firstPost = posts.length;
-  assert.equal(firstQuery + firstPost, 17);
+  const firstRest = restCalls.length;
+  assert.equal(firstQuery + firstRest, 19);
   const perOrg = (scope) => calls.filter((call) => call.scope.endsWith(scope)).reduce((sum, call) => sum + call.qpu, 0);
   assert.equal(perOrg(SUB_A), 3 + 3 + 1 + 1);
   assert.equal(perOrg(SUB_B), 3 + 3 + 1);
-  assert.equal(firstPost, 2);
-  const timeline = [...calls, ...posts].sort((a, b) => a.at - b.at);
+  assert.equal(firstRest, 4);
+  const timeline = [...calls, ...restCalls].sort((a, b) => a.at - b.at);
   for (const entry of timeline) {
     const window = timeline.filter((other) => other.at > entry.at - WINDOW_MS && other.at <= entry.at);
     assert.ok(window.reduce((sum, other) => sum + other.qpu, 0) <= QPU_LIMIT);
@@ -166,10 +166,10 @@ test("QPU budget of a sample setup: 2 orgs, credit set, 3 month period", async (
   assert.ok(first.series.some((series) => series.metric === "credit_consumed_estimate"));
 
   const callsBefore = calls.length;
-  const postsBefore = posts.length;
+  const restBefore = restCalls.length;
   await collectSourceSnapshot(manager, { from: "2026-09-01", to: "2026-11-30" }, NOW, settings);
   const secondQuery = calls.slice(callsBefore).reduce((sum, call) => sum + call.qpu, 0);
-  assert.equal(secondQuery + (posts.length - postsBefore), 14);
+  assert.equal(secondQuery + (restCalls.length - restBefore), 16);
   assert.equal(calls.slice(callsBefore).some((call) => call.granularity === "Monthly" && !call.tag && call.qpu === 4), false);
 });
 

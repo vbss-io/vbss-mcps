@@ -91,7 +91,7 @@ test("secrets are skipped without config, without a rest client, off the primary
   assert.equal(only(await snapshot(past.manager, "2026-09-01", "2026-09-30"), "secrets_expiring_30d").length, 0);
   const second = build({ keyVaults: ["kv-one"] }, { rest }, [SUB_A, SUB_B]);
   assert.equal(only(await snapshot(second.manager), "secrets_expiring_30d").length, 1);
-  assert.equal(rest.calls.filter((call) => call.method === "PAGED").length, 1);
+  assert.equal(rest.calls.filter((call) => call.method === "PAGED" && call.url.includes(".vault.azure.net")).length, 1);
 });
 
 const ADVISOR_ROWS = [

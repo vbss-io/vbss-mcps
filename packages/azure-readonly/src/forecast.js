@@ -5,7 +5,7 @@ import { parseCostResult } from "./util.js";
 
 export const FORECAST_API_VERSION = "2026-06-01";
 
-function monthBounds(todayKey) {
+export function monthBounds(todayKey) {
   const start = `${todayKey.slice(0, 7)}-01`;
   const end = `${todayKey.slice(0, 7)}-${String(daysInMonthOf(todayKey)).padStart(2, "0")}`;
   return { start, end };

@@ -58,7 +58,7 @@ AZURE_ACME_LABEL=Acme Corp
 O App Registration precisa dos seguintes roles na subscription:
 
 - **Reader** - inventário de recursos, Resource Graph (Advisor e Resource Health), quotas de Compute e AI
-- **Cost Management Reader** - consulta de custos, forecast e tag
+- **Cost Management Reader** - consulta de custos, forecast, orçamentos e tag
 - **Monitoring Reader** - métricas de performance (VM e Azure OpenAI / AI Foundry)
 - **Key Vault Reader** (opcional, em cada vault listado em `AZURE_<ORG>_KEYVAULTS`) - só metadados de segredos, nunca valores. Em vault com access policy, a policy `list` de secrets basta
 
@@ -194,10 +194,14 @@ node packages/azure-readonly/src/index.js
 
 ### Séries extras do `source_snapshot`
 
-Só se somam às séries `cost` existentes (nomes, unidades e dimensões delas não mudaram, `contractVersion` segue 1). Valor ausente é `null` com `completeness: unknown`, nunca 0. Séries de estado atual (segredos, Advisor, Resource Health, quotas, forecast) só saem quando o período inclui hoje; dias usam UTC.
+Só se somam às séries `cost` existentes (nomes, unidades e dimensões delas não mudaram, `contractVersion` segue 1). Valor ausente é `null` com `completeness: unknown`, nunca 0. Séries de estado atual (segredos, Advisor, Resource Health, quotas, forecast, orçamentos) só saem quando o período inclui hoje; dias usam UTC.
 
 - `cost_by_tag` (moeda; `organization`, `subscriptionId`, `tagKey`, `tagValue`; mensal): custo por valor da tag. Sem a tag vira `tagValue: "untagged"`
 - `cost_forecast_month_end` (moeda; `organization`, `subscriptionId`, `method`: `forecast` ou `run-rate`): sempre `partial`
+- `cost_budget` (moeda do orçamento; `organization`, `subscriptionId`, `budget`): valor do orçamento de custo definido no Azure (`properties.amount`), `complete`, no mês corrente. Só orçamentos com categoria `Cost`; no máximo 20 por subscription (os maiores por valor, com nota quando passa disso); `budget` passa pela mesma regra de forma dos nomes de serviço (até 64 caracteres, senão `(invalid name)`)
+- `cost_budget_spent` e `cost_budget_forecast` (moeda; mesmas dimensões): gasto atual e previsão do próprio orçamento (`currentSpend` e `forecastSpend`), `partial`; `null` com `unknown` quando o Azure não devolve
+- `cost_budget_used_percent` e `cost_budget_forecast_percent` (percent; mesmas dimensões): gasto e previsão sobre o valor do orçamento, `partial`; `null` com `unknown` sem valor, sem gasto ou previsão, ou com valor 0. Previsão acima de 100 sinaliza orçamento estourado no fim do mês
+- Só orçamentos mensais (`Monthly`, `BillingMonth`) trazem as cinco séries. Os de outra periodicidade (trimestral, anual) saem só como `cost_budget`, com a dimensão `grain` (`Quarterly`, `Annually`, `BillingQuarter`, `BillingAnnual` ou `other`) e uma nota. Orçamento filtrado por grupo de recursos ou tag também sai (continua sendo o limite do dono), com a dimensão `scoped: "true"`. Sem orçamento configurado não sai série, só a nota `no cost budget is configured for this subscription`; falha ou permissão negada vira `cost_budget` com `budget: "*"`, `null` e `unknown`. Contatos e regras de notificação do orçamento nunca são lidos
 - `credit_days_remaining` (days), `credit_consumed_estimate` e `credit_remaining_estimate` (moeda; `organization`, `subscriptionId`): consumo e restante `partial` nos últimos 3 dias; restante `null` sem `CREDIT_INITIAL` utilizável ou com moeda divergente
 - `secret_days_to_expiry` (days; `organization`, `vault`, `secret`): negativo = vencido, `null` = sem `exp`. `secrets_expiring_30d` (count; `organization`, `vault`): segredos habilitados que vencem em até 30 dias, vencidos inclusos
 - `ai_tokens_prompt`, `ai_tokens_completion`, `ai_tokens_total`, `ai_requests`, `ai_requests_429` (count; `organization`, `subscriptionId`, `account`, `deployment`; diário)
@@ -209,7 +213,7 @@ Métricas de VM e IA cobrem no máximo os últimos 31 dias do período (o Azure 
 
 ### Saúde por feature (`source_health`)
 
-Para cada subscription o `details` traz `<org>.<sub>.feature.<nome>` com `available`, `unavailable: <classe do erro>` ou `off: <motivo>`, mais `.role` com o role que falta quando for permissão negada. Features: `forecast`, `metrics`, `advisor`, `resourceHealth`, `quotas` e `keyvault.<vault>`. Também `<org>.credit.configured`, `.credit.end` e `.credit.daysRemaining`. Essas features não mudam o `ok` nem o `problems` (só a autenticação decide `ok`).
+Para cada subscription o `details` traz `<org>.<sub>.feature.<nome>` com `available`, `unavailable: <classe do erro>` ou `off: <motivo>`, mais `.role` com o role que falta quando for permissão negada. Features: `forecast`, `budgets`, `metrics`, `advisor`, `resourceHealth`, `quotas` e `keyvault.<vault>`. Também `<org>.credit.configured`, `.credit.end` e `.credit.daysRemaining`. Essas features não mudam o `ok` nem o `problems` (só a autenticação decide `ok`).
 
 ### Orçamento e throttling do Cost Management
 
@@ -224,6 +228,7 @@ Cota do tenant: 12 QPU por 10 s, 60 por minuto e 600 por hora. Um QPU é um mês
 - Teto de 90 s de espera por snapshot (pacing e retries somados, inclusive os do cliente REST); passou disso, o item vira `null` com `unknown` e a nota `throttled`. Esse teto de espera convive com o prazo de 90 s da chamada (próxima seção): vale o que vier primeiro
 - A decisão de fallback das colunas ricas (`CostUSD`, `Cost`, `CostInBillingCurrency`) é lembrada por subscription no processo: depois da primeira rejeição da oferta Sponsorship, só `PreTaxCost` é pedido
 - Forecast sem dados (204 ou vazio) também é lembrado no processo e vai direto ao run-rate
+- A lista de orçamentos (GET, até 3 páginas, sem retry no cliente REST) passa pelo mesmo gate e custa 1 QPU por subscription a cada snapshot (o cache por chamada evita repetir dentro dele)
 - Consumo do crédito sai dos totais mensais: meses fechados há mais de 3 dias ficam em cache no dia, o mês corrente e o início/fim parciais reaproveitam a consulta principal do snapshot ou geram uma consulta de 1 QPU
 - Cache por chamada dentro do snapshot: a mesma consulta não repete
 
@@ -234,12 +239,13 @@ Contagem para uma config de exemplo (2 orgs no mesmo tenant, crédito em uma del
 | Consulta principal por serviço (3 meses) | 3 | 3 |
 | `cost_by_tag` (3 meses) | 3 | 3 |
 | Forecast (POST, só na 1ª vez) | 1 | 1 |
+| Orçamentos (GET, a cada snapshot) | 1 | 1 |
 | Run-rate diário (1 mês) | 1 | 1 |
 | Crédito: agosto (só na 1ª vez do dia) | 1 | 0 |
-| Total, 1º snapshot | 9 | 8 |
-| Total, snapshots seguintes | 7 | 7 |
+| Total, 1º snapshot | 10 | 9 |
+| Total, snapshots seguintes | 8 | 8 |
 
-Total 17 QPU no primeiro snapshot (15 consultas e 2 POSTs) e 14 nos seguintes; como o balde é de 12 por 10 s, há uma pausa de até 10 s, bem abaixo do teto de 90 s e longe dos 600 por hora (um snapshot por hora gasta 14 a 17). O `source_health` gasta 2 QPU por subscription (consulta mínima do mês e sonda do forecast).
+Total 19 QPU no primeiro snapshot (15 consultas, 2 POSTs e 2 GETs de orçamento) e 16 nos seguintes; como o balde é de 12 por 10 s, há uma pausa de até 10 s, bem abaixo do teto de 90 s e longe dos 600 por hora (um snapshot por hora gasta 16 a 19). O `source_health` gasta 3 QPU por subscription (consulta mínima do mês e sondas do forecast e dos orçamentos).
 
 ### Prazo e concorrência por chamada (`source_health` e `source_snapshot`)
 
@@ -249,8 +255,8 @@ O Hub corta qualquer `tools/call` em 120 s, então cada chamada tem um prazo ún
 - Concorrência: no máximo 4 requisições ao Azure em voo por chamada (SDK e cliente REST passam pelo mesmo limitador), e as subscriptions, os coletores e as sondas de feature andam em paralelo dentro desse limite. O balde de 12 QPU por 10 s do Cost Management continua valendo por tenant
 - O 429 nunca dorme além do prazo restante: um `Retry-After` (ou o pacing do gate) maior que o tempo que sobra interrompe na hora, o item vira `null` com `unknown` e a nota `throttled`
 - Token do `az` (`AUTH_MODE=cli`) fica em cache em memória até 2 min antes de expirar, e chamadas simultâneas dividem a mesma busca. Sem isso cada requisição disparava um processo `az`
-- Abandonado por prazo: valores `null` com `completeness: unknown`, nunca 0. As séries de forma fixa (custo por subscription, forecast, Advisor, Resource Health, segredos) saem como pontos `unknown`; as demais (VM, IA, quotas, crédito, tag) não saem. Uma nota por org, só com a classe: `<org>: time budget exhausted (N not collected)`, onde N conta custo e coletores que não terminaram
-- `source_health` continua leve: autenticação, estado da subscription e sondas de permissão. A consulta mínima de custo e a sonda do forecast fazem uma tentativa só (sem retry e sem espera): com 429 saem como `costQueryOk: false` / `costError: throttled` e `unavailable: throttled`, sem entrar em `problems`. O que o prazo cortar vira `skipped: time budget exhausted` (`costQueryOk` e `authOk` ficam `null` quando nem a autenticação terminou, e aí `ok` é `false`, `credential.state` é `unknown` e `problems` traz a nota da org). Feature pulada não é problema
+- Abandonado por prazo: valores `null` com `completeness: unknown`, nunca 0. As séries de forma fixa (custo por subscription, forecast, orçamento, Advisor, Resource Health, segredos) saem como pontos `unknown`; as demais (VM, IA, quotas, crédito, tag) não saem. Uma nota por org, só com a classe: `<org>: time budget exhausted (N not collected)`, onde N conta custo e coletores que não terminaram
+- `source_health` continua leve: autenticação, estado da subscription e sondas de permissão. A consulta mínima de custo e as sondas do forecast e dos orçamentos fazem uma tentativa só (sem retry e sem espera): com 429 saem como `costQueryOk: false` / `costError: throttled` e `unavailable: throttled`, sem entrar em `problems`. O que o prazo cortar vira `skipped: time budget exhausted` (`costQueryOk` e `authOk` ficam `null` quando nem a autenticação terminou, e aí `ok` é `false`, `credential.state` é `unknown` e `problems` traz a nota da org). Feature pulada não é problema
 - Conteúdo igual com o Azure respondendo a tempo: a saída do caminho feliz é idêntica à da versão anterior para as mesmas respostas (teste diferencial contra a saída gravada da `main`, com camada HTTP falsa)
 
 ### Saídas sem texto do Azure
@@ -285,6 +291,7 @@ Cada item abaixo vem da documentação, não de chamada real, e é detectado em 
 - Forecast em oferta Sponsorship pode responder 204 ou vazio; nesse caso vale o run-rate
 - Agrupamento `TagKey` em oferta Sponsorship e o formato exato de `TagValue` (o prefixo `chave$` é removido se vier); falha vira nota, sem série
 - API version `2026-06-01` do forecast e da query
+- Orçamentos em `Microsoft.CostManagement/budgets` com API version `2025-03-01` (a mesma que o SDK `@azure/arm-costmanagement` usa); o role Cost Management Reader basta para listar. Orçamento `ReservationUtilization` é ignorado
 - Nomes de métrica `ProcessedPromptTokens`, `GeneratedTokens`, `TokenTransaction`, `AzureOpenAIRequests` e a divisão por `ModelDeploymentName` e `StatusCode` (a lista de definições é consultada antes; o que não existir é pulado)
 - `CPU Credits Remaining` / `Consumed` e `Available Memory Bytes` só existem em alguns tamanhos de VM
 - Quotas de AI (`locations/{loc}/usages`): o role Cognitive Services Usages Reader pode ser exigido além do Reader; formato do nome de quota de TPM
@@ -295,7 +302,7 @@ Cada item abaixo vem da documentação, não de chamada real, e é detectado em 
 
 ## Fontes
 
-- [Cost Management Query](https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage) e [Forecast](https://learn.microsoft.com/en-us/rest/api/cost-management/forecast/usage)
+- [Cost Management Query](https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage) e [Forecast](https://learn.microsoft.com/en-us/rest/api/cost-management/forecast/usage) e [Budgets](https://learn.microsoft.com/en-us/rest/api/cost-management/budgets/list)
 - [Limites de QPU](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/manage-automation)
 - [Key Vault: Get Secrets](https://learn.microsoft.com/en-us/rest/api/keyvault/secrets/get-secrets/get-secrets) e [RBAC](https://learn.microsoft.com/en-us/azure/key-vault/general/rbac-guide)
 - [Métricas de VM](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-compute-virtualmachines-metrics)

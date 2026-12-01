@@ -192,10 +192,10 @@ test("health runs its probes concurrently and reports every declared feature key
 test("featureKeys lists the keyvault probes only for the primary subscription", () => {
   const config = { subscriptionId: "main", keyVaults: ["kv-a", "kv-b"] };
   assert.deepEqual(
-    featureKeys("o", "main", config).map((entry) => entry.key).slice(5),
+    featureKeys("o", "main", config).map((entry) => entry.key).slice(6),
     ["o.main.feature.keyvault.kv-a", "o.main.feature.keyvault.kv-b"]
   );
-  assert.equal(featureKeys("o", "other", config).length, 5);
+  assert.equal(featureKeys("o", "other", config).length, 6);
   assert.equal(featureKeys("o", "main", { subscriptionId: "main" }).at(-1).value, "off: AZURE_O_KEYVAULTS not set");
 });
 
@@ -224,7 +224,8 @@ test("health probes make a single attempt on 429: no sleep, throttled is reporte
   const health = await source.collectSourceHealth(fake.manager(orgs), NOW, settings);
   const sub = orgs[0].subscriptionId;
   assert.deepEqual(slept, []);
-  assert.equal(fake.state.calls.filter((call) => /costmanagement/i.test(call.path)).length, 2);
+  assert.equal(fake.state.calls.filter((call) => /costmanagement/i.test(call.path) && !/budgets$/i.test(call.path)).length, 2);
+  assert.equal(health.details[`vbss.${sub}.feature.budgets`], "available");
   assert.equal(health.details[`vbss.${sub}.costQueryOk`], false);
   assert.equal(health.details[`vbss.${sub}.costError`], "throttled");
   assert.equal(health.details[`vbss.${sub}.feature.forecast`], "unavailable: throttled");

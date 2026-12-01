@@ -117,6 +117,32 @@ function forecastBody(body, { sub }) {
   };
 }
 
+export const BUDGET_CONTACT = "owner.contact@example.test";
+
+export function budgetItem(name, properties = {}) {
+  return {
+    id: `/subscriptions/x/providers/Microsoft.CostManagement/budgets/${name}`,
+    name,
+    type: "Microsoft.CostManagement/budgets",
+    properties: {
+      category: "Cost",
+      amount: 100,
+      timeGrain: "Monthly",
+      timePeriod: { startDate: "2026-01-01T00:00:00Z", endDate: "2027-01-01T00:00:00Z" },
+      currentSpend: { amount: 40, unit: "USD" },
+      forecastSpend: { amount: 120, unit: "USD" },
+      notifications: {
+        actual80: { enabled: true, operator: "GreaterThan", threshold: 80, contactEmails: [BUDGET_CONTACT], contactRoles: ["Owner"] },
+      },
+      ...properties,
+    },
+  };
+}
+
+function budgetsBody(sub) {
+  return { status: 200, body: { value: sub === SUB_A ? [budgetItem("monthly-cap")] : [] } };
+}
+
 function graphBody(query, sub) {
   const lower = query.toLowerCase();
   let data = [];
@@ -179,6 +205,7 @@ function route({ method, url, bodyText, sub, options }) {
   }
   if (/\/providers\/microsoft\.costmanagement\/query$/i.test(path)) return costBody(JSON.parse(bodyText), { sub, richOk: options.richOk ?? false });
   if (/\/providers\/microsoft\.costmanagement\/forecast$/i.test(path)) return forecastBody(JSON.parse(bodyText), { sub });
+  if (/\/providers\/microsoft\.costmanagement\/budgets$/i.test(path)) return budgetsBody(sub);
   if (/\/providers\/microsoft\.resourcegraph\/resources$/i.test(path)) return graphBody(JSON.parse(bodyText).query, sub);
   if (/\/providers\/microsoft\.insights\/metricdefinitions$/i.test(path)) {
     const aiAccount = /cognitiveservices/i.test(path);
