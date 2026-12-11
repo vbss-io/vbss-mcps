@@ -9,10 +9,12 @@ import {
   assertSnapshotShape,
   commit,
   dependabotAlert,
+  dependabotDetailAlert,
   githubFail,
   healthyRoute,
   issue,
   json,
+  linkHeader,
   makeContext,
   makeFakeServer,
   parseText,
@@ -47,6 +49,7 @@ test("registers the documented tool set", () => {
   assert.deepEqual([...server.tools.keys()].sort(), [
     "activity_summary",
     "actions_usage",
+    "dependabot_alerts",
     "list_repos",
     "security_alerts_summary",
     "source_health",
@@ -125,6 +128,137 @@ test("security_alerts_summary returns counts for all or one repository", async (
   assert.equal(one.repos.length, 1);
   const bad = await server.call("security_alerts_summary", { repo: "nope/nope" });
   assert.equal(bad.isError, true);
+});
+
+function alertsRoute(alerts) {
+  return (call) => {
+    if (!call.path.endsWith("/dependabot/alerts")) return route(call);
+    const states = call.query.state === undefined ? null : call.query.state.split(",");
+    const severities = call.query.severity === undefined ? null : call.query.severity.split(",");
+    return json(
+      alerts.filter(
+        (alert) => (states === null || states.includes(alert.state)) && (severities === null || severities.includes(alert.security_advisory.severity))
+      )
+    );
+  };
+}
+
+test("dependabot_alerts lists open alerts with the advisory and package behind each one", async () => {
+  const { server, calls } = setup({ route: alertsRoute([dependabotDetailAlert(7, "high"), dependabotDetailAlert(3, "low", { packageName: "other-lib" })]) });
+  const result = parseText(await server.call("dependabot_alerts", { repo: "acme/web" }));
+  assert.equal(result.state, "open");
+  assert.equal(result.limit, 50);
+  assert.deepEqual(result.repos, [{ repo: "acme/web", project: "alpha", available: true, returned: 2, truncated: false }]);
+  assert.deepEqual(result.alerts[0], {
+    repo: "acme/web",
+    number: 7,
+    state: "open",
+    severity: "high",
+    ghsaId: "GHSA-aaaa-bbbb-0007",
+    cveId: "CVE-2026-10007",
+    summary: "Prototype pollution in example-lib",
+    package: { name: "example-lib", ecosystem: "npm" },
+    manifestPath: "package-lock.json",
+    scope: "runtime",
+    vulnerableVersionRange: "< 2.0.1",
+    firstPatchedVersion: "2.0.1",
+    createdAt: "2026-11-10T10:00:00Z",
+    updatedAt: "2026-11-12T10:00:00Z",
+    htmlUrl: "https://github.com/acme/web/security/dependabot/7",
+  });
+  assert.equal(result.alerts[1].package.name, "other-lib");
+  assert.equal(calls[0].path, "/repos/acme/web/dependabot/alerts");
+  assert.equal(calls[0].query.state, "open");
+  assert.equal(calls[0].query.severity, undefined);
+  assertNoPii(result);
+  const all = parseText(await server.call("dependabot_alerts", {}));
+  assert.deepEqual(all.repos.map((item) => item.repo), ["acme/web", "acme/api"]);
+  assert.deepEqual([...new Set(all.alerts.map((alert) => alert.repo))], ["acme/web", "acme/api"]);
+  assert.equal(all.alerts.length, 4);
+});
+
+test("dependabot_alerts filters by severity and state and reports fixed or dismissed dates", async () => {
+  const alerts = [
+    dependabotDetailAlert(1, "critical", { state: "fixed", fixedAt: "2026-11-15T10:00:00Z" }),
+    dependabotDetailAlert(2, "high", { state: "dismissed", dismissedAt: "2026-11-14T10:00:00Z" }),
+    dependabotDetailAlert(3, "low"),
+    dependabotDetailAlert(4, "high"),
+  ];
+  const { server, calls } = setup({ route: alertsRoute(alerts) });
+  const open = parseText(await server.call("dependabot_alerts", { repo: "web", severity: ["critical", "high"] }));
+  assert.equal(calls[0].query.severity, "critical,high");
+  assert.deepEqual(open.severities, ["critical", "high"]);
+  assert.deepEqual(open.alerts.map((alert) => alert.number), [4]);
+  const every = parseText(await server.call("dependabot_alerts", { repo: "web", state: "all", severity: ["critical", "high"] }));
+  assert.equal(calls[1].query.state, undefined);
+  assert.deepEqual(every.alerts.map((alert) => [alert.number, alert.state]), [[1, "fixed"], [2, "dismissed"], [4, "open"]]);
+  assert.equal(every.alerts[0].fixedAt, "2026-11-15T10:00:00Z");
+  assert.equal(every.alerts[0].dismissedAt, undefined);
+  assert.equal(every.alerts[1].dismissedAt, "2026-11-14T10:00:00Z");
+  assert.equal(every.alerts[1].fixedAt, undefined);
+  assertNoPii(every);
+  const dismissed = parseText(await server.call("dependabot_alerts", { repo: "web", state: "dismissed" }));
+  assert.equal(calls[2].query.state, "dismissed");
+  assert.deepEqual(dismissed.alerts.map((alert) => alert.number), [2]);
+});
+
+test("dependabot_alerts reports a repository without Dependabot as unavailable", async () => {
+  const { server } = setup({
+    route: (call) => {
+      if (call.path === "/repos/acme/api/dependabot/alerts") return githubFail(403, "Dependabot alerts are disabled for this repository.");
+      return alertsRoute([dependabotDetailAlert(5, "medium")])(call);
+    },
+  });
+  const result = parseText(await server.call("dependabot_alerts", {}));
+  assert.deepEqual(result.repos[1], { repo: "acme/api", project: "beta", available: false, error: "permission denied (dependabot alerts)" });
+  assert.deepEqual(result.alerts.map((alert) => [alert.repo, alert.number]), [["acme/web", 5]]);
+  assert.ok(!JSON.stringify(result).includes("disabled for this repository"));
+  const missing = setup({ route: (call) => (call.path.endsWith("/dependabot/alerts") ? githubFail(404) : route(call)) });
+  const none = parseText(await missing.server.call("dependabot_alerts", { repo: "acme/web" }));
+  assert.deepEqual(none.repos, [{ repo: "acme/web", project: "alpha", available: false, error: "not found" }]);
+  assert.deepEqual(none.alerts, []);
+});
+
+test("dependabot_alerts stops at the limit and flags the cut", async () => {
+  const three = setup({ route: alertsRoute([1, 2, 3].map((number) => dependabotDetailAlert(number, "medium"))) });
+  const cut = parseText(await three.server.call("dependabot_alerts", { repo: "acme/web", limit: 2 }));
+  assert.deepEqual(cut.alerts.map((alert) => alert.number), [1, 2]);
+  assert.deepEqual(cut.repos[0], { repo: "acme/web", project: "alpha", available: true, returned: 2, truncated: true });
+  const exact = parseText(await three.server.call("dependabot_alerts", { repo: "acme/web", limit: 3 }));
+  assert.equal(exact.repos[0].truncated, false);
+  const page = Array.from({ length: 100 }, (_, index) => dependabotDetailAlert(index + 1, "low"));
+  const paged = setup({
+    route: (call) =>
+      call.path.endsWith("/dependabot/alerts")
+        ? json(page, { headers: linkHeader("https://api.github.com/repos/acme/web/dependabot/alerts?per_page=100&after=next") })
+        : route(call),
+  });
+  const firstPage = parseText(await paged.server.call("dependabot_alerts", { repo: "acme/web", limit: 100 }));
+  assert.equal(firstPage.alerts.length, 100);
+  assert.equal(firstPage.repos[0].truncated, true);
+  assert.equal(paged.calls.length, 1);
+  await paged.server.call("dependabot_alerts", { repo: "acme/web", limit: 150 });
+  assert.equal(paged.calls.length, 3);
+  assert.equal(paged.calls[2].query.after, "next");
+});
+
+test("dependabot_alerts turns API failures into classes and rejects unknown repositories", async () => {
+  const { server, delays } = setup({
+    route: (call) => (call.path.endsWith("/dependabot/alerts") ? githubFail(500, "secret remote text") : route(call)),
+  });
+  const result = parseText(await server.call("dependabot_alerts", { repo: "acme/web" }));
+  assert.deepEqual(result.repos, [{ repo: "acme/web", project: "alpha", available: false, error: "github error 500" }]);
+  assert.deepEqual(delays, [1000, 2000]);
+  assert.ok(!JSON.stringify(result).includes("secret remote text"));
+  const rejected = setup({ route: (call) => (call.path.endsWith("/dependabot/alerts") ? githubFail(401, "Bad credentials") : route(call)) });
+  const denied = parseText(await rejected.server.call("dependabot_alerts", { repo: "acme/web" }));
+  assert.equal(denied.repos[0].error, "credential rejected");
+  const shape = setup({ route: (call) => (call.path.endsWith("/dependabot/alerts") ? json({ message: "not a list" }) : route(call)) });
+  const odd = parseText(await shape.server.call("dependabot_alerts", { repo: "acme/web" }));
+  assert.equal(odd.repos[0].error, "unexpected response");
+  const unknown = await server.call("dependabot_alerts", { repo: "nope/nope" });
+  assert.equal(unknown.isError, true);
+  assert.match(unknown.content[0].text, /not configured/);
 });
 
 test("activity_summary reports monthly counts without identities", async () => {

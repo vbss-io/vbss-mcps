@@ -65,7 +65,8 @@ Sem `GITHUB_TOKEN` ou `GITHUB_REPOS` válidos o servidor encerra na partida com 
 | --- | --- |
 | `list_repos` | Repositórios de `GITHUB_REPOS` com branch padrão, visibilidade, `archived` e `pushed_at`. Repositório que falha vem com `error` (classe do erro) |
 | `workflow_runs_summary` | `repo`, `from`, `to`: execuções por conclusão e por nome de workflow, taxa de sucesso e duração mediana, por mês e total |
-| `security_alerts_summary` | `repo` (opcional): alertas abertos do Dependabot e do code scanning por severidade; só contagens, nunca o conteúdo do alerta |
+| `security_alerts_summary` | `repo` (opcional): alertas abertos do Dependabot e do code scanning por severidade; só contagens, nunca o conteúdo do alerta (o detalhe do Dependabot sai em `dependabot_alerts`) |
+| `dependabot_alerts` | `repo` (opcional, todos por padrão), `state` (`open` padrão, `dismissed`, `fixed`, `auto_dismissed` ou `all`), `severity` (lista de `critical`, `high`, `medium`, `low`), `limit` (1 a 200 por repositório, padrão 50, mais novos primeiro): por alerta só `repo`, `number`, `state`, `severity`, `ghsaId`, `cveId`, `summary` do advisory, `package` (`name`, `ecosystem`), `manifestPath`, `scope`, `vulnerableVersionRange`, `firstPatchedVersion`, `createdAt`, `updatedAt`, `fixedAt` e `dismissedAt` quando existem, e `htmlUrl`. Cada repositório vem em `repos` com `available`, `returned` e `truncated` (mais alertas além do `limit`), ou `available: false` com a classe do erro quando o Dependabot está desligado ou falha |
 | `activity_summary` | `repo`, `from`, `to`: commits na branch padrão, PRs abertos e mergeados, issues abertas e fechadas, por mês; sem identidade de autor |
 | `actions_usage` | `year`, `month` (opcionais): minutos de Actions da conta em `GITHUB_OWNER` no mês, pelo relatório de uso de cobrança |
 | `source_health` | Documento de saúde (contrato v1) |
@@ -108,7 +109,7 @@ Sem `GITHUB_TOKEN` ou `GITHUB_REPOS` válidos o servidor encerra na partida com 
 
 ## Paginação e limites
 
-- Listagens usam `per_page=100` e seguem o header `Link` (`rel="next"`); só URLs do próprio `api.github.com` são seguidas. Teto de 30 páginas por listagem (alertas: 20; execuções de workflow: 10 por mês).
+- Listagens usam `per_page=100` e seguem o header `Link` (`rel="next"`); só URLs do próprio `api.github.com` são seguidas. Teto de 30 páginas por listagem (alertas: 20; `dependabot_alerts`: as páginas que cabem no `limit`; execuções de workflow: 10 por mês).
 - `GET /repos/{owner}/{repo}/actions/runs` com filtro `created` devolve no máximo 1000 resultados: o servidor consulta mês a mês e, se `total_count` passa do que foi lido, usa o total para `workflow_runs`, marca as demais métricas do mês `partial` e avisa.
 - Commits usam `since` e `until`; PRs e issues são lidos por data de atualização decrescente (issues com `since`), parando quando passam do início do período.
 - Limitador único por processo: `x-ratelimit-remaining` e `x-ratelimit-reset` são lidos em toda resposta. Na primeira recusa (403 de rate limit secundário, 429, ou `remaining` zerado) o cliente calcula o bloqueio (`Retry-After`, o reset, ou 60 s sem header). Cada execução (um `source_health`, um `source_snapshot` ou uma chamada de tool) pode dormir no máximo uma vez, até 60 s, e tentar de novo; se for recusada de novo, ou se o bloqueio passar de 60 s, o cliente não dorme mais.
@@ -132,7 +133,7 @@ O Hub corta qualquer `tools/call` em 120 s, então cada chamada tem um prazo ún
 
 - Somente `GET`. Qualquer outro método é recusado no cliente, antes de qualquer chamada de rede.
 - O token só é lido do ambiente e é removido de mensagens de erro e de saídas (inclusive padrões `github_pat_`, `ghp_` e similares).
-- Nenhum nome de usuário, e-mail, mensagem de commit nem título de PR ou issue sai do MCP; só contagens, nomes de repositório e nomes de workflow.
+- Nenhum nome de usuário, e-mail, mensagem de commit nem título de PR ou issue sai do MCP; só contagens, nomes de repositório e nomes de workflow. A exceção é `dependabot_alerts`, que devolve os dados públicos do advisory e do pacote, nunca quem dispensou o alerta nem o comentário da dispensa.
 
 ## Premissas sobre a API
 
@@ -141,7 +142,7 @@ Endpoints usados (todos `GET`):
 - `GET /user` para verificar o token e ler a expiração.
 - `GET /repos/{owner}/{repo}`.
 - `GET /repos/{owner}/{repo}/actions/runs?created=<início>..<fim>` com `workflow_runs[]` (`name`, `status`, `conclusion`, `run_started_at`, `updated_at`) e `total_count`.
-- `GET /repos/{owner}/{repo}/dependabot/alerts?state=open` (severidade em `security_advisory.severity`, com `security_vulnerability.severity` de reserva).
+- `GET /repos/{owner}/{repo}/dependabot/alerts?state=open` (severidade em `security_advisory.severity`, com `security_vulnerability.severity` de reserva). `dependabot_alerts` usa o mesmo endpoint com `state` e `severity` separados por vírgula, `sort=created` e `direction=desc`, e lê `dependency`, `security_advisory` e `security_vulnerability`.
 - `GET /repos/{owner}/{repo}/code-scanning/alerts?state=open` (`rule.security_severity_level`).
 - `GET /repos/{owner}/{repo}/commits`, `/pulls` e `/issues`.
 - `GET /users/{owner}/settings/billing/usage?year=&month=` (`usageItems[]` com `product`, `unitType`, `quantity`).

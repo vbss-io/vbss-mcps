@@ -112,6 +112,51 @@ export async function fetchDependabotOpen(client, repo) {
   };
 }
 
+export const DEPENDABOT_STATES = ["open", "dismissed", "fixed", "auto_dismissed"];
+
+function textOrNull(value) {
+  return typeof value === "string" && value !== "" ? value : null;
+}
+
+export function publicDependabotAlert(alert, repo) {
+  const advisory = alert?.security_advisory ?? {};
+  const vulnerability = alert?.security_vulnerability ?? {};
+  const dependency = alert?.dependency ?? {};
+  const pkg = dependency.package ?? vulnerability.package ?? {};
+  const fixedAt = textOrNull(alert?.fixed_at);
+  const dismissedAt = textOrNull(alert?.dismissed_at) ?? textOrNull(alert?.auto_dismissed_at);
+  return {
+    repo: repo.key,
+    number: typeof alert?.number === "number" ? alert.number : null,
+    state: textOrNull(alert?.state),
+    severity: dependabotSeverity(alert),
+    ghsaId: textOrNull(advisory.ghsa_id),
+    cveId: textOrNull(advisory.cve_id),
+    summary: textOrNull(advisory.summary),
+    package: { name: textOrNull(pkg.name), ecosystem: textOrNull(pkg.ecosystem) },
+    manifestPath: textOrNull(dependency.manifest_path),
+    scope: textOrNull(dependency.scope),
+    vulnerableVersionRange: textOrNull(vulnerability.vulnerable_version_range),
+    firstPatchedVersion: textOrNull(vulnerability.first_patched_version?.identifier),
+    createdAt: textOrNull(alert?.created_at),
+    updatedAt: textOrNull(alert?.updated_at),
+    ...(fixedAt !== null ? { fixedAt } : {}),
+    ...(dismissedAt !== null ? { dismissedAt } : {}),
+    htmlUrl: textOrNull(alert?.html_url),
+  };
+}
+
+export async function fetchDependabotAlerts(client, repo, { states, severities, limit }) {
+  const query = { sort: "created", direction: "desc" };
+  if (states.length > 0) query.state = states.join(",");
+  if (severities.length > 0) query.severity = severities.join(",");
+  const result = await fetchPages(client, `${repoPath(repo)}/dependabot/alerts`, query, { maxPages: Math.ceil(limit / PER_PAGE) });
+  return {
+    alerts: result.items.slice(0, limit).map((alert) => publicDependabotAlert(alert, repo)),
+    truncated: result.truncated || result.items.length > limit,
+  };
+}
+
 export async function fetchCodeScanningOpen(client, repo) {
   const result = await fetchPages(client, `${repoPath(repo)}/code-scanning/alerts`, { state: "open" }, { maxPages: 20 });
   return {

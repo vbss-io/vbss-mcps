@@ -106,6 +106,38 @@ export function dependabotAlert(severity) {
   return { number: 1, state: "open", security_advisory: { severity, summary: "secret-title" }, security_vulnerability: { severity } };
 }
 
+export function dependabotDetailAlert(number, severity, { state = "open", packageName = "example-lib", fixedAt = null, dismissedAt = null } = {}) {
+  return {
+    number,
+    state,
+    dependency: { package: { ecosystem: "npm", name: packageName }, manifest_path: "package-lock.json", scope: "runtime" },
+    security_advisory: {
+      ghsa_id: `GHSA-aaaa-bbbb-${String(number).padStart(4, "0")}`,
+      cve_id: `CVE-2026-${10000 + number}`,
+      summary: `Prototype pollution in ${packageName}`,
+      description: "secret-title",
+      severity,
+      identifiers: [{ type: "GHSA", value: "x" }],
+    },
+    security_vulnerability: {
+      package: { ecosystem: "npm", name: packageName },
+      severity,
+      vulnerable_version_range: "< 2.0.1",
+      first_patched_version: { identifier: "2.0.1" },
+    },
+    url: `https://api.github.com/repos/acme/web/dependabot/alerts/${number}`,
+    html_url: `https://github.com/acme/web/security/dependabot/${number}`,
+    created_at: "2026-11-10T10:00:00Z",
+    updated_at: "2026-11-12T10:00:00Z",
+    dismissed_at: dismissedAt,
+    dismissed_by: dismissedAt === null ? null : { login: "octocat-login" },
+    dismissed_reason: dismissedAt === null ? null : "tolerable_risk",
+    dismissed_comment: dismissedAt === null ? null : "secret commit message",
+    fixed_at: fixedAt,
+    auto_dismissed_at: null,
+  };
+}
+
 export function scanningAlert(level, severity = "warning") {
   return { number: 1, state: "open", rule: { severity, security_severity_level: level, description: "secret-title" } };
 }

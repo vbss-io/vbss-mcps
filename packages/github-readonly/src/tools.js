@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { SEVERITIES, fetchActionsUsage, fetchCodeScanningOpen, fetchDependabotOpen, fetchRepo } from "./github.js";
+import { DEPENDABOT_STATES, SEVERITIES, fetchActionsUsage, fetchCodeScanningOpen, fetchDependabotAlerts, fetchDependabotOpen, fetchRepo } from "./github.js";
 import { activityByWindow, loadActivity, loadRunWindows, runWindowCompleteness, summarizeRuns } from "./metrics.js";
 import { collectSourceHealth, collectSourceSnapshot } from "./source.js";
 import { dayOf, errorClass, errorResult, monthWindows, parseRange, textResult, truncatedResult } from "./util.js";
@@ -24,6 +24,9 @@ async function settled(task, permission) {
     return { ok: false, error: errorClass(error, { permission }) };
   }
 }
+
+export const DEPENDABOT_ALERTS_DEFAULT_LIMIT = 50;
+export const DEPENDABOT_ALERTS_MAX_LIMIT = 200;
 
 function alertSection(result) {
   if (!result.ok) return { available: false, error: result.error };
@@ -91,7 +94,7 @@ export function registerTools(server, { client, config, now = () => new Date() }
 
   tool(
     "security_alerts_summary",
-    "Open Dependabot and code scanning alert counts by severity for one configured repository (or all of them). Counts only, never alert details. A repository without the feature enabled reports it as unavailable.",
+    "Open Dependabot and code scanning alert counts by severity for one configured repository (or all of them). Counts only, never alert details: use dependabot_alerts to see the package and advisory behind each Dependabot alert. A repository without the feature enabled reports it as unavailable.",
     {
       repo: z.string().optional().describe("Repository owner/name from GITHUB_REPOS; omit for every configured repository"),
     },
@@ -110,6 +113,37 @@ export function registerTools(server, { client, config, now = () => new Date() }
           });
         }
         return textResult({ severities: SEVERITIES, asOf: now().toISOString(), repos });
+      } catch (error) {
+        return failure(error);
+      }
+    }
+  );
+
+  tool(
+    "dependabot_alerts",
+    "Dependabot alerts of one configured repository (or all of them) with the advisory and package behind each one: number, state, severity, GHSA and CVE ids, advisory summary, package name and ecosystem, manifest path, scope, vulnerable range, first patched version, dates and link. A repository without Dependabot enabled reports it as unavailable.",
+    {
+      repo: z.string().optional().describe("Repository owner/name from GITHUB_REPOS; omit for every configured repository"),
+      state: z.enum([...DEPENDABOT_STATES, "all"]).optional().describe("Alert state, default open"),
+      severity: z.array(z.enum(SEVERITIES)).optional().describe("Only these severities, default all"),
+      limit: z.number().int().min(1).max(DEPENDABOT_ALERTS_MAX_LIMIT).optional().describe(`Maximum alerts per repository, newest first, default ${DEPENDABOT_ALERTS_DEFAULT_LIMIT}`),
+    },
+    async ({ repo, state = "open", severity = [], limit = DEPENDABOT_ALERTS_DEFAULT_LIMIT }) => {
+      try {
+        const entries = repo === undefined ? config.repos : [resolveRepo(config, repo)];
+        const states = state === "all" ? [] : [state];
+        const repos = [];
+        const alerts = [];
+        for (const entry of entries) {
+          const result = await settled(() => fetchDependabotAlerts(client, entry, { states, severities: severity, limit }), "dependabot alerts");
+          if (!result.ok) {
+            repos.push({ repo: entry.key, project: entry.project, available: false, error: result.error });
+            continue;
+          }
+          repos.push({ repo: entry.key, project: entry.project, available: true, returned: result.value.alerts.length, truncated: result.value.truncated });
+          alerts.push(...result.value.alerts);
+        }
+        return truncatedResult({ state, severities: severity, limit, asOf: now().toISOString(), repos, alerts });
       } catch (error) {
         return failure(error);
       }
