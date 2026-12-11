@@ -158,7 +158,7 @@ Confirmado na documentação: nomes dos datasets e dimensões `clientRequestHTTP
 ```bash
 git clone https://github.com/vbss-io/vbss-mcps.git
 cd vbss-mcps
-npm install
+pnpm install
 ```
 
 ```json
@@ -182,8 +182,8 @@ npm install
 ## Testes
 
 ```bash
-npm test -w @vbss-ai/mcp-cloudflare-readonly
-npm run test:coverage -w @vbss-ai/mcp-cloudflare-readonly
+pnpm --filter @vbss-ai/mcp-cloudflare-readonly test
+pnpm --filter @vbss-ai/mcp-cloudflare-readonly run test:coverage
 ```
 
 Os testes usam um `fetch` falso injetado; nenhuma chamada real é feita. A cobertura mínima é 90% de linhas e funções e 80% de branches.

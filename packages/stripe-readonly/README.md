@@ -165,7 +165,7 @@ A saída deste MCP é lida por agentes de IA e guardada pelo Hub, então todo te
 ```bash
 git clone https://github.com/vbss-io/vbss-mcps.git
 cd vbss-mcps
-npm install
+pnpm install
 ```
 
 ```json
@@ -190,8 +190,8 @@ npm install
 ## Testes
 
 ```bash
-npm test -w @vbss-ai/mcp-stripe-readonly
-npm run test:coverage -w @vbss-ai/mcp-stripe-readonly
+pnpm --filter @vbss-ai/mcp-stripe-readonly test
+pnpm --filter @vbss-ai/mcp-stripe-readonly run test:coverage
 ```
 
 Os testes usam um `fetch` falso injetado; nenhuma chamada real é feita. A cobertura mínima é 90% de linhas e funções e 80% de branches.

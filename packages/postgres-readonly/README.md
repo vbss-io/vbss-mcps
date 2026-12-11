@@ -69,7 +69,7 @@ Para rodar sem o npm, por exemplo para testar uma mudança no código, clone o r
 ```bash
 git clone https://github.com/vbss-io/vbss-mcps.git
 cd vbss-mcps
-npm install
+pnpm install
 ```
 
 Depois aponte o cliente MCP para o arquivo do servidor, usando o caminho absoluto do clone:

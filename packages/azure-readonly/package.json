@@ -57,14 +57,14 @@
     "toolPattern": "mcp__azure-readonly__*"
   },
   "dependencies": {
-    "@azure/arm-costmanagement": "^1.0.0",
-    "@azure/arm-monitor": "^8.0.0",
-    "@azure/arm-resourcegraph": "^5.0.0",
-    "@azure/arm-resources": "^8.0.0",
-    "@azure/arm-subscriptions": "^5.1.1",
-    "@azure/identity": "^4.14.1",
-    "@modelcontextprotocol/sdk": "^1.31.0",
-    "dotenv": "^16.6.1",
-    "zod": "^4.6.7"
+    "@azure/arm-costmanagement": "1.0.0",
+    "@azure/arm-monitor": "8.0.0",
+    "@azure/arm-resourcegraph": "5.0.0",
+    "@azure/arm-resources": "8.0.0",
+    "@azure/arm-subscriptions": "5.1.1",
+    "@azure/identity": "4.14.1",
+    "@modelcontextprotocol/sdk": "1.32.0",
+    "dotenv": "16.6.1",
+    "zod": "4.6.7"
   }
 }

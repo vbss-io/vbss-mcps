@@ -103,7 +103,7 @@ Para rodar sem o npm, por exemplo para testar uma mudança no código, clone o r
 ```bash
 git clone https://github.com/vbss-io/vbss-mcps.git
 cd vbss-mcps
-npm install
+pnpm install
 ```
 
 Depois aponte o cliente MCP para o arquivo do servidor, usando o caminho absoluto do clone:
@@ -314,7 +314,7 @@ Cada item abaixo vem da documentação, não de chamada real, e é detectado em 
 ## Testes
 
 ```bash
-npm run test:coverage
+pnpm run test:coverage
 ```
 
 Sem rede nem `az`: fetch, token e clientes Azure são falsos. O gate é 90/80/90/90.
