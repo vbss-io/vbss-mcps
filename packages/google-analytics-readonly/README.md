@@ -130,7 +130,7 @@ Escritas a partir da documentação oficial, ainda sem teste contra uma propried
 ```bash
 git clone https://github.com/vbss-io/vbss-mcps.git
 cd vbss-mcps
-npm install
+pnpm install
 ```
 
 Aponte o cliente MCP para o arquivo do servidor, com o caminho absoluto do clone:
@@ -156,8 +156,8 @@ Aponte o cliente MCP para o arquivo do servidor, com o caminho absoluto do clone
 ## Testes
 
 ```bash
-npm test -w @vbss-ai/mcp-google-analytics-readonly
-npm run test:coverage -w @vbss-ai/mcp-google-analytics-readonly
+pnpm --filter @vbss-ai/mcp-google-analytics-readonly test
+pnpm --filter @vbss-ai/mcp-google-analytics-readonly run test:coverage
 ```
 
 Os testes usam `fetch` falso e uma chave RSA gerada na hora; nenhuma chamada real ao Google. O `test:coverage` exige 90% de linhas, 80% de branches e 90% de funções (o `src/index.js` de bootstrap fica de fora).

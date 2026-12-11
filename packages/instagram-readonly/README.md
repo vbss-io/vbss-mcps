@@ -170,7 +170,7 @@ Pontos que a documentação não confirma e que o código trata de forma defensi
 ```bash
 git clone https://github.com/vbss-io/vbss-mcps.git
 cd vbss-mcps
-npm install
+pnpm install
 ```
 
 ```json
@@ -195,8 +195,8 @@ npm install
 ## Testes
 
 ```bash
-npm test -w @vbss-ai/mcp-instagram-readonly
-npm run test:coverage -w @vbss-ai/mcp-instagram-readonly
+pnpm --filter @vbss-ai/mcp-instagram-readonly test
+pnpm --filter @vbss-ai/mcp-instagram-readonly run test:coverage
 ```
 
 Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados; nenhuma chamada real é feita. Dois testes sobem 8 processos reais (`test/xproc.test.js`, com o fixture `test/xproc-child.js`, `fetch` falso e pastas temporárias `test/.tmp-xproc-*` apagadas no fim) e confere, em 30 rodadas de cinco cenários (rotação, claim morto, invalidação atrasada, sementes misturadas e semente nova com o token vencendo), e em outro teste de 32 rodadas só do último cenário: uma única chamada de renovação por rotação, no máximo uma nova tentativa para um claim morto, 190 vindo de processo atrasado nunca invalidando o token mais novo, sementes antigas e novas sem troca de token (a nova adotada uma vez) e nenhum histórico perdido. `test/hostile.test.js` ataca health, snapshot e todas as tools com payloads hostis (texto de injeção com e-mail, quebras de linha e caracteres de controle, `1e308`, textos tipo NaN, negativos, tipos errados, chaves ausentes, arrays no lugar de objetos, ano 9999 com offsets, cursores hostis, arquivos de estado corrompidos) e confere que nada é ecoado, que a saída continua passando nas regras do contrato do Hub (`test/hub-contract.js`) e que não nasce zero falso. A cobertura mínima é 90% de linhas e funções e 80% de branches.

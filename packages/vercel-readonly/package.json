@@ -55,7 +55,7 @@
     "toolPattern": "mcp__vercel-readonly__*"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.31.0",
-    "zod": "^4.6.7"
+    "@modelcontextprotocol/sdk": "1.32.0",
+    "zod": "4.6.7"
   }
 }

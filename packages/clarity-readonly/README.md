@@ -156,7 +156,7 @@ Limites conhecidos:
 ```bash
 git clone https://github.com/vbss-io/vbss-mcps.git
 cd vbss-mcps
-npm install
+pnpm install
 ```
 
 ```json
@@ -181,8 +181,8 @@ npm install
 ## Testes
 
 ```bash
-npm test -w @vbss-ai/mcp-clarity-readonly
-npm run test:coverage -w @vbss-ai/mcp-clarity-readonly
+pnpm --filter @vbss-ai/mcp-clarity-readonly test
+pnpm --filter @vbss-ai/mcp-clarity-readonly run test:coverage
 ```
 
 Há uma suíte de payloads hostis (`test/hostile.test.js`) com as regras do contrato do Hub portadas em `test/hub-contract.js`. Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados (mais pastas temporárias sob `test/.tmp-*` para os testes com sistema de arquivos real e com 8 processos filhos); nenhuma chamada real é feita. A cobertura mínima é 90% de linhas e funções e 80% de branches.

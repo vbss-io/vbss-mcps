@@ -175,7 +175,7 @@ Não confirmado, tratado por detecção em tempo de execução (o `source_health
 ```bash
 git clone https://github.com/vbss-io/vbss-mcps.git
 cd vbss-mcps
-npm install
+pnpm install
 ```
 
 ```json
@@ -199,8 +199,8 @@ npm install
 ## Testes
 
 ```bash
-npm test -w @vbss-ai/mcp-github-readonly
-npm run test:coverage -w @vbss-ai/mcp-github-readonly
+pnpm --filter @vbss-ai/mcp-github-readonly test
+pnpm --filter @vbss-ai/mcp-github-readonly run test:coverage
 ```
 
 Os testes usam um `fetch` falso injetado; nenhuma chamada real é feita. A cobertura mínima é 90% de linhas e funções e 80% de branches.

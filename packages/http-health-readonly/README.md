@@ -122,7 +122,7 @@ Mesmo assim o `uptime_pct` é uma amostra, não monitoramento contínuo: uma que
 ```bash
 git clone https://github.com/vbss-io/vbss-mcps.git
 cd vbss-mcps
-npm install
+pnpm install
 ```
 
 ```json
@@ -146,8 +146,8 @@ npm install
 ## Testes
 
 ```bash
-npm test -w @vbss-ai/mcp-http-health-readonly
-npm run test:coverage -w @vbss-ai/mcp-http-health-readonly
+pnpm --filter @vbss-ai/mcp-http-health-readonly test
+pnpm --filter @vbss-ai/mcp-http-health-readonly run test:coverage
 ```
 
 Os testes usam um `https.request` falso injetado (resposta, certificado, erros e timeout simulados) e diretórios temporários em `test/.tmp-*`; nenhuma chamada de rede é feita. Um teste sobe 8 processos reais gravando no mesmo diretório de estado, com o mesmo instante, e confere que nenhum check se perde. A cobertura mínima é 90% de linhas, 80% de branches e 90% de funções.

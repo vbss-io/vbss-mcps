@@ -51,7 +51,7 @@ To run without npm, for example to try a change, clone the repository and instal
 ```bash
 git clone https://github.com/vbss-io/vbss-mcps.git
 cd vbss-mcps
-npm install
+pnpm install
 ```
 
 Then point your MCP client at the server file, using the absolute path of the clone:
@@ -79,7 +79,7 @@ On Windows, use forward slashes in the path (`C:/Users/you/vbss-mcps/...`). The 
 To check that the configuration loads without errors, run it from the terminal. The server stays silent waiting for a client; `Ctrl+C` stops it.
 
 ```bash
-npm start -w @vbss-ai/mcp-postgres-readonly
+pnpm --filter @vbss-ai/mcp-postgres-readonly start
 # or
 node packages/postgres-readonly/src/index.js
 ```

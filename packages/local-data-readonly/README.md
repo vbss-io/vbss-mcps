@@ -141,7 +141,7 @@ Limites conhecidos:
 ```bash
 git clone https://github.com/vbss-io/vbss-mcps.git
 cd vbss-mcps
-npm install
+pnpm install
 ```
 
 Aponte o cliente MCP para o arquivo do servidor, com o caminho absoluto do clone:
@@ -166,8 +166,8 @@ Aponte o cliente MCP para o arquivo do servidor, com o caminho absoluto do clone
 Os testes rodam sem rede, com pastas temporárias e dados fictícios:
 
 ```bash
-npm test --workspace @vbss-ai/mcp-local-data-readonly
-npm run test:coverage --workspace @vbss-ai/mcp-local-data-readonly
+pnpm --filter @vbss-ai/mcp-local-data-readonly test
+pnpm --filter @vbss-ai/mcp-local-data-readonly run test:coverage
 ```
 
 `test:coverage` falha abaixo de 90% de linhas, 80% de branches e 90% de funções (o runner do Node não tem limite para statements).

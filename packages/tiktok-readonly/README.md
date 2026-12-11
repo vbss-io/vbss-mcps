@@ -170,7 +170,7 @@ Limites conhecidos:
 ```bash
 git clone https://github.com/vbss-io/vbss-mcps.git
 cd vbss-mcps
-npm install
+pnpm install
 ```
 
 ```json
@@ -197,8 +197,8 @@ npm install
 ## Testes
 
 ```bash
-npm test -w @vbss-ai/mcp-tiktok-readonly
-npm run test:coverage -w @vbss-ai/mcp-tiktok-readonly
+pnpm --filter @vbss-ai/mcp-tiktok-readonly test
+pnpm --filter @vbss-ai/mcp-tiktok-readonly run test:coverage
 ```
 
 Os testes usam `fetch`, sistema de arquivos e relógio falsos injetados, mais um teste com processos reais (8 filhos mais o auxiliar de autorização, tokens de renovação de uso único) em diretórios temporários criados e removidos pelo próprio teste fora da árvore do git (`TIKTOK_TEST_TMP`, o `.local/.tmp` do workspace ou o diretório temporário do sistema); nenhuma chamada real é feita. A cobertura mínima é 90% de linhas e funções e 80% de branches.
